@@ -3,6 +3,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -302,5 +303,31 @@ func TestGrokVoiceForwardErrorsNeverReturnEmpty200(t *testing.T) {
 		require.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
 		require.Equal(t, "7", rec.Header().Get("Retry-After"))
 		require.Equal(t, "rate_limit_error", gjson.Get(rec.Body.String(), "error.type").String())
+	})
+
+	t.Run("upstream Do context.Canceled while downstream alive returns explicit 502", func(t *testing.T) {
+		rec := runCase(t, "tts", baseAcc, &grokVoiceCustomRespUpstream{
+			fn: func(req *http.Request) (*http.Response, error) {
+				return nil, context.Canceled
+			},
+		})
+		require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+		require.NotEmpty(t, rec.Body.String())
+		require.Equal(t, "upstream_error", gjson.Get(rec.Body.String(), "error.type").String())
+	})
+
+	t.Run("upstream 200 body read context.Canceled while downstream alive returns explicit 502", func(t *testing.T) {
+		rec := runCase(t, "tts", baseAcc, &grokVoiceCustomRespUpstream{
+			fn: func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"audio/mpeg"}},
+					Body:       io.NopCloser(iotest.ErrReader(context.Canceled)),
+				}, nil
+			},
+		})
+		require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+		require.NotEmpty(t, rec.Body.String())
+		require.Equal(t, "upstream_error", gjson.Get(rec.Body.String(), "error.type").String())
 	})
 }

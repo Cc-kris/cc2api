@@ -5,12 +5,14 @@ package handler
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"testing/iotest"
@@ -29,17 +31,22 @@ import (
 )
 
 type grokVoiceAudioFakeUpstream struct {
+	mu       sync.Mutex
 	requests int
 	lastURL  string
 	lastBody []byte
 }
 
 func (u *grokVoiceAudioFakeUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	var body []byte
+	if req.Body != nil {
+		body, _ = io.ReadAll(req.Body)
+	}
+	u.mu.Lock()
 	u.requests++
 	u.lastURL = req.URL.String()
-	if req.Body != nil {
-		u.lastBody, _ = io.ReadAll(req.Body)
-	}
+	u.lastBody = body
+	u.mu.Unlock()
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"audio/mpeg"}, "X-Request-Id": []string{"voice-ok-1"}},
@@ -391,10 +398,13 @@ func TestGrokVoiceRequestBodyRealIdleTimeout(t *testing.T) {
 		require.Equal(t, `{"input":"hello world"}`, string(upstream.lastBody))
 	})
 
-	t.Run("real TCP HTTP server stalled upload triggers 408 without deadlock", func(t *testing.T) {
-		h, upstream := newHandler(t, 70*time.Millisecond)
+	t.Run("real TCP HTTP server with OpsErrorLoggerMiddleware and RequestBodyLimit handles 408, trickle, and keep-alive reuse", func(t *testing.T) {
+		h, upstream := newHandler(t, 75*time.Millisecond)
 		groupID := int64(9617)
 		router := gin.New()
+		// Mount production-like middleware stack wrapping c.Writer and req.Body.
+		router.Use(OpsErrorLoggerMiddleware(nil))
+		router.Use(middleware.RequestBodyLimit(1 << 20))
 		router.Use(func(c *gin.Context) {
 			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
 				ID: 9618, GroupID: &groupID,
@@ -404,31 +414,103 @@ func TestGrokVoiceRequestBodyRealIdleTimeout(t *testing.T) {
 			c.Next()
 		})
 		router.POST("/v1/stt", func(c *gin.Context) { h.GrokVoice(c, "stt") })
+		router.POST("/v1/tts", func(c *gin.Context) { h.GrokVoice(c, "tts") })
 
 		srv := httptest.NewServer(router)
 		defer srv.Close()
 
-		conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
-		require.NoError(t, err)
-		defer func() { _ = conn.Close() }()
-		require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+		// 1. Stalled TCP upload must trigger real 408 (not 499, not deadlock) even behind opsCaptureWriter.
+		t.Run("stalled_upload_408", func(t *testing.T) {
+			conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
 
-		// Send POST headers promising 10000 bytes + one partial chunk, then stall.
-		rawReq := "POST /v1/stt HTTP/1.1\r\n" +
-			"Host: " + srv.Listener.Addr().String() + "\r\n" +
-			"Content-Type: audio/wav\r\n" +
-			"Content-Length: 10000\r\n" +
-			"\r\n" +
-			"partial-audio-chunk"
-		_, err = conn.Write([]byte(rawReq))
-		require.NoError(t, err)
+			rawReq := "POST /v1/stt HTTP/1.1\r\n" +
+				"Host: " + srv.Listener.Addr().String() + "\r\n" +
+				"Content-Type: audio/wav\r\n" +
+				"Content-Length: 10000\r\n" +
+				"\r\n" +
+				"partial-audio-chunk"
+			_, err = conn.Write([]byte(rawReq))
+			require.NoError(t, err)
 
-		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
-		require.NoError(t, err)
-		defer func() { _ = resp.Body.Close() }()
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		require.Equal(t, http.StatusRequestTimeout, resp.StatusCode, string(bodyBytes))
-		require.Contains(t, string(bodyBytes), "Request body upload timed out")
-		require.Zero(t, upstream.requests)
+			resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			bodyBytes, _ := io.ReadAll(resp.Body)
+			require.Equal(t, http.StatusRequestTimeout, resp.StatusCode, string(bodyBytes))
+			require.Contains(t, string(bodyBytes), "Request body upload timed out")
+			upstream.mu.Lock()
+			require.Zero(t, upstream.requests)
+			upstream.mu.Unlock()
+		})
+
+		// 2. Trickling TCP chunks spaced below idleTimeout across >2x idleTimeout refresh deadline and succeed.
+		t.Run("trickling_upload_200", func(t *testing.T) {
+			conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+
+			chunks := []string{`{"in`, `put":`, `"hel`, `lo `, `tcp!"}`}
+			totalLen := 0
+			for _, ch := range chunks {
+				totalLen += len(ch)
+			}
+			headers := fmt.Sprintf("POST /v1/tts HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", srv.Listener.Addr().String(), totalLen)
+			_, err = conn.Write([]byte(headers))
+			require.NoError(t, err)
+			for _, ch := range chunks {
+				time.Sleep(30 * time.Millisecond) // 5 * 30ms = 150ms > 2 * 75ms idle timeout
+				_, err = conn.Write([]byte(ch))
+				require.NoError(t, err)
+			}
+
+			resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			bodyBytes, _ := io.ReadAll(resp.Body)
+			require.Equal(t, http.StatusOK, resp.StatusCode, string(bodyBytes))
+			upstream.mu.Lock()
+			require.Equal(t, `{"input":"hello tcp!"}`, string(upstream.lastBody))
+			upstream.mu.Unlock()
+		})
+
+		// 3. Keep-alive connection reuse: after normal EOF, sleeping > idleTimeout before the next
+		// request on the SAME TCP connection must still succeed (proving deadline was cleared).
+		t.Run("keep_alive_reuse_after_eof", func(t *testing.T) {
+			conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+			br := bufio.NewReader(conn)
+
+			sendOne := func(payload string) *http.Response {
+				raw := fmt.Sprintf(
+					"POST /v1/tts HTTP/1.1\r\nHost: %s\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+					srv.Listener.Addr().String(), len(payload), payload,
+				)
+				_, wErr := conn.Write([]byte(raw))
+				require.NoError(t, wErr)
+				resp, rErr := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
+				require.NoError(t, rErr)
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				return resp
+			}
+
+			resp1 := sendOne(`{"input":"first"}`)
+			require.Equal(t, http.StatusOK, resp1.StatusCode)
+
+			// Wait longer than idleTimeout (75ms) before sending request #2 on the same socket.
+			time.Sleep(120 * time.Millisecond)
+
+			resp2 := sendOne(`{"input":"second"}`)
+			require.Equal(t, http.StatusOK, resp2.StatusCode)
+			upstream.mu.Lock()
+			require.Equal(t, `{"input":"second"}`, string(upstream.lastBody))
+			upstream.mu.Unlock()
+		})
 	})
 }

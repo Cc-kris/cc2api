@@ -92,7 +92,7 @@ func (h *OpenAIGatewayHandler) GrokRealtime(c *gin.Context) {
 		candidateSeen = true
 		account := candidate.Account
 		var slotOK bool
-		release, slotOK = h.tryAcquireGrokVoiceAccountSlot(preAcceptCtx, c, apiKey.GroupID, "", candidate, reqLog)
+		release, slotOK = h.tryAcquireGrokRealtimeAccountSlot(preAcceptCtx, c, candidate, reqLog)
 		if !slotOK {
 			if failoverClientGone(c) {
 				return
@@ -319,8 +319,10 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 			return
 		}
 		// Never return an empty 200 OK when ForwardGrokVoice fails before
-		// committing an HTTP response (credential, URL/request, or I/O read errors).
-		if errors.Is(forwardErr, context.Canceled) || failoverClientGone(c) {
+		// committing an HTTP response (credential, URL/request, upstream cancel,
+		// or I/O read errors). Only skip writing when the downstream client
+		// itself has disconnected.
+		if failoverClientGone(c) {
 			return
 		}
 		if !service.IsResponseCommitted(c) && !c.Writer.Written() {
@@ -344,6 +346,43 @@ func safeGrokVoiceRelease(ctx context.Context, releaseFunc func()) func() {
 		return wrapped
 	}
 	return func() {}
+}
+
+// tryAcquireGrokRealtimeAccountSlot performs a single non-blocking concurrency
+// slot attempt during Realtime pre-accept so a busy account never enters the
+// 30s wait queue and starves subsequent idle candidates within the 12s budget.
+func (h *OpenAIGatewayHandler) tryAcquireGrokRealtimeAccountSlot(
+	ctx context.Context,
+	c *gin.Context,
+	selection *service.AccountSelectionResult,
+	reqLog *zap.Logger,
+) (func(), bool) {
+	if selection == nil || selection.Account == nil {
+		return nil, false
+	}
+	sessionCtx := c.Request.Context()
+	account := selection.Account
+	if selection.Acquired {
+		return safeGrokVoiceRelease(sessionCtx, selection.ReleaseFunc), true
+	}
+	if selection.WaitPlan == nil || h.concurrencyHelper == nil {
+		return nil, false
+	}
+	fastReleaseFunc, fastAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(
+		ctx,
+		account.ID,
+		selection.WaitPlan.MaxConcurrency,
+	)
+	if err != nil {
+		if reqLog != nil {
+			reqLog.Warn("grok_realtime.account_slot_quick_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+		}
+		return nil, false
+	}
+	if !fastAcquired {
+		return nil, false
+	}
+	return safeGrokVoiceRelease(sessionCtx, fastReleaseFunc), true
 }
 
 // tryAcquireGrokVoiceAccountSlot acquires an account concurrency slot in non-stream

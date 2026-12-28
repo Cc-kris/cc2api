@@ -112,12 +112,17 @@ type PromptSnapshot struct {
 	PromptLength       int    `json:"prompt_length"`
 	MessageCount       int    `json:"message_count"`
 	Stage              string `json:"stage"`
+	SuppressExcerpt    bool   `json:"suppress_excerpt,omitempty"`
 
 	ScanText string `json:"-"`
 }
 
 func (s PromptSnapshot) Redacted() PromptSnapshot {
 	s.ScanText = ""
+	if s.SuppressExcerpt {
+		s.RedactedPreview = ""
+		s.FullPrompt = ""
+	}
 	return s
 }
 

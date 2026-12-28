@@ -70,11 +70,12 @@ type fakeJobRepository struct {
 	retryErr    error
 	failErr     error
 
-	createdSnapshot PromptSnapshot
-	markedCode      string
-	completedResult *NormalizedResult
-	completedStore  bool
-	completeCount   int
+	createdSnapshot   PromptSnapshot
+	markedCode        string
+	completedSnapshot PromptSnapshot
+	completedResult   *NormalizedResult
+	completedStore    bool
+	completeCount     int
 	eventCount      int
 	retryAt         time.Time
 	retryCode       string
@@ -141,10 +142,13 @@ func (r *fakeJobRepository) RefreshLease(context.Context, int64, int64, time.Tim
 	r.refreshes++
 	return r.refreshErr
 }
-func (r *fakeJobRepository) Complete(_ context.Context, _ *Job, result *NormalizedResult, storePass bool) (*Event, error) {
+func (r *fakeJobRepository) Complete(_ context.Context, job *Job, result *NormalizedResult, storePass bool) (*Event, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.completeCount++
+	if job != nil {
+		r.completedSnapshot = job.Snapshot.Redacted()
+	}
 	r.completedResult, r.completedStore = result, storePass
 	if r.completeErr != nil {
 		return nil, r.completeErr
@@ -594,4 +598,103 @@ func TestRequestCloneOwnsMutableInputs(t *testing.T) {
 	require.Equal(t, []byte("original"), req.Body)
 	require.Equal(t, int64(7), *req.GroupID)
 	require.False(t, reflect.ValueOf(req.Body).Pointer() == reflect.ValueOf(clone.Body).Pointer())
+}
+
+func TestAsyncEnqueueProcessCompleteSuppressExcerpt(t *testing.T) {
+	const secretTTS = "SECRET_ASYNC_TTS_SPOKEN_TEXT_9911"
+
+	for _, tc := range []struct {
+		name            string
+		storePassEvents bool
+		scanResult      *NormalizedResult
+	}{
+		{
+			name:            "risk hit persists event with empty FullPrompt and RedactedPreview",
+			storePassEvents: false,
+			scanResult: &NormalizedResult{
+				Decision:        EventCritical,
+				RiskLevel:       RiskCritical,
+				Action:          ActionBlock,
+				Safety:          "Unsafe",
+				Categories:      []string{"jailbreak"},
+				ScannerEvidence: map[string]string{"quote": secretTTS},
+				GuardEndpointID: "ep-1",
+			},
+		},
+		{
+			name:            "store_pass_events=true persists pass event with empty FullPrompt and RedactedPreview",
+			storePassEvents: true,
+			scanResult: &NormalizedResult{
+				Decision:        EventPass,
+				RiskLevel:       RiskLow,
+				Action:          ActionAllow,
+				Safety:          "Safe",
+				GuardEndpointID: "ep-1",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := asyncConfig()
+			cfg.Endpoints[0].InputLimit = 256
+			cfg.StorePassEvents = tc.storePassEvents
+			repo := &fakeJobRepository{}
+			payload := &fakePayloadStore{values: map[int64]string{}}
+			cfgStore := &fakeConfigStore{cfg: cfg, active: true}
+
+			enqueuer := NewEnqueuer(cfgStore, repo, payload)
+			err := enqueuer.Enqueue(context.Background(), Request{
+				RequestID:       "req-tts-async",
+				Protocol:        "openai_chat_completions",
+				Endpoint:        "/v1/tts",
+				Model:           "grok-4.5",
+				Body:            []byte(`{"messages":[{"role":"user","content":"` + secretTTS + `"}]}`),
+				Stage:           "http",
+				SuppressExcerpt: true,
+			})
+			require.NoError(t, err)
+			require.Empty(t, repo.createdSnapshot.RedactedPreview)
+			require.Empty(t, repo.createdSnapshot.FullPrompt)
+
+			// Simulate reloading the job row from PostgreSQL (where SuppressExcerpt
+			// is not a DB column, so the transient payload flag must restore it).
+			claimedJob := &Job{
+				ID:            repo.createJob.ID,
+				ClaimVersion:  1,
+				Attempts:      1,
+				MaxAttempts:   3,
+				ConfigVersion: cfg.ConfigVersion,
+				Snapshot:      repo.createdSnapshot,
+			}
+			claimedJob.Snapshot.SuppressExcerpt = false
+
+			var scannedChunks []string
+			scanner := PromptScannerFunc(func(_ context.Context, _ ActiveEndpoint, chunk string, _ []string) (*NormalizedResult, error) {
+				scannedChunks = append(scannedChunks, chunk)
+				return tc.scanResult, nil
+			})
+			runner := NewRunner(cfgStore, repo, payload, scanner, NewAtomicMetrics())
+			runner.clock = fixedClock{now: time.Unix(2_000, 0).UTC()}
+
+			err = runner.processJob(context.Background(), 0, cfg, claimedJob)
+			require.NoError(t, err)
+			require.Len(t, scannedChunks, 1)
+			require.Equal(t, secretTTS, scannedChunks[0], "scanner must inspect the real spoken text without internal markers")
+			require.Equal(t, 1, repo.completeCount)
+			require.Equal(t, 1, repo.eventCount)
+			require.True(t, repo.completedSnapshot.SuppressExcerpt)
+			require.Empty(t, repo.completedSnapshot.FullPrompt, "async worker must never reconstruct FullPrompt when SuppressExcerpt is true")
+			require.Empty(t, repo.completedSnapshot.RedactedPreview, "async worker must never persist RedactedPreview when SuppressExcerpt is true")
+		})
+	}
+
+	// Defensive repository/snapshot Redacted() enforcement.
+	leaked := PromptSnapshot{
+		RedactedPreview: "should-clear",
+		FullPrompt:      "should-clear",
+		ScanText:        "should-clear",
+		SuppressExcerpt: true,
+	}.Redacted()
+	require.Empty(t, leaked.RedactedPreview)
+	require.Empty(t, leaked.FullPrompt)
+	require.Empty(t, leaked.ScanText)
 }

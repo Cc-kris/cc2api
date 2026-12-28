@@ -100,6 +100,17 @@ func (d *coderOpenAIWSClientDialer) Dial(
 	} else if d.httpClient != nil {
 		opts.HTTPClient = d.httpClient
 	}
+	if HTTPUpstreamRedirectsDisabled(ctx) {
+		baseClient := opts.HTTPClient
+		if baseClient == nil {
+			baseClient = http.DefaultClient
+		}
+		noRedirectClient := *baseClient
+		noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		opts.HTTPClient = &noRedirectClient
+	}
 
 	conn, resp, err := coderws.Dial(ctx, targetURL, opts)
 	if err != nil {

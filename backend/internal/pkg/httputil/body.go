@@ -185,34 +185,82 @@ type idleBodyReadChunk struct {
 	err  error
 }
 
+func isRequestBodyReadTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrRequestBodyReadIdleTimeout) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 func readRequestBodyChunksWithIdleTimeout(ctx context.Context, body io.ReadCloser, w http.ResponseWriter, capHint int, idleTimeout time.Duration) (out []byte, total int64, retErr error) {
-	const (
-		chunkReadSize            = 32 * 1024
-		maxConsecutiveEmptyReads = 100
-	)
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
 	}
-
-	var rc *http.ResponseController
-	deadlineSupported := false
 	if w != nil {
-		rc = http.NewResponseController(w)
+		rc := http.NewResponseController(w)
 		if err := rc.SetReadDeadline(time.Now().Add(idleTimeout)); err == nil {
-			deadlineSupported = true
-			defer func() {
-				// Only clear the socket read deadline on normal body completion so
-				// keep-alive connections remain clean; on timeout/cancel keep the
-				// expired deadline so any in-flight body.Read exits immediately.
-				if retErr == nil {
-					_ = rc.SetReadDeadline(time.Time{})
-				}
-			}()
+			return readRequestBodyChunksWithSocketIdleDeadline(body, rc, capHint, idleTimeout)
 		}
 	}
+	return readRequestBodyChunksWithTimerIdleTimeout(ctx, body, capHint, idleTimeout)
+}
 
+// readRequestBodyChunksWithSocketIdleDeadline enforces a refreshable per-read
+// idle timeout synchronously using the underlying HTTP connection read deadline.
+// Avoiding a background reader goroutine prevents goroutine leaks and eliminates
+// select races between deadline expiry and request context cancellation.
+func readRequestBodyChunksWithSocketIdleDeadline(body io.ReadCloser, rc *http.ResponseController, capHint int, idleTimeout time.Duration) (out []byte, total int64, retErr error) {
+	const (
+		chunkReadSize            = 32 * 1024
+		maxConsecutiveEmptyReads = 100
+	)
+	defer func() {
+		// Clear the socket read deadline on normal completion so keep-alive
+		// connections remain clean for subsequent requests.
+		if retErr == nil {
+			_ = rc.SetReadDeadline(time.Time{})
+		}
+	}()
+
+	out = make([]byte, 0, capHint)
+	buf := make([]byte, chunkReadSize)
+	emptyReads := 0
+	for {
+		_ = rc.SetReadDeadline(time.Now().Add(idleTimeout))
+		n, err := body.Read(buf)
+		if n > 0 {
+			emptyReads = 0
+			out = append(out, buf[:n]...)
+			total += int64(n)
+		} else if err == nil {
+			emptyReads++
+			if emptyReads >= maxConsecutiveEmptyReads {
+				return nil, total, io.ErrNoProgress
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return out, total, nil
+			}
+			if isRequestBodyReadTimeoutError(err) {
+				return nil, total, ErrRequestBodyReadIdleTimeout
+			}
+			return nil, total, err
+		}
+	}
+}
+
+func readRequestBodyChunksWithTimerIdleTimeout(ctx context.Context, body io.ReadCloser, capHint int, idleTimeout time.Duration) (out []byte, total int64, retErr error) {
+	const (
+		chunkReadSize            = 32 * 1024
+		maxConsecutiveEmptyReads = 100
+	)
 	ch := make(chan idleBodyReadChunk, 1)
 	done := make(chan struct{})
 
@@ -252,6 +300,7 @@ func readRequestBodyChunksWithIdleTimeout(ctx context.Context, body io.ReadClose
 		}
 	}()
 
+	idleDeadline := time.Now().Add(idleTimeout)
 	timer := time.NewTimer(idleTimeout)
 	defer func() {
 		close(done)
@@ -264,12 +313,6 @@ func readRequestBodyChunksWithIdleTimeout(ctx context.Context, body io.ReadClose
 	}()
 
 	abortRead := func() {
-		if deadlineSupported && rc != nil {
-			// Interrupting via socket read deadline unblocks net/http's body.Read
-			// without contending on http.body's internal mutex.
-			_ = rc.SetReadDeadline(time.Now())
-			return
-		}
 		go func() { _ = body.Close() }()
 	}
 
@@ -281,12 +324,20 @@ func readRequestBodyChunksWithIdleTimeout(ctx context.Context, body io.ReadClose
 
 	for {
 		select {
-		case <-ctxDone:
-			abortRead()
-			return nil, total, ctx.Err()
 		case <-timer.C:
 			abortRead()
 			return nil, total, ErrRequestBodyReadIdleTimeout
+		case <-ctxDone:
+			abortRead()
+			select {
+			case <-timer.C:
+				return nil, total, ErrRequestBodyReadIdleTimeout
+			default:
+			}
+			if !time.Now().Before(idleDeadline) {
+				return nil, total, ErrRequestBodyReadIdleTimeout
+			}
+			return nil, total, ctx.Err()
 		case chunk, ok := <-ch:
 			if !ok {
 				return out, total, nil
@@ -294,9 +345,7 @@ func readRequestBodyChunksWithIdleTimeout(ctx context.Context, body io.ReadClose
 			if len(chunk.data) > 0 {
 				out = append(out, chunk.data...)
 				total += int64(len(chunk.data))
-				if deadlineSupported && rc != nil {
-					_ = rc.SetReadDeadline(time.Now().Add(idleTimeout))
-				}
+				idleDeadline = time.Now().Add(idleTimeout)
 				if !timer.Stop() {
 					select {
 					case <-timer.C:
@@ -308,6 +357,9 @@ func readRequestBodyChunksWithIdleTimeout(ctx context.Context, body io.ReadClose
 			if chunk.err != nil {
 				if errors.Is(chunk.err, io.EOF) {
 					return out, total, nil
+				}
+				if isRequestBodyReadTimeoutError(chunk.err) {
+					return nil, total, ErrRequestBodyReadIdleTimeout
 				}
 				return nil, total, chunk.err
 			}

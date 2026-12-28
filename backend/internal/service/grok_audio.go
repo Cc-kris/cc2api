@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -90,7 +91,7 @@ func (s *OpenAIGatewayService) ForwardGrokVoice(ctx context.Context, c *gin.Cont
 	} else if method != http.MethodGet && method != http.MethodDelete {
 		reqBody = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(upstreamCtx, method, targetURL, reqBody)
+	req, err := http.NewRequestWithContext(WithHTTPUpstreamRedirectsDisabled(upstreamCtx), method, targetURL, reqBody)
 	if err != nil {
 		return nil, err
 	}
@@ -120,8 +121,25 @@ func (s *OpenAIGatewayService) ForwardGrokVoice(ctx context.Context, c *gin.Cont
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	requestIDHeader := firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id"))
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		safeMsg := fmt.Sprintf("grok voice upstream status %d (redirect_blocked)", resp.StatusCode)
+		setOpsUpstreamError(c, resp.StatusCode, safeMsg, "")
+		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+			ProxyID:            opsUpstreamProxyID(account),
+			ProxyName:          opsUpstreamProxyName(account),
+			Platform:           account.Platform,
+			AccountID:          account.ID,
+			AccountName:        account.Name,
+			UpstreamStatusCode: resp.StatusCode,
+			UpstreamRequestID:  requestIDHeader,
+			Kind:               "http_error",
+			Message:            safeMsg,
+		})
+		return nil, fmt.Errorf("grok voice upstream redirect is not allowed (status=%d)", resp.StatusCode)
+	}
 	if resp.StatusCode >= 400 {
-		return s.handleGrokVoiceErrorResponse(ctx, resp, c, account, firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")), baseEndpoint)
+		return s.handleGrokVoiceErrorResponse(ctx, resp, c, account, requestIDHeader, baseEndpoint)
 	}
 	data, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
@@ -156,12 +174,16 @@ func (s *OpenAIGatewayService) handleGrokVoiceErrorResponse(
 ) (*OpenAIForwardResult, error) {
 	body := s.readUpstreamErrorBody(resp)
 	retryHere := isGrokMediaRequestPressure(resp.StatusCode, body)
-	if !retryHere {
-		s.handleGrokAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body)
-	}
-
 	category := grokVoiceUpstreamErrorCategory(resp.StatusCode, retryHere, body)
 	safeMsg := fmt.Sprintf("grok voice upstream status %d (%s)", resp.StatusCode, category)
+	if !retryHere {
+		// Override persisted/cached temp-unsched diagnostic text so raw Voice
+		// upstream bodies (which may echo spoken TTS text) are only matched in
+		// memory and never written to account DB state or Redis cache.
+		policyCtx := context.WithValue(ctx, upstreamErrorDiagnosticMessageKey{}, safeMsg)
+		s.handleGrokAccountUpstreamError(policyCtx, account, resp.StatusCode, resp.Header, body)
+	}
+
 	// Never record upstream error body or extracted error message text into Ops
 	// detail/message: upstream error responses can reflect spoken TTS text.
 	setOpsUpstreamError(c, resp.StatusCode, safeMsg, "")
@@ -292,12 +314,14 @@ func (s *OpenAIGatewayService) SelectGrokRealtimeCandidate(
 	if s.concurrencyService == nil || s.concurrencyService.cache == nil || account.Concurrency <= 0 {
 		return s.newSelectionResult(ctx, account, true, nil, nil)
 	}
-	schedCfg := s.schedulingConfig()
+	// Realtime pre-accept uses non-blocking single-try slot acquisition so a
+	// busy candidate never sits in a 30s wait queue consuming the 12s dial
+	// budget before idle candidates can be attempted.
 	waitPlan := &AccountWaitPlan{
 		AccountID:      account.ID,
 		MaxConcurrency: account.Concurrency,
-		Timeout:        schedCfg.FallbackWaitTimeout,
-		MaxWaiting:     schedCfg.FallbackMaxWaiting,
+		Timeout:        0,
+		MaxWaiting:     0,
 	}
 	return s.newSelectionResult(ctx, account, false, nil, waitPlan)
 }
@@ -372,7 +396,7 @@ func (s *OpenAIGatewayService) OpenGrokRealtime(ctx context.Context, account *Ac
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
-	conn, status, _, err := s.getOpenAIWSPassthroughDialer().Dial(ctx, u.String(), headers, proxyURL)
+	conn, status, _, err := s.getOpenAIWSPassthroughDialer().Dial(WithHTTPUpstreamRedirectsDisabled(ctx), u.String(), headers, proxyURL)
 	if err != nil {
 		if status <= 0 {
 			var wsDialErr *openAIWSDialError
@@ -403,10 +427,13 @@ func (s *OpenAIGatewayService) ProxyGrokRealtimeConn(ctx context.Context, c *gin
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
 	var audioObserved atomic.Bool
 
+	wg.Add(2)
 	// Upstream → client
 	go func() {
+		defer wg.Done()
 		for {
 			msg, readErr := conn.ReadMessage(ctx)
 			if readErr != nil {
@@ -425,6 +452,7 @@ func (s *OpenAIGatewayService) ProxyGrokRealtimeConn(ctx context.Context, c *gin
 
 	// Client → upstream (JSON events only)
 	go func() {
+		defer wg.Done()
 		for {
 			kind, msg, readErr := client.Read(ctx)
 			if readErr != nil {
@@ -449,7 +477,7 @@ func (s *OpenAIGatewayService) ProxyGrokRealtimeConn(ctx context.Context, c *gin
 		}
 	}()
 
-	return awaitGrokRealtimeAudioObserved(errCh, &audioObserved)
+	return awaitGrokRealtimeAudioObserved(errCh, cancel, func() { _ = conn.Close() }, &wg, &audioObserved)
 }
 
 // ProbeGrokRealtime performs the upstream WebSocket handshake without sending
@@ -463,10 +491,27 @@ func (s *OpenAIGatewayService) ProbeGrokRealtime(ctx context.Context, account *A
 	return upstream.Close()
 }
 
-// awaitGrokRealtimeAudioObserved MUST receive from errCh before loading audioObserved
-// so the relay has already updated the flag before it is inspected.
-func awaitGrokRealtimeAudioObserved(errCh <-chan error, audioObserved *atomic.Bool) (bool, error) {
+// awaitGrokRealtimeAudioObserved MUST receive the first termination signal,
+// cancel/unblock the opposite relay direction, wait for BOTH relay goroutines
+// to exit, and ONLY THEN load audioObserved so concurrent audio frames cannot
+// be missed on simultaneous shutdown.
+func awaitGrokRealtimeAudioObserved(
+	errCh <-chan error,
+	cancel context.CancelFunc,
+	closeUpstream func(),
+	wg *sync.WaitGroup,
+	audioObserved *atomic.Bool,
+) (bool, error) {
 	err := <-errCh
+	if cancel != nil {
+		cancel()
+	}
+	if closeUpstream != nil {
+		closeUpstream()
+	}
+	if wg != nil {
+		wg.Wait()
+	}
 	if audioObserved == nil {
 		return false, err
 	}
@@ -551,7 +596,7 @@ func estimateGrokVoiceAudioUsage(endpoint string, reqBody []byte, contentType st
 				}
 			}
 		}
-		if usedClientDuration && sizeFloor > 0 && secs < sizeFloor*0.5 {
+		if usedClientDuration && sizeFloor > 0 && secs < sizeFloor {
 			secs = sizeFloor
 		}
 		if secs <= 0 {

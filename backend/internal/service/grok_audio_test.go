@@ -3,10 +3,12 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -85,15 +87,31 @@ func TestForwardGrokVoice_RejectsUnknownEndpoint(t *testing.T) {
 }
 
 func TestAwaitGrokRealtimeAudioObservedReadsFlagAfterRelayExits(t *testing.T) {
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
 	var observed atomic.Bool
+	var upstreamClosed atomic.Bool
+	ctx, cancel := context.WithCancel(context.Background())
+
+	wg.Add(2)
+	// First goroutine exits immediately (e.g. client closed).
 	go func() {
-		observed.Store(true)
+		defer wg.Done()
 		errCh <- io.EOF
 	}()
-	got, err := awaitGrokRealtimeAudioObserved(errCh, &observed)
+	// Second goroutine finishes storing audioObserved only after cancel/close signals shutdown.
+	go func() {
+		defer wg.Done()
+		<-ctx.Done()
+		time.Sleep(15 * time.Millisecond)
+		observed.Store(true)
+		errCh <- context.Canceled
+	}()
+
+	got, err := awaitGrokRealtimeAudioObserved(errCh, cancel, func() { upstreamClosed.Store(true) }, &wg, &observed)
 	require.ErrorIs(t, err, io.EOF)
-	require.True(t, got, "audioObserved must be read after the relay returns, not before <-errCh")
+	require.True(t, upstreamClosed.Load())
+	require.True(t, got, "audioObserved must be read only after BOTH relay goroutines have exited")
 }
 
 func TestGrokRealtimeEventHasAudio(t *testing.T) {
@@ -326,16 +344,240 @@ func TestForwardGrokVoice_TTSAndSTTUsageEstimation(t *testing.T) {
 		require.NotNil(t, clientDur)
 		require.InDelta(t, 12.0/3600.0, clientDur.DurationOrUnits, 1e-12)
 
-		// 4. Client claims 0.1s while payload is 160KB (~10s at 16KB/s) and elapsed is 45s -> floored to sizeFloor, NOT elapsed.
+		// 4. Client claims 0.1s or 7.5s (0.5x~1.0x) while payload is 160KB (~10s at 16KB/s) and elapsed is 45s -> strictly clamped to sizeFloor.
 		bigBody := []byte(`{"duration_seconds":0.1,"pad":"` + strings.Repeat("a", 160000) + `"}`)
 		antiUnderbill := estimateGrokVoiceAudioUsage("stt", bigBody, "application/json", []byte(`{"text":"ok"}`), 45*time.Second)
 		require.NotNil(t, antiUnderbill)
 		wantFloor := float64(len(bigBody)) / 16000.0 / 3600.0
 		require.InDelta(t, wantFloor, antiUnderbill.DurationOrUnits, 1e-12)
 
+		midUnderbillBody := []byte(`{"duration_seconds":7.5,"pad":"` + strings.Repeat("a", 160000) + `"}`)
+		midUnderbill := estimateGrokVoiceAudioUsage("stt", midUnderbillBody, "application/json", []byte(`{"text":"ok"}`), 45*time.Second)
+		require.NotNil(t, midUnderbill)
+		require.InDelta(t, float64(len(midUnderbillBody))/16000.0/3600.0, midUnderbill.DurationOrUnits, 1e-12)
+
+		aboveFloorBody := []byte(`{"duration_seconds":15.0,"pad":"` + strings.Repeat("a", 160000) + `"}`)
+		aboveFloor := estimateGrokVoiceAudioUsage("stt", aboveFloorBody, "application/json", []byte(`{"text":"ok"}`), 45*time.Second)
+		require.NotNil(t, aboveFloor)
+		require.InDelta(t, 15.0/3600.0, aboveFloor.DurationOrUnits, 1e-12)
+
 		// 5. Empty body + no upstream duration + non-zero elapsed -> nil (never bills wall-clock latency).
 		require.Nil(t, estimateGrokVoiceAudioUsage("stt", nil, "audio/wav", []byte(`{"text":""}`), 30*time.Second))
 	})
+}
+
+func TestForwardGrokVoice_DisablesRedirectsAndRejects302(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := &grokVoiceTestHTTPUpstream{
+		responseCode: http.StatusFound,
+		responseBody: []byte(`redirecting to evil`),
+		responseHdr: http.Header{
+			"Location":     []string{"https://evil.example.test/steal-token"},
+			"X-Request-Id": []string{"req-302-1"},
+		},
+	}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	account := &Account{
+		ID:          90,
+		Name:        "grok-voice-302",
+		Platform:    PlatformGrok,
+		Type:        AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "xai-secret-key"},
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/tts", nil)
+
+	_, err := svc.ForwardGrokVoice(context.Background(), c, account, "tts", []byte(`{"input":"hello"}`), "application/json")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "redirect is not allowed")
+	require.True(t, HTTPUpstreamRedirectsDisabled(upstream.lastReq.Context()), "Voice HTTP requests must disable redirects")
+	require.Equal(t, http.StatusFound, c.GetInt(OpsUpstreamStatusCodeKey))
+	require.NotContains(t, c.GetString(OpsUpstreamErrorMessageKey), "evil.example.test")
+	require.Empty(t, c.GetString(OpsUpstreamErrorDetailKey))
+}
+
+type grokVoice403TempUnschedRepoStub struct {
+	rateLimitClearRepoStub
+	mu      sync.Mutex
+	reasons map[int64]string
+}
+
+func (r *grokVoice403TempUnschedRepoStub) SetTempUnschedulable(_ context.Context, id int64, _ time.Time, reason string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.reasons == nil {
+		r.reasons = map[int64]string{}
+	}
+	r.reasons[id] = reason
+	return nil
+}
+
+type grokVoiceTempUnschedCacheSpy struct {
+	mu     sync.Mutex
+	states map[int64]*TempUnschedState
+}
+
+func (c *grokVoiceTempUnschedCacheSpy) SetTempUnsched(_ context.Context, accountID int64, state *TempUnschedState) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.states == nil {
+		c.states = map[int64]*TempUnschedState{}
+	}
+	cp := *state
+	c.states[accountID] = &cp
+	return nil
+}
+
+func (c *grokVoiceTempUnschedCacheSpy) GetTempUnsched(context.Context, int64) (*TempUnschedState, error) {
+	return nil, nil
+}
+
+func (c *grokVoiceTempUnschedCacheSpy) DeleteTempUnsched(context.Context, int64) error {
+	return nil
+}
+
+func TestForwardGrokVoice_403TempUnschedNeverPersistsRawUpstreamBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const secretEcho = "SECRET_TTS_403_UPSTREAM_ECHO_9988"
+
+	accRepo := &grokVoice403TempUnschedRepoStub{}
+	cacheSpy := &grokVoiceTempUnschedCacheSpy{}
+	cfg := &config.Config{}
+	cfg.Gateway.LogUpstreamErrorBody = true
+	rateLimitSvc := NewRateLimitService(accRepo, nil, cfg, nil, cacheSpy)
+
+	upstream := &grokVoiceTestHTTPUpstream{
+		responseCode: http.StatusForbidden,
+		responseBody: []byte(`{"error":{"message":"forbidden_voice_trigger: ` + secretEcho + `"}}`),
+		responseHdr:  http.Header{"Content-Type": []string{"application/json"}, "X-Request-Id": []string{"xai-403-1"}},
+	}
+	svc := &OpenAIGatewayService{
+		cfg:              cfg,
+		accountRepo:      accRepo,
+		rateLimitService: rateLimitSvc,
+		httpUpstream:     upstream,
+	}
+	account := &Account{
+		ID:       95,
+		Name:     "grok-voice-403",
+		Platform: PlatformGrok,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":                    "xai-secret-key",
+			"temp_unschedulable_enabled": true,
+			"temp_unschedulable_rules": []any{
+				map[string]any{
+					"error_code":       float64(http.StatusForbidden),
+					"keywords":         []any{"forbidden_voice_trigger"},
+					"duration_minutes": float64(15),
+					"description":      "voice forbidden test",
+				},
+			},
+		},
+	}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/tts", nil)
+
+	_, err := svc.ForwardGrokVoice(context.Background(), c, account, "tts", []byte(`{"input":"`+secretEcho+`"}`), "application/json")
+	require.Error(t, err)
+
+	accRepo.mu.Lock()
+	dbReason, hasDB := accRepo.reasons[account.ID]
+	accRepo.mu.Unlock()
+	require.True(t, hasDB, "403 temp-unsched rule must still match in memory and persist account cooldown")
+	require.NotContains(t, dbReason, secretEcho, "persisted temp-unsched DB reason must not contain raw upstream body")
+	require.Contains(t, dbReason, "grok voice upstream status 403")
+
+	cacheSpy.mu.Lock()
+	cachedState := cacheSpy.states[account.ID]
+	cacheSpy.mu.Unlock()
+	require.NotNil(t, cachedState)
+	require.NotContains(t, cachedState.ErrorMessage, secretEcho, "cached TempUnschedState.ErrorMessage must not contain raw upstream body")
+	require.Contains(t, cachedState.ErrorMessage, "grok voice upstream status 403")
+
+	require.NotContains(t, c.GetString(OpsUpstreamErrorMessageKey), secretEcho)
+	require.Empty(t, c.GetString(OpsUpstreamErrorDetailKey))
+	rawEvents, exists := c.Get(OpsUpstreamErrorsKey)
+	require.True(t, exists)
+	for _, ev := range rawEvents.([]*OpsUpstreamErrorEvent) {
+		require.NotContains(t, ev.Message, secretEcho)
+		require.Empty(t, ev.Detail)
+		require.Empty(t, ev.UpstreamResponseBody)
+	}
+}
+
+func TestContentModerationSuppressExcerpt_APIErrorsNeverLeakBody(t *testing.T) {
+	const secretTTS = "SECRET_MODERATION_API_ECHO_TTS_7766"
+
+	for _, statusCode := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
+		t.Run(http.StatusText(statusCode), func(t *testing.T) {
+			var slogBuf bytes.Buffer
+			origLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&slogBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			t.Cleanup(func() { slog.SetDefault(origLogger) })
+
+			client := newContentModerationTestHTTPClient(
+				t,
+				statusCode,
+				`{"error":{"message":"cannot evaluate spoken input: `+secretTTS+`"}}`,
+				nil,
+			)
+			modCfg := ContentModerationConfig{
+				Enabled:       true,
+				Mode:          ContentModerationModePreBlock,
+				BaseURL:       contentModerationTestBaseURL,
+				Model:         "omni-moderation-latest",
+				APIKeys:       []string{"sk-mod-err-key"},
+				SampleRate:    100,
+				AllGroups:     true,
+				RecordNonHits: true,
+				RetryCount:    0,
+			}
+			rawCfg, err := json.Marshal(modCfg)
+			require.NoError(t, err)
+
+			repo := &contentModerationTestRepo{}
+			svc := NewContentModerationServiceWithHTTPClient(
+				&contentModerationTestSettingRepo{values: map[string]string{
+					SettingKeyRiskControlEnabled:      "true",
+					SettingKeyContentModerationConfig: string(rawCfg),
+				}},
+				repo, &contentModerationTestHashCache{}, nil, nil, nil, nil, nil, client,
+			)
+
+			decision, err := svc.Check(context.Background(), ContentModerationCheckInput{
+				RequestID:       "req-mod-err",
+				Endpoint:        "/v1/tts",
+				Provider:        PlatformGrok,
+				Protocol:        ContentModerationProtocolOpenAIChat,
+				Model:           "grok-4.5",
+				Body:            []byte(`{"messages":[{"role":"user","content":"` + secretTTS + `"}]}`),
+				SuppressExcerpt: true,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, decision)
+			require.True(t, decision.Allowed)
+
+			// 1. Application logs must not contain echoed TTS text.
+			require.NotContains(t, slogBuf.String(), secretTTS)
+			require.Contains(t, slogBuf.String(), "moderation api status")
+
+			// 2. Moderation DB log must have empty InputExcerpt and safe Error.
+			require.Len(t, repo.logs, 1)
+			require.Empty(t, repo.logs[0].InputExcerpt)
+			require.NotContains(t, repo.logs[0].Error, secretTTS)
+			require.Contains(t, repo.logs[0].Error, "moderation api status")
+
+			// 3. Key health LastError must not contain echoed TTS text.
+			statuses := svc.apiKeyStatuses(modCfg.APIKeys, modCfg.Engine)
+			require.Len(t, statuses, 1)
+			require.NotContains(t, statuses[0].LastError, secretTTS)
+			require.Contains(t, statuses[0].LastError, "moderation api status")
+		})
+	}
 }
 
 func TestForwardGrokVoice_UpstreamErrorsNeverLeakBodyToOpsOrResponse(t *testing.T) {
@@ -567,7 +809,67 @@ func TestProxyGrokRealtimeConn_ObservesBidirectionalAudio(t *testing.T) {
 		<-done
 		require.False(t, observed.Load())
 	})
+
+	t.Run("concurrent shutdown still observes audio from opposite direction", func(t *testing.T) {
+		releaseUpstreamAudio := make(chan struct{})
+		upstreamStarted := make(chan struct{})
+		var sentAudio atomic.Bool
+		concurrentUpstream := &delayedAudioGrokRealtimeWSConn{
+			onRead: func(ctx context.Context) ([]byte, error) {
+				if sentAudio.CompareAndSwap(false, true) {
+					close(upstreamStarted)
+					// Wait until client side closes and cancels relay ctx, then return
+					// the already-read audio frame before the upstream goroutine exits.
+					<-releaseUpstreamAudio
+					return []byte(`{"type":"response.audio.delta","delta":"AQID"}`), nil
+				}
+				return nil, io.EOF
+			},
+		}
+		var observed atomic.Bool
+		done := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := coderws.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.CloseNow() }()
+			svc := &OpenAIGatewayService{}
+			got, _ := svc.ProxyGrokRealtimeConn(r.Context(), nil, conn, &GrokRealtimeUpstream{conn: concurrentUpstream})
+			observed.Store(got)
+			close(done)
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		client, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+		require.NoError(t, err)
+		<-upstreamStarted
+		// Trigger client-side termination FIRST while upstream goroutine still holds an audio frame.
+		require.NoError(t, client.Close(coderws.StatusNormalClosure, "bye"))
+		time.Sleep(15 * time.Millisecond)
+		close(releaseUpstreamAudio)
+
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("ProxyGrokRealtimeConn leaked or deadlocked on concurrent shutdown")
+		}
+		require.True(t, observed.Load(), "must wait for both relay goroutines so concurrent audio observation is never lost")
+	})
 }
+
+type delayedAudioGrokRealtimeWSConn struct {
+	onRead func(ctx context.Context) ([]byte, error)
+}
+
+func (c *delayedAudioGrokRealtimeWSConn) WriteJSON(context.Context, any) error { return nil }
+func (c *delayedAudioGrokRealtimeWSConn) ReadMessage(ctx context.Context) ([]byte, error) {
+	return c.onRead(ctx)
+}
+func (c *delayedAudioGrokRealtimeWSConn) Ping(context.Context) error { return nil }
+func (c *delayedAudioGrokRealtimeWSConn) Close() error               { return nil }
 
 func TestGrokAudioRecordUsage_BillingFinanceAndForcedRequestID(t *testing.T) {
 	groupID := int64(501)

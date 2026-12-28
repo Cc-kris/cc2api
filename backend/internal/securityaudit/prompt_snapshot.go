@@ -21,7 +21,24 @@ var (
 	phonePattern  = regexp.MustCompile(`(?:\+?\d[\d\s().-]{8,}\d)`)
 )
 
-const promptAuditPrioritySeparator = "\x00SUB2API_PROMPT_AUDIT_PRIORITY_END\x00"
+const (
+	promptAuditPrioritySeparator     = "\x00SUB2API_PROMPT_AUDIT_PRIORITY_END\x00"
+	promptAuditSuppressExcerptPrefix = "\x00SUB2API_PROMPT_AUDIT_SUPPRESS_EXCERPT\x00"
+)
+
+func encodePromptAuditPayload(scanText string, suppressExcerpt bool) string {
+	if !suppressExcerpt {
+		return scanText
+	}
+	return promptAuditSuppressExcerptPrefix + scanText
+}
+
+func decodePromptAuditPayload(raw string) (string, bool) {
+	if trimmed, ok := strings.CutPrefix(raw, promptAuditSuppressExcerptPrefix); ok {
+		return trimmed, true
+	}
+	return raw, false
+}
 
 type promptSegment struct {
 	text string
@@ -73,7 +90,8 @@ func extractPromptSnapshot(req Request, latestTurnOnly bool) (PromptSnapshot, er
 		PromptHash: hex.EncodeToString(digest[:]), RedactedPreview: redactedPreview,
 		FullPrompt:   fullPrompt,
 		PromptLength: utf8.RuneCountInString(metadataText), MessageCount: len(segments), Stage: stage,
-		ScanText: scanText,
+		SuppressExcerpt: req.SuppressExcerpt,
+		ScanText:        scanText,
 	}, nil
 }
 

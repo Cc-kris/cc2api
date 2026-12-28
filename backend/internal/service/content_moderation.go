@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -1031,9 +1032,13 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 func (s *ContentModerationService) checkSync(ctx context.Context, input ContentModerationCheckInput, cfg *ContentModerationConfig, content ContentModerationInput, hashText string, queueDelay *int, allowBlock bool) *ContentModerationDecision {
 	allow := &ContentModerationDecision{Allowed: true, Action: ContentModerationActionAllow}
 	start := time.Now()
-	result, err := s.callModeration(ctx, cfg, content.ModerationInput())
+	result, err := s.callModerationWithOptions(ctx, cfg, content.ModerationInput(), input.SuppressExcerpt)
 	latency := int(time.Since(start).Milliseconds())
 	if err != nil {
+		errText := err.Error()
+		if input.SuppressExcerpt {
+			errText = moderationSafeErrorText(0, err)
+		}
 		slog.Warn("content_moderation.audit_api_failed",
 			"audit_engine", cfg.Engine,
 			"user_id", input.UserID,
@@ -1045,12 +1050,12 @@ func (s *ContentModerationService) checkSync(ctx context.Context, input ContentM
 			"allow_block", allowBlock,
 			"queue_delay_ms", queueDelay,
 			"latency_ms", latency,
-			"error", err)
+			"error", errText)
 		if queueDelay != nil {
 			s.asyncErrors.Add(1)
 		}
 		if cfg.RecordNonHits {
-			log := s.buildLog(input, cfg, ContentModerationActionError, false, "", 0, nil, content.ExcerptText(), &latency, queueDelay, err.Error())
+			log := s.buildLog(input, cfg, ContentModerationActionError, false, "", 0, nil, content.ExcerptText(), &latency, queueDelay, errText)
 			log.EngineMeta = moderationAttemptMeta(cfg)
 			_ = s.repo.CreateLog(ctx, log)
 		}
@@ -1434,7 +1439,40 @@ func (s *ContentModerationService) validateConfig(ctx context.Context, cfg *Cont
 	return nil
 }
 
+type moderationHTTPStatusError struct {
+	statusCode int
+}
+
+func (e *moderationHTTPStatusError) Error() string {
+	return fmt.Sprintf("moderation api status %d", e.statusCode)
+}
+
+func moderationSafeErrorText(httpStatus int, err error) string {
+	if httpStatus > 0 && (httpStatus < 200 || httpStatus >= 300) {
+		return fmt.Sprintf("moderation api status %d", httpStatus)
+	}
+	var statusErr *moderationHTTPStatusError
+	if errors.As(err, &statusErr) && statusErr != nil && statusErr.statusCode > 0 {
+		return fmt.Sprintf("moderation api status %d", statusErr.statusCode)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "moderation api request timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "moderation api request canceled"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "moderation api request timeout"
+	}
+	return "moderation api request failed"
+}
+
 func (s *ContentModerationService) callModeration(ctx context.Context, cfg *ContentModerationConfig, input any) (*moderationAPIResult, error) {
+	return s.callModerationWithOptions(ctx, cfg, input, false)
+}
+
+func (s *ContentModerationService) callModerationWithOptions(ctx context.Context, cfg *ContentModerationConfig, input any, suppressExcerpt bool) (*moderationAPIResult, error) {
 	attempts := cfg.RetryCount + 1
 	if attempts <= 0 {
 		attempts = 1
@@ -1451,13 +1489,17 @@ func (s *ContentModerationService) callModeration(ctx context.Context, cfg *Cont
 		}
 		start := time.Now()
 		httpStatus := 0
-		result, err := s.callModerationOnceWithInput(ctx, cfg, key, input, &httpStatus)
+		result, err := s.callModerationOnceWithInputOptions(ctx, cfg, key, input, &httpStatus, suppressExcerpt)
 		latency := int(time.Since(start).Milliseconds())
 		if err == nil {
 			s.markAPIKeySuccess(key, latency, httpStatus, cfg.Engine)
 			return result, nil
 		}
-		s.markAPIKeyError(key, err.Error(), latency, httpStatus, cfg.Engine)
+		keyErrText := err.Error()
+		if suppressExcerpt {
+			keyErrText = moderationSafeErrorText(httpStatus, err)
+		}
+		s.markAPIKeyError(key, keyErrText, latency, httpStatus, cfg.Engine)
 		lastErr = err
 		if httpStatus == http.StatusBadRequest {
 			break
@@ -1476,6 +1518,10 @@ func (s *ContentModerationService) callModeration(ctx context.Context, cfg *Cont
 }
 
 func (s *ContentModerationService) callModerationOnceWithInput(ctx context.Context, cfg *ContentModerationConfig, apiKey string, input any, httpStatus *int) (*moderationAPIResult, error) {
+	return s.callModerationOnceWithInputOptions(ctx, cfg, apiKey, input, httpStatus, false)
+}
+
+func (s *ContentModerationService) callModerationOnceWithInputOptions(ctx context.Context, cfg *ContentModerationConfig, apiKey string, input any, httpStatus *int, suppressExcerpt bool) (*moderationAPIResult, error) {
 	base := strings.TrimRight(cfg.BaseURL, "/")
 	endpoint, err := url.JoinPath(base, "/v1/moderations")
 	if err != nil {
@@ -1514,6 +1560,10 @@ func (s *ContentModerationService) callModerationOnceWithInput(ctx context.Conte
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if suppressExcerpt {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+			return nil, &moderationHTTPStatusError{statusCode: resp.StatusCode}
+		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return nil, fmt.Errorf("moderation api status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}

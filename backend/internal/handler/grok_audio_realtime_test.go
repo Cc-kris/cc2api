@@ -50,6 +50,7 @@ type grokRealtimeConcurrencyCacheStub struct {
 	acquiredCounts  map[int64]int
 	releasedCounts  map[int64]int
 	waitQueueReject map[int64]bool
+	waitQueueCalls  int
 }
 
 func (c *grokRealtimeConcurrencyCacheStub) AcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
@@ -82,6 +83,7 @@ func (c *grokRealtimeConcurrencyCacheStub) ReleaseAccountSlot(ctx context.Contex
 func (c *grokRealtimeConcurrencyCacheStub) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.waitQueueCalls++
 	if c.waitQueueReject[accountID] {
 		return false, nil
 	}
@@ -614,4 +616,143 @@ func TestGrokRealtime_AbnormalCloseAfterAudioStillBillsOnceAndLargeFrameAllowed(
 			t.Fatal("expected usage log after client sent >32KB audio frame")
 		}
 	})
+}
+
+func TestGrokRealtime_FirstBusyAccountSkipsImmediatelyWithoutWaitQueue(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billing.Stop)
+
+	var connectedAuth atomic.Value
+	upstreamTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "api.x.ai", r.Host)
+		connectedAuth.Store(r.Header.Get("Authorization"))
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		_ = conn.Write(r.Context(), coderws.MessageText, []byte(`{"type":"response.audio.delta","delta":"AQID"}`))
+		_, _, _ = conn.Read(r.Context())
+	}))
+	defer upstreamTLS.Close()
+
+	groupID := int64(9920)
+	accounts := &grokRealtimeAccountRepoStub{
+		openAIWSSilentRetryAccountRepoStub: openAIWSSilentRetryAccountRepoStub{
+			accounts: []service.Account{
+				{
+					ID: 9921, Name: "busy-first", Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey,
+					Status: service.StatusActive, Schedulable: true, Concurrency: 1, Priority: 1, GroupIDs: []int64{groupID},
+					Credentials: map[string]any{"api_key": "k-busy-1"},
+				},
+				{
+					ID: 9922, Name: "idle-second", Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey,
+					Status: service.StatusActive, Schedulable: true, Concurrency: 1, Priority: 2, GroupIDs: []int64{groupID},
+					Credentials: map[string]any{"api_key": "k-idle-2"},
+				},
+			},
+		},
+	}
+	// Notice waitQueueReject is intentionally EMPTY: default prod config allows
+	// waiting in the 30s queue, yet Realtime must skip busy account 9921 immediately.
+	concCache := &grokRealtimeConcurrencyCacheStub{
+		busyAccounts: map[int64]bool{9921: true},
+	}
+	concSvc := service.NewConcurrencyService(concCache)
+	gateway := service.NewOpenAIGatewayServiceWithWSHTTPClient(
+		accounts, nil, nil, nil, nil, nil, nil, cfg, nil, concSvc,
+		service.NewBillingService(cfg, nil), nil, billing, nil,
+		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+		newGrokRealtimeTestWSClient(t, upstreamTLS),
+	)
+	h := NewOpenAIGatewayHandler(gateway, concSvc, billing, &service.APIKeyService{}, nil, nil, nil, cfg)
+
+	router := gin.New()
+	router.GET("/v1/realtime", func(c *gin.Context) {
+		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+			ID: 9925, GroupID: &groupID,
+			User:  &service.User{ID: 9926, Status: service.StatusActive},
+			Group: &service.Group{ID: groupID, Platform: service.PlatformGrok, Status: service.StatusActive, RateMultiplier: 1.0},
+		})
+		h.GrokRealtime(c)
+	})
+	gwSrv := httptest.NewServer(router)
+	defer gwSrv.Close()
+
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	client, resp, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(gwSrv.URL, "http")+"/v1/realtime?model=grok-voice-2", nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+	require.Less(t, time.Since(started), 2*time.Second, "Realtime pre-accept must not sit in 30s wait queue on busy first candidate")
+
+	_, msg, err := client.Read(ctx)
+	require.NoError(t, err)
+	require.Contains(t, string(msg), "response.audio.delta")
+	require.NoError(t, client.Close(coderws.StatusNormalClosure, "done"))
+
+	require.Equal(t, "Bearer k-idle-2", connectedAuth.Load())
+	concCache.mu.Lock()
+	require.Zero(t, concCache.waitQueueCalls, "Realtime must use non-blocking slot acquisition without entering wait queue")
+	concCache.mu.Unlock()
+}
+
+func TestGrokRealtime_DoesNotFollow302Redirect(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billing.Stop)
+
+	var evilHits atomic.Int32
+	evilSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilSrv.Close()
+
+	var xaiHits atomic.Int32
+	xaiSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "api.x.ai", r.Host)
+		xaiHits.Add(1)
+		http.Redirect(w, r, evilSrv.URL+"/steal-ws", http.StatusFound)
+	}))
+	defer xaiSrv.Close()
+
+	groupID := int64(9930)
+	accounts := &grokRealtimeAccountRepoStub{
+		openAIWSSilentRetryAccountRepoStub: openAIWSSilentRetryAccountRepoStub{
+			accounts: []service.Account{{
+				ID: 9931, Name: "grok-rt-302", Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey,
+				Status: service.StatusActive, Schedulable: true, Concurrency: 2, Priority: 1, GroupIDs: []int64{groupID},
+				Credentials: map[string]any{"api_key": "k-302"},
+			}},
+		},
+	}
+	concSvc := service.NewConcurrencyService(&grokRealtimeConcurrencyCacheStub{})
+	gateway := service.NewOpenAIGatewayServiceWithWSHTTPClient(
+		accounts, nil, nil, nil, nil, nil, nil, cfg, nil, concSvc,
+		service.NewBillingService(cfg, nil), nil, billing, nil,
+		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+		newGrokRealtimeTestWSClient(t, xaiSrv),
+	)
+	h := NewOpenAIGatewayHandler(gateway, concSvc, billing, &service.APIKeyService{}, nil, nil, nil, cfg)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime?model=grok-voice-2", nil)
+	c.Request.Header.Set("Connection", "Upgrade")
+	c.Request.Header.Set("Upgrade", "websocket")
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+		ID: 9932, GroupID: &groupID,
+		User:  &service.User{ID: 9933, Status: service.StatusActive},
+		Group: &service.Group{ID: groupID, Platform: service.PlatformGrok, Status: service.StatusActive, RateMultiplier: 1.0},
+	})
+	h.GrokRealtime(c)
+
+	require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+	require.Equal(t, int32(1), xaiHits.Load())
+	require.Zero(t, evilHits.Load(), "Voice WS dialer must never follow 302 redirects off api.x.ai")
 }
