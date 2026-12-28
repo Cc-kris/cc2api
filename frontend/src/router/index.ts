@@ -15,7 +15,7 @@ import { getSetupStatus } from '@/api/setup'
 import { canAccessAdminPath, resolveAdminHomePath } from '@/utils/adminAccess'
 import { FINANCE_MODULE_ENABLED } from '@/utils/featureFlags'
 import { resolveCompletedSetupRedirectPath } from './setupRedirect'
-import { resolveHomeRedirectPath } from './homeRedirect'
+import { buildHomeRedirectLocation } from './homeRedirect'
 import { resolveLoginRedirect } from './loginRedirect'
 import { resolveRouteDocumentTitle } from './title'
 
@@ -38,10 +38,11 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/home',
     name: 'Home',
-    redirect: () => {
+    redirect: (to) => {
       const authStore = useAuthStore()
       const appStore = useAppStore()
-      return resolveHomeRedirectPath(
+      return buildHomeRedirectLocation(
+        to,
         authStore.isAuthenticated,
         authStore.isAdmin,
         appStore.backendModeEnabled,
@@ -193,10 +194,11 @@ const routes: RouteRecordRaw[] = [
   // ==================== User Routes ====================
   {
     path: '/',
-    redirect: () => {
+    redirect: (to) => {
       const authStore = useAuthStore()
       const appStore = useAppStore()
-      return resolveHomeRedirectPath(
+      return buildHomeRedirectLocation(
+        to,
         authStore.isAuthenticated,
         authStore.isAdmin,
         appStore.backendModeEnabled,
@@ -897,7 +899,8 @@ router.beforeEach(async (to, _from, next) => {
 
   if (to.path === '/' || to.path === '/home') {
     next(
-      resolveHomeRedirectPath(
+      buildHomeRedirectLocation(
+        to,
         authStore.isAuthenticated,
         authStore.isAdmin,
         appStore.backendModeEnabled,

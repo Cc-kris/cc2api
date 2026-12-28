@@ -1,3 +1,4 @@
+import type { LocationQuery, RouteLocationNormalized } from 'vue-router'
 import { resolveAdminHomePath } from '@/utils/adminAccess'
 
 /**
@@ -17,4 +18,21 @@ export function resolveHomeRedirectPath(
     return '/login'
   }
   return isAdmin ? '/admin/dashboard' : resolveAdminHomePath(role)
+}
+
+/**
+ * Builds a redirect location for `/` and `/home` while preserving query and hash.
+ */
+export function buildHomeRedirectLocation(
+  to: Pick<RouteLocationNormalized, 'query' | 'hash'>,
+  isAuthenticated: boolean,
+  isAdmin: boolean,
+  backendModeEnabled: boolean,
+  role?: unknown
+): { path: string; query: LocationQuery; hash: string } {
+  return {
+    path: resolveHomeRedirectPath(isAuthenticated, isAdmin, backendModeEnabled, role),
+    query: to.query,
+    hash: to.hash
+  }
 }
