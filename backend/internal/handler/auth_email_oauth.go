@@ -77,9 +77,15 @@ func (h *AuthHandler) emailOAuthStart(c *gin.Context, provider string) {
 		redirectTo = emailOAuthDefaultRedirect
 	}
 
+	redirectCookieValue, err := h.encodeOAuthRedirectCookieValue(c.Request.Context(), provider, state, redirectTo)
+	if err != nil {
+		response.ErrorFrom(c, infraerrors.InternalServer("OAUTH_REDIRECT_STORE_FAILED", "failed to store oauth redirect").WithCause(err))
+		return
+	}
+
 	secureCookie := isRequestHTTPS(c)
 	emailOAuthSetCookie(c, emailOAuthStateCookieName, encodeCookieValue(state), secureCookie)
-	emailOAuthSetCookie(c, emailOAuthRedirectCookie, encodeCookieValue(redirectTo), secureCookie)
+	emailOAuthSetCookie(c, emailOAuthRedirectCookie, redirectCookieValue, secureCookie)
 	emailOAuthSetCookie(c, emailOAuthProviderCookie, encodeCookieValue(provider), secureCookie)
 	if affCode := strings.TrimSpace(firstNonEmpty(c.Query("aff_code"), c.Query("aff"))); affCode != "" {
 		emailOAuthSetCookie(c, emailOAuthAffiliateCookie, encodeCookieValue(affCode), secureCookie)
@@ -133,8 +139,7 @@ func (h *AuthHandler) emailOAuthCallback(c *gin.Context, provider string) {
 		redirectOAuthError(c, frontendCallback, "invalid_state", "invalid oauth provider", "")
 		return
 	}
-	redirectTo, _ := readCookieDecoded(c, emailOAuthRedirectCookie)
-	redirectTo = sanitizeFrontendRedirectPath(redirectTo)
+	redirectTo := h.resolveOAuthRedirectFromCookie(c, emailOAuthRedirectCookie, provider, state)
 	if redirectTo == "" {
 		redirectTo = emailOAuthDefaultRedirect
 	}

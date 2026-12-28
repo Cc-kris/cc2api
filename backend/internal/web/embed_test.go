@@ -563,6 +563,8 @@ func TestFrontendServer_Middleware(t *testing.T) {
 			"/register?aff=VNV7XKPA6UGU",
 			"/legal/terms",
 			"/auth/oidc/callback",
+			"/auth/dingtalk/callback",
+			"/auth/dingtalk/email-completion",
 			"/payment/result",
 		}
 
@@ -716,7 +718,15 @@ func TestServeEmbeddedFrontend(t *testing.T) {
 		router := gin.New()
 		router.Use(middleware)
 
-		spaPaths := []string{"/login", "/register?aff=VNV7XKPA6UGU", "/legal/terms", "/auth/wechat/callback", "/payment/result"}
+		spaPaths := []string{
+			"/login",
+			"/register?aff=VNV7XKPA6UGU",
+			"/legal/terms",
+			"/auth/wechat/callback",
+			"/auth/dingtalk/callback",
+			"/auth/dingtalk/email-completion",
+			"/payment/result",
+		}
 
 		for _, path := range spaPaths {
 			t.Run(path, func(t *testing.T) {
@@ -800,6 +810,73 @@ func TestServeEmbeddedFrontend(t *testing.T) {
 }
 
 // Tests for HTMLCache
+func TestEmbeddedFrontend_DingTalkPublicRoutesAndPrivateBoundaries(t *testing.T) {
+	server, err := NewFrontendServer(&mockSettingsProvider{
+		settings: map[string]string{"test": "value"},
+	})
+	require.NoError(t, err)
+
+	middlewares := map[string]gin.HandlerFunc{
+		"injected": server.Middleware(),
+		"legacy":   ServeEmbeddedFrontend(),
+	}
+
+	publicDingTalkPaths := []string{
+		"/auth/dingtalk/callback",
+		"/auth/dingtalk/callback?code=dt-code&state=dt-state",
+		"/auth/dingtalk/email-completion",
+		"/auth/dingtalk/email-completion/",
+	}
+
+	for name, mw := range middlewares {
+		t.Run(name, func(t *testing.T) {
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				c.Set(middleware.CSPNonceKey, "test-nonce")
+				c.Next()
+			})
+			router.Use(mw)
+
+			for _, p := range publicDingTalkPaths {
+				t.Run("public/"+p, func(t *testing.T) {
+					w := httptest.NewRecorder()
+					req := httptest.NewRequest(http.MethodGet, p, nil)
+					router.ServeHTTP(w, req)
+
+					require.Equal(t, http.StatusOK, w.Code)
+					assert.Contains(t, w.Header().Get("Content-Type"), "text/html")
+					assert.Equal(t, robotsNoIndexHeader, w.Header().Get("X-Robots-Tag"))
+				})
+			}
+
+			// Verify landing paths and MCP OAuth authorize remain private (302 to /login).
+			for _, p := range []string{"/", "/home"} {
+				t.Run("private_landing/"+p, func(t *testing.T) {
+					w := httptest.NewRecorder()
+					req := httptest.NewRequest(http.MethodGet, p, nil)
+					router.ServeHTTP(w, req)
+
+					require.Equal(t, http.StatusFound, w.Code)
+					assert.Equal(t, frontendLoginPath, w.Header().Get("Location"))
+				})
+			}
+
+			t.Run("private_mcp_authorize_preserves_redirect", func(t *testing.T) {
+				mcpPath := "/oauth/mcp/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fclient.example%2Fcb%3Fa%3D1%26b%3D2&state=s%2B1"
+				w := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodGet, mcpPath, nil)
+				router.ServeHTTP(w, req)
+
+				require.Equal(t, http.StatusFound, w.Code)
+				location, locErr := w.Result().Location()
+				require.NoError(t, locErr)
+				assert.Equal(t, frontendLoginPath, location.Path)
+				assert.Equal(t, mcpPath, location.Query().Get("redirect"))
+			})
+		})
+	}
+}
+
 func TestHTMLCache(t *testing.T) {
 	t.Run("new_cache_returns_nil", func(t *testing.T) {
 		cache := NewHTMLCache()

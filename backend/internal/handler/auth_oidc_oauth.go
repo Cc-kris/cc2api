@@ -141,9 +141,15 @@ func (h *AuthHandler) OIDCOAuthStart(c *gin.Context) {
 		return
 	}
 
+	redirectCookieValue, err := h.encodeOAuthRedirectCookieValue(c.Request.Context(), "oidc", state, redirectTo)
+	if err != nil {
+		response.ErrorFrom(c, infraerrors.InternalServer("OAUTH_REDIRECT_STORE_FAILED", "failed to store oauth redirect").WithCause(err))
+		return
+	}
+
 	secureCookie := isRequestHTTPS(c)
 	oidcSetCookie(c, oidcOAuthStateCookieName, encodeCookieValue(state), oidcOAuthCookieMaxAgeSec, secureCookie)
-	oidcSetCookie(c, oidcOAuthRedirectCookie, encodeCookieValue(redirectTo), oidcOAuthCookieMaxAgeSec, secureCookie)
+	oidcSetCookie(c, oidcOAuthRedirectCookie, redirectCookieValue, oidcOAuthCookieMaxAgeSec, secureCookie)
 	intent := normalizeOAuthIntent(c.Query("intent"))
 	oidcSetCookie(c, oidcOAuthIntentCookieName, encodeCookieValue(intent), oidcOAuthCookieMaxAgeSec, secureCookie)
 	setOAuthPendingBrowserCookie(c, browserSessionKey, secureCookie)
@@ -237,8 +243,7 @@ func (h *AuthHandler) OIDCOAuthCallback(c *gin.Context) {
 		return
 	}
 
-	redirectTo, _ := readCookieDecoded(c, oidcOAuthRedirectCookie)
-	redirectTo = sanitizeFrontendRedirectPath(redirectTo)
+	redirectTo := h.resolveOAuthRedirectFromCookie(c, oidcOAuthRedirectCookie, "oidc", state)
 	if redirectTo == "" {
 		redirectTo = oidcOAuthDefaultRedirectTo
 	}

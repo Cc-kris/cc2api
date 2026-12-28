@@ -409,6 +409,8 @@ func isPublicFrontendRoute(path string) bool {
 		"/auth/wechat/callback",
 		"/auth/wechat/payment/callback",
 		"/auth/oidc/callback",
+		"/auth/dingtalk/callback",
+		"/auth/dingtalk/email-completion",
 		"/forgot-password",
 		"/reset-password",
 		"/key-usage",
