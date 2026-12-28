@@ -42,7 +42,7 @@ const (
 	linuxDoOAuthDefaultRedirectTo  = "/dashboard"
 	linuxDoOAuthDefaultFrontendCB  = "/auth/linuxdo/callback"
 
-	linuxDoOAuthMaxRedirectLen      = 2048
+	linuxDoOAuthMaxRedirectLen      = oauthMaxRedirectLen
 	linuxDoOAuthMaxFragmentValueLen = 512
 	linuxDoOAuthMaxSubjectLen       = 64 - len("linuxdo-")
 
@@ -108,9 +108,15 @@ func (h *AuthHandler) LinuxDoOAuthStart(c *gin.Context) {
 		return
 	}
 
+	redirectCookieValue, err := h.encodeOAuthRedirectCookieValue(c.Request.Context(), "linuxdo", state, redirectTo)
+	if err != nil {
+		response.ErrorFrom(c, infraerrors.InternalServer("OAUTH_REDIRECT_STORE_FAILED", "failed to store oauth redirect").WithCause(err))
+		return
+	}
+
 	secureCookie := isRequestHTTPS(c)
 	setCookie(c, linuxDoOAuthStateCookieName, encodeCookieValue(state), linuxDoOAuthCookieMaxAgeSec, secureCookie)
-	setCookie(c, linuxDoOAuthRedirectCookie, encodeCookieValue(redirectTo), linuxDoOAuthCookieMaxAgeSec, secureCookie)
+	setCookie(c, linuxDoOAuthRedirectCookie, redirectCookieValue, linuxDoOAuthCookieMaxAgeSec, secureCookie)
 	intent := normalizeOAuthIntent(c.Query("intent"))
 	setCookie(c, linuxDoOAuthIntentCookieName, encodeCookieValue(intent), linuxDoOAuthCookieMaxAgeSec, secureCookie)
 	setOAuthPendingBrowserCookie(c, browserSessionKey, secureCookie)
@@ -193,8 +199,7 @@ func (h *AuthHandler) LinuxDoOAuthCallback(c *gin.Context) {
 		return
 	}
 
-	redirectTo, _ := readCookieDecoded(c, linuxDoOAuthRedirectCookie)
-	redirectTo = sanitizeFrontendRedirectPath(redirectTo)
+	redirectTo := h.resolveOAuthRedirectFromCookie(c, linuxDoOAuthRedirectCookie, "linuxdo", state)
 	if redirectTo == "" {
 		redirectTo = linuxDoOAuthDefaultRedirectTo
 	}
@@ -812,28 +817,13 @@ func redirectOAuthError(c *gin.Context, frontendCallback string, code string, me
 func redirectOAuthTokenPair(c *gin.Context, frontendCallback string, tokenPair *service.TokenPair, redirectTo string) {
 	fragment := url.Values{}
 	if tokenPair != nil {
-		fragment.Set("access_token", truncateFragmentValue(tokenPair.AccessToken))
-		fragment.Set("refresh_token", truncateFragmentValue(tokenPair.RefreshToken))
+		fragment.Set("access_token", strings.TrimSpace(tokenPair.AccessToken))
+		fragment.Set("refresh_token", strings.TrimSpace(tokenPair.RefreshToken))
 		fragment.Set("expires_in", strconv.Itoa(tokenPair.ExpiresIn))
 		fragment.Set("token_type", "Bearer")
 	}
-	if redirect := strings.TrimSpace(redirectTo); redirect != "" {
-		originalRedirect := redirect
-		for range 2 {
-			decoded, err := url.QueryUnescape(redirect)
-			if err != nil || decoded == redirect {
-				break
-			}
-			redirect = decoded
-		}
-		if redirect != originalRedirect {
-			if sanitized := sanitizeFrontendRedirectPath(redirect); sanitized != "" {
-				redirect = sanitized
-			} else {
-				redirect = originalRedirect
-			}
-		}
-		fragment.Set("redirect", truncateFragmentValue(redirect))
+	if redirect := sanitizeFrontendRedirectPath(redirectTo); redirect != "" {
+		fragment.Set("redirect", redirect)
 	}
 	redirectWithFragment(c, frontendCallback, fragment)
 }
@@ -849,7 +839,18 @@ func redirectWithFragment(c *gin.Context, frontendCallback string, fragment url.
 		c.Redirect(http.StatusFound, linuxDoOAuthDefaultRedirectTo)
 		return
 	}
-	u.Fragment = fragment.Encode()
+	encodedFragment := fragment.Encode()
+	if encodedFragment != "" {
+		u.RawFragment = encodedFragment
+		if unescaped, unescapeErr := url.PathUnescape(encodedFragment); unescapeErr == nil {
+			u.Fragment = unescaped
+		} else {
+			u.Fragment = encodedFragment
+		}
+	} else {
+		u.Fragment = ""
+		u.RawFragment = ""
+	}
 	c.Header("Cache-Control", "no-store")
 	c.Header("Pragma", "no-cache")
 	c.Redirect(http.StatusFound, u.String())
@@ -976,24 +977,48 @@ func singleLine(value string) string {
 }
 
 func sanitizeFrontendRedirectPath(path string) string {
-	path = strings.TrimSpace(path)
-	if path == "" {
+	// Trim only ASCII spaces so control characters (e.g. \t, \r, \n, NUL) are always rejected.
+	path = strings.Trim(path, " ")
+	if path == "" || len(path) > oauthMaxRedirectLen {
 		return ""
 	}
-	if len(path) > linuxDoOAuthMaxRedirectLen {
+	for i := 0; i < len(path); i++ {
+		b := path[i]
+		if b < 0x20 || b == 0x7f {
+			return ""
+		}
+	}
+
+	// 严格分离路径与 query/fragment：仅对路径部分校验同源相对路径规则，
+	// 允许 query 合法携带 redirect_uri=https://... / resource=https://... 等参数。
+	pathPart := path
+	if idx := strings.IndexAny(path, "?#"); idx >= 0 {
+		pathPart = path[:idx]
+	}
+	if !strings.HasPrefix(pathPart, "/") {
 		return ""
 	}
-	// 只允许同源相对路径（避免开放重定向）。
-	if !strings.HasPrefix(path, "/") {
+	if strings.HasPrefix(pathPart, "//") {
 		return ""
 	}
-	if strings.HasPrefix(path, "//") {
+	if strings.Contains(pathPart, "\\") {
 		return ""
 	}
-	if strings.Contains(path, "://") {
+	if strings.Contains(pathPart, "://") {
 		return ""
 	}
-	if strings.ContainsAny(path, "\r\n") {
+
+	parsed, err := url.Parse(path)
+	if err != nil {
+		return ""
+	}
+	if parsed.Scheme != "" || parsed.Host != "" || parsed.Opaque != "" || parsed.User != nil {
+		return ""
+	}
+	if !strings.HasPrefix(parsed.Path, "/") || strings.HasPrefix(parsed.Path, "//") {
+		return ""
+	}
+	if strings.Contains(parsed.Path, "\\") || strings.Contains(parsed.Path, "://") {
 		return ""
 	}
 	return path

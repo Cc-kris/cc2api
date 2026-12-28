@@ -24,6 +24,9 @@ func RegisterAuthRoutes(
 ) {
 	// 创建速率限制器
 	rateLimiter := middleware.NewRateLimiter(redisClient)
+	if h != nil && h.Auth != nil && redisClient != nil {
+		h.Auth.SetOAuthRedirectRedisClient(redisClient)
+	}
 
 	// 公开接口
 	auth := v1.Group("/auth")

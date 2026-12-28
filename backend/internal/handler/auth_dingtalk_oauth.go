@@ -140,9 +140,15 @@ func (h *AuthHandler) DingTalkOAuthStart(c *gin.Context) {
 		return
 	}
 
+	redirectCookieValue, err := h.encodeOAuthRedirectCookieValue(c.Request.Context(), "dingtalk", state, redirectTo)
+	if err != nil {
+		response.ErrorFrom(c, infraerrors.InternalServer("OAUTH_REDIRECT_STORE_FAILED", "failed to store oauth redirect").WithCause(err))
+		return
+	}
+
 	secureCookie := isRequestHTTPS(c)
 	setDingTalkCookie(c, dingTalkOAuthStateCookieName, encodeCookieValue(state), dingTalkOAuthCookieMaxAgeSec, secureCookie)
-	setDingTalkCookie(c, dingTalkOAuthRedirectCookie, encodeCookieValue(redirectTo), dingTalkOAuthCookieMaxAgeSec, secureCookie)
+	setDingTalkCookie(c, dingTalkOAuthRedirectCookie, redirectCookieValue, dingTalkOAuthCookieMaxAgeSec, secureCookie)
 
 	intent := normalizeOAuthIntent(c.Query("intent"))
 	setDingTalkCookie(c, dingTalkOAuthIntentCookieName, encodeCookieValue(intent), dingTalkOAuthCookieMaxAgeSec, secureCookie)
@@ -327,7 +333,10 @@ func (h *AuthHandler) DingTalkOAuthCallback(c *gin.Context) {
 		redirectOAuthError(c, frontendCallback, "csrf", "state mismatch", "")
 		return
 	}
-	redirectTo, _ := readCookieDecoded(c, dingTalkOAuthRedirectCookie)
+	redirectTo := h.resolveOAuthRedirectFromCookie(c, dingTalkOAuthRedirectCookie, "dingtalk", state)
+	if redirectTo == "" {
+		redirectTo = dingTalkOAuthDefaultRedirectTo
+	}
 	intent, _ := readCookieDecoded(c, dingTalkOAuthIntentCookieName)
 	intent = normalizeOAuthIntent(intent)
 	browserSessionKey, _ := readOAuthPendingBrowserCookie(c)

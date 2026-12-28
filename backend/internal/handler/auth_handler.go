@@ -37,6 +37,9 @@ type AuthHandler struct {
 
 	dingTalkClientInstance *DingTalkClient
 	dingTalkClientMu       sync.Mutex
+
+	oauthRedirectStoreMu sync.Mutex
+	oauthRedirectStore   oauthRedirectStore
 }
 
 // NewAuthHandler creates a new AuthHandler
