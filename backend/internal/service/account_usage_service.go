@@ -215,6 +215,7 @@ type UsageInfo struct {
 	UpdatedAt          *time.Time     `json:"updated_at,omitempty"`           // 更新时间
 	FiveHour           *UsageProgress `json:"five_hour"`                      // 5小时窗口
 	SevenDay           *UsageProgress `json:"seven_day,omitempty"`            // 7天窗口
+	Monthly            *UsageProgress `json:"monthly,omitempty"`              // 30天/月度窗口（ClinePass / Command Code）
 	SevenDaySonnet     *UsageProgress `json:"seven_day_sonnet,omitempty"`     // 7天Sonnet窗口
 	SevenDayFable      *UsageProgress `json:"seven_day_fable,omitempty"`      // 7天Fable窗口（响应头 7d_oi）
 	GeminiSharedDaily  *UsageProgress `json:"gemini_shared_daily,omitempty"`  // Gemini shared pool RPD (Google One / Code Assist)
@@ -474,7 +475,7 @@ func (s *AccountUsageService) readUsage(ctx context.Context, account *Account, o
 		return NewOllamaUsageService(s.usageLogRepo).localEstimate(ctx, accountID, now)
 	}
 
-	if isDomesticOpenAICompatiblePlatform(account.Platform) {
+	if isDomesticOpenAICompatiblePlatform(account.Platform) || (!opts.monitor && (account.clineAccountAPISupported() || account.commandCodeUsageSupported())) {
 		if !opts.monitor && s.cnQuotaService == nil && s.cnBalanceService == nil {
 			return &UsageInfo{Source: "unknown", ErrorCode: "quota_unconfigured", Error: "domestic provider quota resolver is not configured"}, nil
 		}

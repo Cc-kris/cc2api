@@ -245,6 +245,8 @@ func applyCNCodingUsage(info *UsageInfo, tiers []CNQuotaTier) {
 			info.FiveHour = progress
 		case "weekly":
 			info.SevenDay = progress
+		case "monthly":
+			info.Monthly = progress
 		}
 	}
 }

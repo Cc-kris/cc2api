@@ -47,7 +47,7 @@ func validateProviderMode(provider, mode string) error {
 // monitorAccountQuotaCapability rejects account combinations without a usable
 // quota source. Passive monitors only use gateway telemetry and skip this check.
 func monitorAccountQuotaCapability(account *Account) error {
-	if account == nil {
+	if account == nil || !isSupportedProvider(account.Platform) {
 		return ErrChannelMonitorAccountNotSupportable
 	}
 	switch account.Platform {

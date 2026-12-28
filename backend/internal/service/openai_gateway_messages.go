@@ -627,6 +627,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeMessages(ctx context.Con
 	if originalModel == "" {
 		return nil, errors.New("model is required")
 	}
+	ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
 	request.Model = upstreamModel
@@ -649,13 +650,12 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeMessages(ctx context.Con
 		}
 		return nil, err
 	}
-	baseURL := account.GetOpenAIBaseURLForProtocol(OpenAIAPIProtocolAnthropic)
-	validatedURL, err := s.validateUpstreamBaseURL(baseURL)
+	targetURL, err := s.nativeAnthropicTargetURL(account)
 	if err != nil {
-		return nil, fmt.Errorf("invalid anthropic base_url: %w", err)
+		return nil, err
 	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
-	req, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, buildOpenAIEndpointURL(validatedURL, "/v1/messages"), bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(payload))
 	releaseUpstreamCtx()
 	if err != nil {
 		return nil, fmt.Errorf("build Anthropic Messages request: %w", err)
@@ -836,6 +836,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	if originalModel == "" {
 		return nil, errors.New("model is required")
 	}
+	ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 	applyOpenAICompatModelNormalization(&anthropicReq)
 	normalizedModel := strings.TrimSpace(anthropicReq.Model)
 	chatReq, err := apicompat.AnthropicToChatCompletionsRequest(&anthropicReq)

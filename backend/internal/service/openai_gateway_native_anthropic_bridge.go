@@ -150,6 +150,28 @@ func writeNativeAnthropicOpenAIErrorResponse(c *gin.Context, statusCode int, res
 	return fmt.Errorf("upstream native Anthropic returned HTTP %d: %s", statusCode, errMsg)
 }
 
+func (s *OpenAIGatewayService) nativeAnthropicTargetURL(account *Account) (string, error) {
+	baseURL := strings.TrimSpace(account.GetOpenAIBaseURLForProtocol(OpenAIAPIProtocolAnthropic))
+	if baseURL == "" {
+		return "", errors.New("anthropic base_url is not configured")
+	}
+	validatedURL := strings.TrimRight(baseURL, "/")
+	if s != nil && s.cfg != nil {
+		var err error
+		validatedURL, err = s.validateUpstreamBaseURL(baseURL)
+		if err != nil {
+			return "", fmt.Errorf("invalid anthropic base_url: %w", err)
+		}
+	}
+	return nativeAnthropicMessagesURL(account, validatedURL), nil
+}
+
+// nativeAnthropicMessagesURL 由已校验的 Anthropic 协议基址拼出 messages 端点，转发与
+// 连接测试共用版本感知拼接，避免基址带 /v1 时出现 /v1/v1/messages。
+func nativeAnthropicMessagesURL(_ *Account, validatedBaseURL string) string {
+	return buildOpenAIEndpointURL(validatedBaseURL, "/v1/messages")
+}
+
 func (s *OpenAIGatewayService) sendNativeAnthropicUpstreamRequest(
 	ctx context.Context,
 	c *gin.Context,
@@ -165,13 +187,12 @@ func (s *OpenAIGatewayService) sendNativeAnthropicUpstreamRequest(
 		}
 		return nil, err
 	}
-	baseURL := account.GetOpenAIBaseURLForProtocol(OpenAIAPIProtocolAnthropic)
-	validatedURL, err := s.validateUpstreamBaseURL(baseURL)
+	targetURL, err := s.nativeAnthropicTargetURL(account)
 	if err != nil {
-		return nil, fmt.Errorf("invalid anthropic base_url: %w", err)
+		return nil, err
 	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
-	req, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, buildOpenAIEndpointURL(validatedURL, "/v1/messages"), bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(payload))
 	releaseUpstreamCtx()
 	if err != nil {
 		return nil, fmt.Errorf("build Anthropic Messages request: %w", err)
@@ -232,6 +253,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return nil, errors.New("model is required")
 	}
+	ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 	if strings.TrimSpace(responsesReq.PreviousResponseID) != "" {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": gin.H{
@@ -541,6 +563,7 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 		}
 	}
 
+	ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
 	responsesReq.Model = upstreamModel

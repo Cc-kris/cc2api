@@ -52,6 +52,8 @@ const (
 	PlatformZhipu       = domain.PlatformZhipu
 	PlatformDeepSeek    = domain.PlatformDeepSeek
 	PlatformMiniMax     = domain.PlatformMiniMax
+	PlatformCommandCode = domain.PlatformCommandCode
+	PlatformCline       = domain.PlatformCline
 	PlatformTypeSafe    = domain.PlatformTypeSafe
 	// PlatformComposite 仅为目录/清单子系统保留的组合平台标识，不登记为具体平台。
 	PlatformComposite = domain.PlatformComposite

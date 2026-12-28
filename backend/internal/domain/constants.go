@@ -32,7 +32,13 @@ const (
 	PlatformZhipu       = "zhipu"
 	PlatformDeepSeek    = "deepseek"
 	PlatformMiniMax     = "minimax"
-	PlatformTypeSafe    = "typesafe" // TypeSafe AI System One (Jev)
+	// PlatformCommandCode 是 Command Code Provider API（多模型聚合，积分计费，
+	// 订阅套餐另有 5 小时 / 每周滚动窗口）。
+	PlatformCommandCode = "command_code"
+	// PlatformCline 是 Cline API（多模型聚合，OpenAI 兼容 Chat Completions；按量积分计费，
+	// 另有 ClinePass 订阅）。
+	PlatformCline    = "cline"
+	PlatformTypeSafe = "typesafe" // TypeSafe AI System One (Jev)
 	// PlatformComposite 仅为后续组合分组能力保留，不登记为具体平台。
 	PlatformComposite = "composite"
 )

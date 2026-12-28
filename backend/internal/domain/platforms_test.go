@@ -9,25 +9,30 @@ import (
 // 重构前各处手写的平台列表，作为平台清单派生结果的等价基准。
 var (
 	// legacyDisplayOrder 是改造前平台清单登记的展示顺序（tech-design 3.1），
-	// 覆盖改造前散落在 domain / service / handler / routes 的各手写列表。
+	// 覆盖改造前散落在 domain / service / handler / routes 的各手写列表；
+	// 新增的 Command Code 与 Cline 按展示顺序补入。
 	legacyDisplayOrder = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
-		PlatformSeedace, PlatformOllama, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax, PlatformTypeSafe,
+		PlatformSeedace, PlatformOllama, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
+		PlatformCommandCode, PlatformCline, PlatformTypeSafe,
 	}
 	// legacyQuotaPlatforms 对应 service/domain_constants.go 改造前的 AllowedQuotaPlatforms。
 	legacyQuotaPlatforms = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
-		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax, PlatformTypeSafe,
+		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
+		PlatformCommandCode, PlatformCline, PlatformTypeSafe,
 	}
 	// legacyGroupPlatforms 对应 handler/admin/group_handler.go 改造前的 oneof 列表。
 	legacyGroupPlatforms = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
-		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax, PlatformTypeSafe,
+		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
+		PlatformCommandCode, PlatformCline, PlatformTypeSafe,
 	}
 	// legacyOpenAIGateway 对应 server/routes/gateway.go 改造前的 isOpenAICompatiblePlatform。
 	legacyOpenAIGateway = []string{
 		PlatformOpenAI, PlatformGrok,
 		PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
+		PlatformCommandCode, PlatformCline,
 	}
 )
 
@@ -50,13 +55,15 @@ func TestPlatformListMatchesLegacyLists(t *testing.T) {
 }
 
 func TestPlatformCatalogSeedaceAndOllama(t *testing.T) {
-	require.Len(t, ConcretePlatformIDs(), 12)
+	require.Len(t, ConcretePlatformIDs(), 14)
 	require.Contains(t, ConcretePlatformIDs(), PlatformSeedace)
 	require.Contains(t, ConcretePlatformIDs(), PlatformOllama)
 	require.Contains(t, ConcretePlatformIDs(), PlatformMiniMax)
+	require.Contains(t, ConcretePlatformIDs(), PlatformCommandCode)
+	require.Contains(t, ConcretePlatformIDs(), PlatformCline)
 	require.Contains(t, ConcretePlatformIDs(), PlatformTypeSafe)
 
-	require.Len(t, QuotaPlatformIDs(), 11)
+	require.Len(t, QuotaPlatformIDs(), 13)
 
 	require.True(t, IsGroupPlatform(PlatformSeedace))
 	require.False(t, IsGroupPlatform(PlatformOllama))

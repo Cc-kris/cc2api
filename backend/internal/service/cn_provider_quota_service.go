@@ -54,6 +54,12 @@ type CNProviderQuotaSnapshot struct {
 	// balanceInvalid marks a response whose balance field was present but not
 	// numeric. The stored balance is kept instead of being replaced by nil.
 	balanceInvalid bool
+	// extraUpdates / clineSubscribed / clineBalanceUSD / commandCodeUsage are
+	// transient fetch artifacts consumed during persistence and never serialized.
+	extraUpdates     map[string]any    `json:"-"`
+	clineSubscribed  *bool             `json:"-"`
+	clineBalanceUSD  *float64          `json:"-"`
+	commandCodeUsage *commandCodeUsage `json:"-"`
 }
 
 // CNProviderQuotaDisplay is the account UI projection of a quota snapshot.
@@ -85,7 +91,10 @@ func (s *CNProviderQuotaSnapshot) display(now time.Time) *CNProviderQuotaDisplay
 
 // CNProviderQuotaDisplay returns cached quota without refreshing the provider.
 func (a *Account) CNProviderQuotaDisplay() *CNProviderQuotaDisplay {
-	if a == nil || !isDomesticOpenAICompatiblePlatform(a.Platform) || IsOllamaCloudUsageAccount(a) {
+	if a == nil || IsOllamaCloudUsageAccount(a) {
+		return nil
+	}
+	if !isDomesticOpenAICompatiblePlatform(a.Platform) && !a.IsCline() && !a.IsCommandCode() {
 		return nil
 	}
 	raw := a.Extra[CNQuotaSnapshotExtraKey]
@@ -119,11 +128,12 @@ type cnQuotaCacheEntry struct {
 
 // CNProviderQuotaService owns cache, negative cache and persistence.
 type CNProviderQuotaService struct {
-	accountRepo AccountRepository
-	fetcher     CNProviderQuotaFetcher
-	mu          sync.Mutex
-	cache       map[int64]cnQuotaCacheEntry
-	inflight    map[int64]*cnQuotaFlight
+	accountRepo      AccountRepository
+	fetcher          CNProviderQuotaFetcher
+	balanceThreshold float64
+	mu               sync.Mutex
+	cache            map[int64]cnQuotaCacheEntry
+	inflight         map[int64]*cnQuotaFlight
 }
 
 func NewCNProviderQuotaService(accountRepo AccountRepository, fetcher CNProviderQuotaFetcher) *CNProviderQuotaService {
@@ -204,7 +214,10 @@ func (s *CNProviderQuotaService) cachedSnapshot(account *Account, now time.Time,
 }
 
 func (s *CNProviderQuotaService) getSnapshot(ctx context.Context, account *Account, lookup cnQuotaLookup) (*CNProviderQuotaSnapshot, error) {
-	if account == nil || !account.IsCNProvider() || (IsOllamaCloudUsageAccount(account) && OllamaCloudUsageKeyGroup(account) != "") {
+	if account == nil || (IsOllamaCloudUsageAccount(account) && OllamaCloudUsageKeyGroup(account) != "") {
+		return &CNProviderQuotaSnapshot{State: "unknown"}, nil
+	}
+	if !account.IsCNProvider() && !account.clineAccountAPISupported() && !account.commandCodeUsageSupported() {
 		return &CNProviderQuotaSnapshot{State: "unknown"}, nil
 	}
 	id := account.ID
@@ -244,13 +257,32 @@ func (s *CNProviderQuotaService) getSnapshot(ctx context.Context, account *Accou
 		// A regular caller joining a monitor flight still gets ordinary cache
 		// and persistence semantics. A monitor alone never writes either one.
 		if f.persist && f.snapshot != nil {
+			extraUpdates := f.snapshot.extraUpdates
+			clineSubscribed := f.snapshot.clineSubscribed
+			clineBalanceUSD := f.snapshot.clineBalanceUSD
+			ccUsage := f.snapshot.commandCodeUsage
+			fetchErr := f.err
 			s.mu.Unlock()
 			if s.accountRepo != nil {
-				if err := s.accountRepo.UpdateExtra(ctx, id, map[string]any{CNQuotaSnapshotExtraKey: f.snapshot}); err != nil {
+				persistUpdates := map[string]any{CNQuotaSnapshotExtraKey: f.snapshot}
+				for key, value := range extraUpdates {
+					persistUpdates[key] = value
+				}
+				if err := s.accountRepo.UpdateExtra(ctx, id, persistUpdates); err != nil {
 					f.err = fmt.Errorf("persist quota snapshot: %w", err)
 					f.snapshot = cloneCNQuotaSnapshot(f.snapshot)
 					f.snapshot.State = "degraded"
 					f.snapshot.Error = sanitizeQuotaError(f.err)
+				} else {
+					mergeAccountExtra(account, persistUpdates)
+				}
+			}
+			if fetchErr == nil {
+				if account.IsCline() && clineSubscribed != nil {
+					s.applyClineWallets(ctx, account, *clineSubscribed, f.snapshot.Tiers, clineBalanceUSD, s.balanceThreshold, f.snapshot.FetchedAt)
+				}
+				if account.IsCommandCode() && ccUsage != nil {
+					clearCommandCodeWindowCooldown(ctx, s.accountRepo, account, ccUsage, f.snapshot.FetchedAt)
 				}
 			}
 			s.mu.Lock()
@@ -369,6 +401,12 @@ func NewHTTPCNProviderQuotaFetcher(httpUpstream HTTPUpstream, cfg *config.Config
 func (f *HTTPCNProviderQuotaFetcher) FetchQuota(ctx context.Context, account *Account) (*CNProviderQuotaSnapshot, error) {
 	if f == nil || f.httpUpstream == nil || account == nil {
 		return nil, errors.New("quota fetcher unavailable")
+	}
+	if account.IsCline() {
+		return f.fetchClineQuotaSnapshot(ctx, account)
+	}
+	if account.IsCommandCode() {
+		return f.fetchCommandCodeQuotaSnapshot(ctx, account, true)
 	}
 	quotaURL := firstNonEmptyQuota(account.GetCredential("quota_url"), account.GetCredential("balance_url"))
 	provider := account.GetCodingPlanProvider()

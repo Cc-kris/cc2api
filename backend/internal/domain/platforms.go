@@ -54,6 +54,8 @@ var platformList = []PlatformSpec{
 	{ID: PlatformZhipu, DisplayName: "智谱", Gateway: PlatformGatewayOpenAI, CNProvider: true, LiteLLMProvider: "zhipu", GroupPlatform: true, QuotaPlatform: true},
 	{ID: PlatformDeepSeek, DisplayName: "DeepSeek", Gateway: PlatformGatewayOpenAI, CNProvider: true, LiteLLMProvider: "deepseek", GroupPlatform: true, QuotaPlatform: true},
 	{ID: PlatformMiniMax, DisplayName: "MiniMax", Gateway: PlatformGatewayOpenAI, CNProvider: true, LiteLLMProvider: "minimax", GroupPlatform: true, QuotaPlatform: true},
+	{ID: PlatformCommandCode, DisplayName: "Command Code", Gateway: PlatformGatewayOpenAI, GroupPlatform: true, QuotaPlatform: true},
+	{ID: PlatformCline, DisplayName: "Cline", Gateway: PlatformGatewayOpenAI, GroupPlatform: true, QuotaPlatform: true},
 	{ID: PlatformTypeSafe, DisplayName: "TypeSafe / Jev", Gateway: PlatformGatewayAnthropic, LiteLLMProvider: "typesafe", GroupPlatform: true, QuotaPlatform: true},
 }
 

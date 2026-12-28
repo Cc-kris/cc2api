@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/tidwall/gjson"
 )
 
@@ -188,8 +189,21 @@ func (s *RateLimitService) handleCNProviderInsufficientBalance(
 	account *Account,
 	upstreamMsg string,
 ) {
-	until := time.Now().Add(cnBalanceLowCooldown)
+	until := time.Now().Add(s.cnBalanceCooldownDuration())
 	s.setCNProviderTempUnschedulable(ctx, account, until, "cn_insufficient_balance", cnBalanceLowReason(upstreamMsg), "cn_provider_insufficient_balance")
+}
+
+// cnBalanceCooldownDuration 返回余额不足类可恢复冷却时长。
+func (s *RateLimitService) cnBalanceCooldownDuration() time.Duration {
+	if s == nil {
+		return cnBalanceCheckCooldown(nil)
+	}
+	return cnBalanceCheckCooldown(s.cfg)
+}
+
+// cnBalanceCheckCooldown 返回余额类冷却时长（默认 20 分钟）。
+func cnBalanceCheckCooldown(_ *config.Config) time.Duration {
+	return cnBalanceLowCooldown
 }
 
 func (s *RateLimitService) setCNProviderTempUnschedulable(ctx context.Context, account *Account, until time.Time, notifyReason, storeReason, logEvent string) {
