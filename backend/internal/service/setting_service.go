@@ -2117,6 +2117,19 @@ func (s *SettingService) UpdateSettingsWithAuthSourceDefaults(ctx context.Contex
 // auth-source defaults in a single write, leaving the keys in omitted at their
 // stored value.
 func (s *SettingService) UpdateSettingsWithAuthSourceDefaultsOmitting(ctx context.Context, settings *SystemSettings, authDefaults *AuthSourceDefaultSettings, omitted OmittedSettingKeys) error {
+	return s.UpdateSettingsWithAuthSourceDefaultsAndWriterOmitting(ctx, settings, authDefaults, omitted, nil)
+}
+
+// UpdateSettingsWithAuthSourceDefaultsAndWriterOmitting validates and builds system
+// settings + auth-source defaults updates, then delegates persistence to writeFn when
+// provided (e.g., to commit paired payment settings atomically in the same lock/transaction).
+func (s *SettingService) UpdateSettingsWithAuthSourceDefaultsAndWriterOmitting(
+	ctx context.Context,
+	settings *SystemSettings,
+	authDefaults *AuthSourceDefaultSettings,
+	omitted OmittedSettingKeys,
+	writeFn func(ctx context.Context, updates map[string]string) error,
+) error {
 	updates, err := s.buildSystemSettingsUpdates(ctx, settings)
 	if err != nil {
 		return err
@@ -2131,7 +2144,7 @@ func (s *SettingService) UpdateSettingsWithAuthSourceDefaultsOmitting(ctx contex
 	}
 	omitted.dropFrom(updates)
 
-	return s.persistSystemSettings(ctx, updates, settings, omitted)
+	return s.persistSystemSettingsWithWriter(ctx, updates, settings, omitted, writeFn)
 }
 
 // refreshCachedSettingsAfterWrite keeps the in-process caches in step with the

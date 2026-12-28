@@ -372,59 +372,107 @@ func (s *PaymentConfigService) ValidateUpdatePaymentConfig(ctx context.Context, 
 	return err
 }
 
+// NotifyUpdated invokes the registered cache invalidation callback.
+// Callers that use PersistPaymentConfigWithExtraSettings while holding an outer mutex
+// should call NotifyUpdated after releasing that mutex.
+func (s *PaymentConfigService) NotifyUpdated() {
+	if s != nil && s.onUpdate != nil {
+		s.onUpdate()
+	}
+}
+
+// PersistPaymentConfigWithExtraSettings validates req against current stored payment settings
+// and writes both payment settings and extraSettings atomically inside a single serialized
+// critical section (updateMu + TransactionalSettingWriter with PostgreSQL advisory lock).
+// If validation fails, neither payment settings nor extraSettings are written.
+// Returns whether any payment setting was persisted.
+func (s *PaymentConfigService) PersistPaymentConfigWithExtraSettings(
+	ctx context.Context,
+	req UpdatePaymentConfigRequest,
+	extraSettings map[string]string,
+) (bool, error) {
+	neededKeys := paymentConfigCrossValidationKeys(req)
+	paymentUpdated := false
+
+	mergeUpdates := func(paymentUpdates map[string]string) map[string]string {
+		if len(extraSettings) == 0 {
+			return paymentUpdates
+		}
+		merged := make(map[string]string, len(extraSettings)+len(paymentUpdates))
+		for k, v := range extraSettings {
+			merged[k] = v
+		}
+		for k, v := range paymentUpdates {
+			merged[k] = v
+		}
+		return merged
+	}
+
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+
+	if txWriter, ok := s.settingRepo.(TransactionalSettingWriter); ok {
+		err := txWriter.RunSettingsUpdateTx(ctx, paymentConfigUpdateAdvisoryLockKey, neededKeys, func(stored map[string]string) (map[string]string, error) {
+			paymentUpdates, err := buildPaymentConfigUpdatesFromStored(req, stored)
+			if err != nil {
+				return nil, err
+			}
+			if len(paymentUpdates) > 0 {
+				paymentUpdated = true
+			}
+			return mergeUpdates(paymentUpdates), nil
+		})
+		if err != nil {
+			return false, err
+		}
+		return paymentUpdated, nil
+	}
+
+	stored := map[string]string{}
+	if len(neededKeys) > 0 && s.settingRepo != nil {
+		var err error
+		stored, err = s.settingRepo.GetMultiple(ctx, neededKeys)
+		if err != nil {
+			return false, fmt.Errorf("get payment config settings: %w", err)
+		}
+	}
+	paymentUpdates, err := buildPaymentConfigUpdatesFromStored(req, stored)
+	if err != nil {
+		return false, err
+	}
+	merged := mergeUpdates(paymentUpdates)
+	if len(merged) == 0 {
+		return false, nil
+	}
+	if err := s.settingRepo.SetMultiple(ctx, merged); err != nil {
+		return false, err
+	}
+	return len(paymentUpdates) > 0, nil
+}
+
+// UpdatePaymentConfigWithExtraSettings atomically validates and commits payment settings
+// together with extraSettings, then triggers the cache invalidation callback on success.
+func (s *PaymentConfigService) UpdatePaymentConfigWithExtraSettings(
+	ctx context.Context,
+	req UpdatePaymentConfigRequest,
+	extraSettings map[string]string,
+) error {
+	paymentUpdated, err := s.PersistPaymentConfigWithExtraSettings(ctx, req, extraSettings)
+	if err != nil {
+		return err
+	}
+	if paymentUpdated {
+		s.NotifyUpdated()
+	}
+	return nil
+}
+
 // UpdatePaymentConfig updates the payment configuration settings atomically.
 // Paired settings (QuickAmounts + CustomAmountEnabled, RechargeBonusTiers + RechargeBonusMode)
 // are serialized both in-process via updateMu and across instances via TransactionalSettingWriter
 // (PostgreSQL pg_advisory_xact_lock inside a single DB transaction).
 func (s *PaymentConfigService) UpdatePaymentConfig(ctx context.Context, req UpdatePaymentConfigRequest) error {
-	neededKeys := paymentConfigCrossValidationKeys(req)
-	updated := false
-
-	err := func() error {
-		s.updateMu.Lock()
-		defer s.updateMu.Unlock()
-
-		if txWriter, ok := s.settingRepo.(TransactionalSettingWriter); ok {
-			return txWriter.RunSettingsUpdateTx(ctx, paymentConfigUpdateAdvisoryLockKey, neededKeys, func(stored map[string]string) (map[string]string, error) {
-				m, err := buildPaymentConfigUpdatesFromStored(req, stored)
-				if err != nil {
-					return nil, err
-				}
-				if len(m) > 0 {
-					updated = true
-				}
-				return m, nil
-			})
-		}
-
-		stored := map[string]string{}
-		if len(neededKeys) > 0 && s.settingRepo != nil {
-			var err error
-			stored, err = s.settingRepo.GetMultiple(ctx, neededKeys)
-			if err != nil {
-				return fmt.Errorf("get payment config settings: %w", err)
-			}
-		}
-		m, err := buildPaymentConfigUpdatesFromStored(req, stored)
-		if err != nil {
-			return err
-		}
-		if len(m) == 0 {
-			return nil
-		}
-		if err := s.settingRepo.SetMultiple(ctx, m); err != nil {
-			return err
-		}
-		updated = true
-		return nil
-	}()
-	if err != nil {
-		return err
-	}
-	if updated && s.onUpdate != nil {
-		s.onUpdate()
-	}
-	return nil
+	return s.UpdatePaymentConfigWithExtraSettings(ctx, req, nil)
 }
 
 func paymentConfigCrossValidationKeys(req UpdatePaymentConfigRequest) []string {

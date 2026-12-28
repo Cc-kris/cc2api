@@ -2,9 +2,12 @@ package admin
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -181,5 +184,254 @@ func TestAdminSettings_InvalidPaymentConfigDoesNotPersistGeneralSettings(t *test
 		require.Contains(t, rec.Body.String(), "INVALID_QUICK_AMOUNTS")
 		require.Equal(t, "KeepMe", repo.values[service.SettingKeySiteName])
 		require.Equal(t, "true", repo.values[service.SettingCustomAmountEnabled])
+	})
+}
+
+type atomicTOCTOUSettingRepo struct {
+	mu                     sync.RWMutex
+	txMu                   sync.Mutex
+	values                 map[string]string
+	beforeTxTriggered      atomic.Bool
+	onBeforeFirstTxAttempt func()
+}
+
+func (r *atomicTOCTOUSettingRepo) Get(context.Context, string) (*service.Setting, error) {
+	return nil, service.ErrSettingNotFound
+}
+
+func (r *atomicTOCTOUSettingRepo) GetValue(_ context.Context, key string) (string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.values[key], nil
+}
+
+func (r *atomicTOCTOUSettingRepo) Set(context.Context, string, string) error { return nil }
+
+func (r *atomicTOCTOUSettingRepo) GetMultiple(_ context.Context, keys []string) (map[string]string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if v, ok := r.values[k]; ok {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
+func (r *atomicTOCTOUSettingRepo) SetMultiple(_ context.Context, settings map[string]string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.values == nil {
+		r.values = map[string]string{}
+	}
+	for k, v := range settings {
+		r.values[k] = v
+	}
+	return nil
+}
+
+func (r *atomicTOCTOUSettingRepo) GetAll(context.Context) (map[string]string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]string, len(r.values))
+	for k, v := range r.values {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (r *atomicTOCTOUSettingRepo) Delete(context.Context, string) error { return nil }
+
+func (r *atomicTOCTOUSettingRepo) RunSettingsUpdateTx(
+	_ context.Context,
+	_ string,
+	keys []string,
+	fn func(stored map[string]string) (map[string]string, error),
+) error {
+	// Deterministically trigger a concurrent peer update right after general settings
+	// validation has succeeded and immediately before this transaction acquires the lock.
+	if hook := r.onBeforeFirstTxAttempt; hook != nil && r.beforeTxTriggered.CompareAndSwap(false, true) {
+		hook()
+	}
+
+	r.txMu.Lock()
+	defer r.txMu.Unlock()
+
+	r.mu.RLock()
+	stored := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if v, ok := r.values[k]; ok {
+			stored[k] = v
+		}
+	}
+	r.mu.RUnlock()
+
+	updates, err := fn(stored)
+	if err != nil {
+		return err
+	}
+	if len(updates) > 0 {
+		r.mu.Lock()
+		if r.values == nil {
+			r.values = map[string]string{}
+		}
+		for k, v := range updates {
+			r.values[k] = v
+		}
+		r.mu.Unlock()
+	}
+	return nil
+}
+
+func TestAdminSettings_ConcurrentPaymentMutationEliminatesTOCTOUPartialCommit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("deterministic interleaving after general settings validation rolls back general settings on 400", func(t *testing.T) {
+		repo := &atomicTOCTOUSettingRepo{
+			values: map[string]string{
+				service.SettingKeySiteName:         "InitialSite",
+				service.SettingQuickAmounts:        "[10,50]",
+				service.SettingCustomAmountEnabled: "true",
+			},
+		}
+
+		// Two service instances sharing one transactional store (simulates concurrent multi-instance traffic).
+		cfgSvc1 := service.NewPaymentConfigService(nil, repo, nil)
+		cfgSvc2 := service.NewPaymentConfigService(nil, repo, nil)
+		settingSvc := service.NewSettingService(repo, &config.Config{Default: config.DefaultConfig{UserConcurrency: 5}})
+
+		settingHandler := NewSettingHandler(settingSvc, nil, nil, nil, cfgSvc1, nil, nil)
+		paymentHandlerPeer := NewPaymentHandler(nil, cfgSvc2)
+
+		r := gin.New()
+		r.GET("/api/v1/admin/settings", settingHandler.GetSettings)
+		r.PUT("/api/v1/admin/settings", settingHandler.UpdateSettings)
+		r.PUT("/api/v1/admin/payment/config", paymentHandlerPeer.UpdateConfig)
+
+		var peerStatus int
+		var peerDone sync.WaitGroup
+		repo.onBeforeFirstTxAttempt = func() {
+			peerDone.Add(1)
+			go func() {
+				defer peerDone.Done()
+				recPeer := httptest.NewRecorder()
+				reqPeer := httptest.NewRequest(
+					http.MethodPut,
+					"/api/v1/admin/payment/config",
+					bytes.NewBufferString(`{"quick_amounts":[],"custom_amount_enabled":true}`),
+				)
+				reqPeer.Header.Set("Content-Type", "application/json")
+				r.ServeHTTP(recPeer, reqPeer)
+				peerStatus = recPeer.Code
+			}()
+			// Wait for the concurrent peer commit to land before Request 1 enters the tx lock.
+			peerDone.Wait()
+		}
+
+		// Request 1 starts when quick_amounts=[10,50], custom_amount_enabled=true (valid initially),
+		// passes all general settings checks, then encounters the peer's committed quick_amounts=[]
+		// inside the atomic transaction and must fail 400 without writing site_name.
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(
+			http.MethodPut,
+			"/api/v1/admin/settings",
+			bytes.NewBufferString(`{"site_name":"MutatedSite","payment_custom_amount_enabled":false}`),
+		)
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, peerStatus)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Contains(t, rec.Body.String(), "INVALID_QUICK_AMOUNTS")
+
+		siteName, err := repo.GetValue(context.Background(), service.SettingKeySiteName)
+		require.NoError(t, err)
+		require.Equal(t, "InitialSite", siteName, "general setting site_name must not be partially committed")
+
+		recGet := httptest.NewRecorder()
+		r.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/api/v1/admin/settings", nil))
+		require.Equal(t, http.StatusOK, recGet.Code)
+		var resp struct {
+			Code int                `json:"code"`
+			Data dto.SystemSettings `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(recGet.Body.Bytes(), &resp))
+		require.Equal(t, "InitialSite", resp.Data.SiteName)
+		require.Empty(t, resp.Data.PaymentQuickAmounts)
+		require.True(t, resp.Data.PaymentCustomAmountEnabled)
+	})
+
+	t.Run("parallel settings PUT and payment config PUT maintain strict all-or-nothing invariant", func(t *testing.T) {
+		for round := 0; round < 30; round++ {
+			repo := &atomicTOCTOUSettingRepo{
+				values: map[string]string{
+					service.SettingKeySiteName:         "InitialSite",
+					service.SettingQuickAmounts:        "[10,50]",
+					service.SettingCustomAmountEnabled: "true",
+				},
+			}
+			cfgSvc := service.NewPaymentConfigService(nil, repo, nil)
+			settingSvc := service.NewSettingService(repo, &config.Config{Default: config.DefaultConfig{UserConcurrency: 5}})
+
+			settingHandler := NewSettingHandler(settingSvc, nil, nil, nil, cfgSvc, nil, nil)
+			paymentHandler := NewPaymentHandler(nil, cfgSvc)
+
+			r := gin.New()
+			r.PUT("/api/v1/admin/settings", settingHandler.UpdateSettings)
+			r.PUT("/api/v1/admin/payment/config", paymentHandler.UpdateConfig)
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var settingsCode, paymentCode int
+
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(
+					http.MethodPut,
+					"/api/v1/admin/settings",
+					bytes.NewBufferString(`{"site_name":"MutatedSite","payment_custom_amount_enabled":false}`),
+				)
+				req.Header.Set("Content-Type", "application/json")
+				r.ServeHTTP(rec, req)
+				settingsCode = rec.Code
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(
+					http.MethodPut,
+					"/api/v1/admin/payment/config",
+					bytes.NewBufferString(`{"quick_amounts":[],"custom_amount_enabled":true}`),
+				)
+				req.Header.Set("Content-Type", "application/json")
+				r.ServeHTTP(rec, req)
+				paymentCode = rec.Code
+			}()
+
+			close(start)
+			wg.Wait()
+
+			require.Equal(t, http.StatusOK, paymentCode, "round %d", round)
+			siteName, err := repo.GetValue(context.Background(), service.SettingKeySiteName)
+			require.NoError(t, err)
+			switch settingsCode {
+			case http.StatusOK:
+				require.Equal(t, "MutatedSite", siteName, "round %d: 200 must persist site_name", round)
+			case http.StatusBadRequest:
+				require.Equal(t, "InitialSite", siteName, "round %d: 400 must not partially persist site_name", round)
+			default:
+				t.Fatalf("round %d: unexpected settings status %d", round, settingsCode)
+			}
+
+			cfg, err := cfgSvc.GetPaymentConfig(context.Background())
+			require.NoError(t, err)
+			require.False(t, len(cfg.QuickAmounts) == 0 && !cfg.CustomAmountEnabled,
+				"round %d: illegal persisted state quick_amounts=[] && custom_amount_enabled=false", round)
+		}
 	})
 }
