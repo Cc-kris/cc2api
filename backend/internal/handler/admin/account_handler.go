@@ -2631,6 +2631,27 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
 		return
 	}
 
+	// Handle new multi-protocol platforms (OpenCode / Cline / Command Code / MiniMax)
+	// using each platform's real default test model and catalog instead of falling back
+	// to claude.DefaultModels.
+	if defaultModelIDs, ok := service.DefaultAvailableModelsForAccount(account); ok {
+		if mapping := account.GetModelMapping(); len(mapping) > 0 {
+			modelIDs := make([]string, 0, len(mapping))
+			for requestedModel := range mapping {
+				if strings.TrimSpace(requestedModel) != "" {
+					modelIDs = append(modelIDs, requestedModel)
+				}
+			}
+			sort.Strings(modelIDs)
+			if len(modelIDs) > 0 {
+				response.Success(c, claudeModelsFromIDs(modelIDs))
+				return
+			}
+		}
+		response.Success(c, claudeModelsFromIDs(defaultModelIDs))
+		return
+	}
+
 	// Handle OpenAI accounts
 	if account.IsOpenAI() {
 		// Prefer live discovery so the picker is scoped to models the upstream
@@ -2840,6 +2861,19 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
 	}
 
 	response.Success(c, models)
+}
+
+func claudeModelsFromIDs(ids []string) []claude.Model {
+	models := make([]claude.Model, 0, len(ids))
+	for _, id := range ids {
+		models = append(models, claude.Model{
+			ID:          id,
+			Type:        "model",
+			DisplayName: id,
+			CreatedAt:   "",
+		})
+	}
+	return models
 }
 
 type upstreamModelInfo struct {

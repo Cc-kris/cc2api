@@ -436,7 +436,7 @@ func monitorPrimaryModelForProvider(provider string) string {
 	case MonitorProviderDeepSeek:
 		return "deepseek-chat"
 	case MonitorProviderMiniMax:
-		return "MiniMax-M2.7"
+		return DefaultMiniMaxTestModel
 	case MonitorProviderOpenCodeGo:
 		return DefaultOpenCodeGoTestModel
 	default:

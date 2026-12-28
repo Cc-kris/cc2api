@@ -720,3 +720,25 @@ func TestMiniMaxRateLimitReactiveSignals(t *testing.T) {
 	require.True(t, cnProviderResponseIndicatesInsufficientBalance([]byte(`{"error":{"message":"insufficient balance"}}`)))
 	require.True(t, isOllamaCloudUsagePlatform(PlatformMiniMax))
 }
+
+func TestAccountTestService_MiniMaxEmptyModelUsesProfileDefault(t *testing.T) {
+	account := &Account{
+		ID:          92,
+		Name:        "minimax-test",
+		Platform:    PlatformMiniMax,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Concurrency: 1,
+		Credentials: map[string]any{"api_key": "mm-test-key"},
+	}
+	svc, upstream := newProviderAccountTestService(account, providerChatSSEResponse())
+	c, recorder := newTestContext()
+
+	err := svc.TestAccountConnection(c, account.ID, "", "hi", AccountTestModeDefault)
+
+	require.NoError(t, err)
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, "https://api.minimaxi.com/v1/chat/completions", upstream.requests[0].URL.String())
+	require.Equal(t, DefaultMiniMaxTestModel, gjson.GetBytes(upstream.lastBody, "model").String())
+	require.Contains(t, recorder.Body.String(), `"type":"test_complete"`)
+}

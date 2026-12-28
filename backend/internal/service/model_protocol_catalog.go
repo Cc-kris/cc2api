@@ -451,6 +451,43 @@ func (c *modelProtocolCatalog) lookupCached(key, model string, now time.Time) ([
 	return entry.models[strings.ToLower(strings.TrimSpace(model))], true
 }
 
+// cachedModelIDs 仅读取已缓存目录中的模型 ID（升序），不触发网络刷新也不阻塞等待。
+func (c *modelProtocolCatalog) cachedModelIDs(key string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return nil
+	}
+	entry := c.entries[key]
+	if entry == nil || len(entry.models) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(entry.models))
+	for id := range entry.models {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			ids = append(ids, trimmed)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// cachedCatalogModelIDsForAccount 读取该账号已缓存的上游协议目录模型 ID（零网络调用）。
+func cachedCatalogModelIDsForAccount(account *Account) []string {
+	if account == nil {
+		return nil
+	}
+	profile := account.providerProfile()
+	if profile == nil || !profile.ModelCatalog {
+		return nil
+	}
+	base := strings.TrimSpace(account.GetCNProtocolBaseURL(APIProtocolChatCompletions))
+	if base == "" {
+		return nil
+	}
+	return upstreamModelProtocols.cachedModelIDs(modelProtocolCatalogKey(account, buildOpenAIModelsURL(base)))
+}
+
 // resolveUpstreamProtocolFor 是网关入口使用的 resolveUpstreamProtocol：按模型分流且平台
 // 提供模型目录时，带上目录中该模型支持的协议；若账号 protocol_rules 已命中该模型则跳过目录请求。
 func (s *OpenAIGatewayService) resolveUpstreamProtocolFor(ctx context.Context, account *Account, inbound, model string) string {
