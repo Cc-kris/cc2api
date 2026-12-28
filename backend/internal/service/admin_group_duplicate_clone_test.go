@@ -56,6 +56,8 @@ func TestCloneGroupForDuplicateDeepCopiesConfiguration(t *testing.T) {
 		ProfitControlEnabled:      true,
 		ProfitMinMargin:           0.2,
 		ProfitSafetyBuffer:        0.05,
+		AllowMessagesDispatch:     true,
+		AllowLive:                 true,
 		FailoverOnAnyError:        true,
 		LongContextPricingEnabled: true,
 		ModelPricing: map[string]GroupModelPricing{
@@ -79,6 +81,8 @@ func TestCloneGroupForDuplicateDeepCopiesConfiguration(t *testing.T) {
 	require.Equal(t, StatusActive, src.Status)
 	require.Equal(t, duplicateGroupInactiveStatus, dup.Status)
 	require.Zero(t, dup.ID)
+	require.True(t, dup.AllowMessagesDispatch)
+	require.True(t, dup.AllowLive)
 	require.Equal(t, src.FailoverOnAnyError, dup.FailoverOnAnyError)
 	require.Equal(t, src.LongContextPricingEnabled, dup.LongContextPricingEnabled)
 	require.Equal(t, src.ModelPricing, dup.ModelPricing)
