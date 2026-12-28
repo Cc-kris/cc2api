@@ -178,6 +178,7 @@ func cloneGroupForDuplicate(source *Group) *Group {
 		SupportedModelScopes:            cloneGroupStringSlice(source.SupportedModelScopes),
 		SortOrder:                       source.SortOrder,
 		AllowMessagesDispatch:           source.AllowMessagesDispatch,
+		AllowLive:                       source.AllowLive,
 		RequireOAuthOnly:                source.RequireOAuthOnly,
 		RequirePrivacySet:               source.RequirePrivacySet,
 		DefaultMappedModel:              source.DefaultMappedModel,

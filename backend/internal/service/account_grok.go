@@ -16,6 +16,7 @@ const (
 	OpenAIEndpointCapabilityChatCompletions     OpenAIEndpointCapability = "chat_completions"
 	OpenAIEndpointCapabilityEmbeddings          OpenAIEndpointCapability = "embeddings"
 	OpenAIEndpointCapabilityAlphaSearch         OpenAIEndpointCapability = "alpha_search"
+	OpenAIEndpointCapabilityLive                OpenAIEndpointCapability = "live"
 	OpenAIEndpointCapabilityGrokMediaGeneration OpenAIEndpointCapability = "grok_media_generation"
 	OpenAIEndpointCapabilityResponses           OpenAIEndpointCapability = "responses"
 )
@@ -142,6 +143,11 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 
 	switch capability {
 	case OpenAIEndpointCapabilityChatCompletions:
+	case OpenAIEndpointCapabilityLive:
+		return a.Platform == PlatformOpenAI &&
+			a.Type == AccountTypeOAuth &&
+			!a.IsOpenAIPersonalAccessToken() &&
+			!a.IsOpenAIAgentIdentity()
 	case OpenAIEndpointCapabilityResponses:
 		// Domestic OpenAI-compatible API-key providers commonly expose only
 		// /v1/chat/completions. The gateway transparently converts Responses

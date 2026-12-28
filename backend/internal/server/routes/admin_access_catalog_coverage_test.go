@@ -186,6 +186,7 @@ var fullAccessOnlyRoutes = map[string]struct{}{
 	"POST /api/v1/admin/groups/:id/duplicate":          {},
 	"PUT /api/v1/admin/groups/sort-order":              {},
 	"GET /api/v1/admin/groups/usage-summary":           {},
+	"GET /api/v1/admin/groups/live-capability":         {},
 	"GET /api/v1/admin/groups/:id/stats":               {},
 	"PUT /api/v1/admin/groups/:id/rate-multipliers":    {},
 	"DELETE /api/v1/admin/groups/:id/rate-multipliers": {},

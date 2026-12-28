@@ -777,14 +777,14 @@ func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
 }
 
 // parseDashboardUsageRequestType accepts both canonical string enums (e.g. "sync", "stream",
-// "ws_v2", "unknown", "cyber_blocked") and legacy numeric codes (0..4), rejecting invalid
+// "ws_v2", "unknown", "cyber_blocked", "live") and legacy numeric codes (0..5), rejecting invalid
 // strings and out-of-range integers.
 func parseDashboardUsageRequestType(raw string) (service.RequestType, error) {
 	if parsed, err := service.ParseUsageRequestType(raw); err == nil {
 		return parsed, nil
 	}
 	if n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 16); err == nil {
-		if n >= int64(service.RequestTypeUnknown) && n <= int64(service.RequestTypeCyberBlocked) {
+		if n >= int64(service.RequestTypeUnknown) && n <= int64(service.RequestTypeLive) {
 			return service.RequestType(n), nil
 		}
 	}

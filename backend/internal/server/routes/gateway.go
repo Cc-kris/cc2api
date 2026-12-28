@@ -195,6 +195,8 @@ func RegisterGatewayRoutes(
 			h.Gateway.Models(c)
 		})
 		gateway.GET("/usage", h.Gateway.Usage)
+		gateway.POST("/live", h.OpenAIGateway.Live)
+		gateway.GET("/live/:call_id", h.OpenAIGateway.LiveSideband)
 		// OpenAI Responses API: auto-route based on group platform
 		gateway.POST("/responses", compositeResponses)
 		gateway.POST("/responses/*subpath", guardResponsesSubpath(compositeResponses))
@@ -279,10 +281,12 @@ func RegisterGatewayRoutes(
 	codexDirect.Use(bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic)
 	{
 		codexDirect.GET("/models", h.OpenAIGateway.CodexModels)
+		codexDirect.POST("/realtime/calls", h.OpenAIGateway.Live)
 		codexDirect.POST("/responses", compositeResponses)
 		codexDirect.POST("/responses/*subpath", guardResponsesSubpath(compositeResponses))
 		codexDirect.POST("/alpha/search", textBodyLimit, h.OpenAIGateway.AlphaSearch)
 		codexDirect.GET("/responses", responsesWS)
+		codexDirect.GET("/:call_id", h.OpenAIGateway.LiveSideband)
 	}
 	r.POST("/chat/completions", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, chatHandler)
 	r.POST("/images/generations", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, compositeImages)
