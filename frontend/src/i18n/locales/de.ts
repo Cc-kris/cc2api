@@ -961,7 +961,9 @@ export default {
       "antigravity": "Antigravity",
       "kimi": "Kimi",
       "zhipu": "Zhipu",
-      "deepseek": "DeepSeek"
+      "deepseek": "DeepSeek",
+      "minimax": "MiniMax",
+      "opencode_go": "OpenCode"
     },
     "quotaState": {
       "fresh": "Kontingent aktuell",
@@ -1661,6 +1663,13 @@ export default {
       }
     },
     "groups": {
+      "platforms": {
+        "minimax": "MiniMax",
+        "command_code": "Command Code",
+        "cline": "Cline",
+        "typesafe": "TypeSafe / Jev",
+        "opencode_go": "OpenCode"
+      },
       "audioPricing": {
         "title": "Grok Voice-Audiopreise",
         "description": "Optionale Basispreise für Grok Voice-Endpunkte festlegen. Leer lassen für Standardpreise; 0 für kostenlos eingeben.",
@@ -1710,6 +1719,85 @@ export default {
         "sevenDay": "7 Tage",
         "resetsAt": "Zurücksetzung: {time}",
         "localCounts": "Anfragen: {requests} · Token: {tokens}"
+      },
+      "opencodeGo": {
+        "title": "OpenCode Go-Nutzung",
+        "accountMode": "Kontomodus",
+        "modeGo": "Go-Abo",
+        "modeZen": "Zen (nutzungsbasiert)",
+        "modeGoHint": "Offizielle Go-Endpunkte: https://opencode.ai/zen/go/v1 (Chat/Responses) und https://opencode.ai/zen/go (Anthropic). Enthält 5h/7d/1m-Fenster.",
+        "modeZenHint": "Offizielle Zen-Endpunkte: https://opencode.ai/zen/v1 (Chat/Responses) und https://opencode.ai/zen (Anthropic). Keine Go-Abonnementfenster.",
+        "refresh": "Aktualisieren",
+        "refreshing": "Wird aktualisiert…",
+        "query": "Abfragen",
+        "autoRefresh": "Auto-Aktualisierung",
+        "noData": "Noch keine Nutzungsdaten",
+        "resetsAt": "Zurücksetzung: {time}",
+        "forbidden": "403 Verboten",
+        "forbiddenHint": "Upstream hat 403 für die Go-Nutzung zurückgegeben; die letzten bekannten Fenster bleiben erhalten.",
+        "unauthorized": "Nicht autorisiert",
+        "failed": "Aktualisierung fehlgeschlagen",
+        "rateLimited": "Manuelle Aktualisierung ist alle 30 Sekunden einmal möglich.",
+        "rateLimitedWithSeconds": "Manuelle Aktualisierung begrenzt; in {seconds} s erneut versuchen.",
+        "queryFailed": "OpenCode Go-Nutzung konnte nicht geladen werden",
+        "refreshFailed": "OpenCode Go-Nutzung konnte nicht aktualisiert werden",
+        "toggleFailed": "Auto-Aktualisierung für OpenCode Go konnte nicht geändert werden",
+        "settingsTitle": "OpenCode Go-Nutzung aktualisieren",
+        "settingsDescription": "Aktivitätsgesteuerte Hintergrundaktualisierung für Konten mit aktivierter OpenCode Go-Auto-Aktualisierung konfigurieren.",
+        "settingsEnabled": "Hintergrundaktualisierung aktivieren",
+        "settingsEnabledHint": "Aktualisiert nur Gruppen mit Modellanfragen seit dem letzten Abruf.",
+        "debounceMinutes": "Ruhezeit (Debounce-Minuten)",
+        "debounceMinutesHint": "Ganzzahl 1–60, muss strikt kleiner als das maximale Warteintervall sein.",
+        "intervalMinutes": "Maximales Warteintervall (Minuten)",
+        "intervalMinutesHint": "Ganzzahl 5–1440. Erzwingt bei anhaltendem Verkehr eine Aktualisierung nach dieser Zeit.",
+        "intervalInvalid": "Das maximale Warteintervall muss eine Ganzzahl zwischen 5 und 1440 Minuten sein.",
+        "debounceInvalid": "Die Ruhezeit muss eine Ganzzahl zwischen 1 und 60 Minuten sein.",
+        "debounceMustBeLess": "Die Ruhezeit muss strikt kleiner als das maximale Warteintervall sein.",
+        "settingsSaved": "OpenCode Go-Aktualisierungseinstellungen gespeichert",
+        "settingsLoadFailed": "OpenCode Go-Aktualisierungseinstellungen konnten nicht geladen werden",
+        "settingsSaveFailed": "OpenCode Go-Aktualisierungseinstellungen konnten nicht gespeichert werden",
+        "settingsOpenButton": "Aktualisierung konfigurieren"
+      },
+      "deepseekResponsesEndpointRequired": "Im festen Responses-Modus für DeepSeek ist eine explizite Basis-URL des Responses-Endpunkts erforderlich.",
+      "protocolRules": {
+        "title": "Modell-Protokollroutingregeln",
+        "defaultHint": "Es werden die integrierten Anbieterprofilregeln verwendet. Nur bei Bedarf pro Modell überschreiben.",
+        "customHint": "Benutzerdefinierte Regeln werden von oben nach unten ausgewertet; das erste passende Muster gewinnt.",
+        "customize": "Regeln anpassen",
+        "add": "Regel hinzufügen",
+        "restoreDefaults": "Standard wiederherstellen",
+        "noDefaultRules": "Keine integrierten Protokollregeln für diesen Modus.",
+        "emptyCustom": "Keine benutzerdefinierten Regeln. Nicht passende Modelle nutzen Chat Completions.",
+        "patternPlaceholder": "Modellmuster (z. B. claude-* oder gpt-*)",
+        "moveUp": "Nach oben",
+        "moveDown": "Nach unten",
+        "additionalProtocols": "Akzeptiert auch",
+        "malformedWarning": "Vorhandene protocol_rules-Daten sind ungültig und bleiben unverändert erhalten, sofern Sie die Regeln nicht anpassen oder die Standardwerte wiederherstellen.",
+        "errors": {
+          "tooManyRules": "Es werden höchstens 64 Protokollregeln unterstützt.",
+          "patternRequired": "Ein Muster ist erforderlich.",
+          "patternTooLong": "Das Muster darf höchstens 128 Zeichen lang sein.",
+          "patternWhitespace": "Das Muster darf keine Leerzeichen oder Tabulatoren enthalten.",
+          "patternInvalidWildcard": "Das Muster darf höchstens einen abschließenden *-Platzhalter enthalten.",
+          "protocolInvalid": "Protokoll muss chat_completions, anthropic oder responses sein."
+        }
+      },
+      "multiProtocol": {
+        "protocolMode": "Protokollmodus",
+        "adaptive": "Adaptiv (empfohlen)",
+        "routingHint": "Der adaptive Modus leitet Anfragen anhand des Anbieterprofils an den passenden nativen Endpunkt weiter."
+      },
+      "minimax": {
+        "baseUrlHint": "Offizielle MiniMax-Endpunkte: https://api.minimaxi.com/v1 (Chat/Responses) und https://api.minimaxi.com/anthropic (Anthropic)."
+      },
+      "commandCode": {
+        "baseUrlHint": "Offizielle Command Code-Endpunkte: https://api.commandcode.ai/provider/v1 (Chat/Responses) und https://api.commandcode.ai/provider (Anthropic)."
+      },
+      "cline": {
+        "baseUrlHint": "Offizieller Cline-Endpunkt: https://api.cline.bot/api/v1 (nur Chat Completions)."
+      },
+      "typesafe": {
+        "baseUrlHint": "Offizieller TypeSafe / Jev System One-Endpunkt: https://api.typesafe.ai (Standardmodell: jev-latest)."
       },
       "cnProtocolHint": "Der feste Anthropic-Modus verwendet den Messages-Endpunkt. Kimi und DeepSeek verwenden native Responses, wenn im Responses- oder adaptiven Modus ein Responses-Endpunkt konfiguriert ist. Bestehende Kimi-Konten ohne Responses-Endpunkt und Zhipu-Konten leiten Responses weiterhin über den Chat-Endpunkt weiter.",
       "cnResponsesBaseUrlPlaceholder": "Basis-URL des Responses-Endpunkts (nativ für Kimi / DeepSeek)",

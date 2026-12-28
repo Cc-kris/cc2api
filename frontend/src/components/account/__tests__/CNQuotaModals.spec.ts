@@ -63,9 +63,9 @@ function editModal(credentials: Record<string, unknown>, platform: 'kimi' | 'zhi
 
 describe('Coding quota account modals', () => {
   it.each([
-    ['kimi', 'https://api.kimi.com/coding/v1'],
-    ['zhipu', 'https://open.bigmodel.cn/api/coding/paas/v4']
-  ] as const)('creates %s Coding Plan with matching default protocol endpoints', async (platform, base) => {
+    ['kimi', 'https://api.kimi.com/coding/v1', 'https://api.kimi.com/coding'],
+    ['zhipu', 'https://open.bigmodel.cn/api/coding/paas/v4', 'https://open.bigmodel.cn/api/anthropic']
+  ] as const)('creates %s Coding Plan with matching default protocol endpoints', async (platform, chatBase, anthropicBase) => {
     const { wrapper } = await createModal(platform)
     await wrapper.get('select[name="account_mode"]').setValue('coding')
     await wrapper.get('input[name="quota_url"]').setValue('https://custom.example.test/quota')
@@ -73,8 +73,8 @@ describe('Coding quota account modals', () => {
     await flushPromises()
     expect(createMock).toHaveBeenCalledTimes(1)
     expect(createMock.mock.calls[0][0].credentials).toMatchObject({
-      account_mode: 'coding', api_key: 'synthetic-key', base_url: base,
-      api_base_urls: { chat_completions: base, anthropic: base }, quota_url: 'https://custom.example.test/quota'
+      account_mode: 'coding', api_key: 'synthetic-key', base_url: chatBase,
+      api_base_urls: { chat_completions: chatBase, anthropic: anthropicBase }, quota_url: 'https://custom.example.test/quota'
     })
   })
 
@@ -88,18 +88,18 @@ describe('Coding quota account modals', () => {
     await flushPromises()
     expect(createMock.mock.calls[0][0].credentials).toMatchObject({
       base_url: 'https://api.kimi.com/coding/v1',
-      api_base_urls: { chat_completions: 'https://api.kimi.com/coding/v1', anthropic: 'https://api.kimi.com/coding/v1' }
+      api_base_urls: { chat_completions: 'https://api.kimi.com/coding/v1', anthropic: 'https://api.kimi.com/coding' }
     })
   })
 
-  it('preserves each custom endpoint while updating untouched defaults', async () => {
+  it('preserves each custom endpoint without injecting official defaults when generic base_url is custom', async () => {
     const { wrapper, state } = await createModal('kimi')
     state.apiKeyBaseUrl = 'https://relay.example.test/base'
     state.apiBaseUrls.anthropic = 'https://api.kimi.ai/coding'
     await wrapper.get('select[name="account_mode"]').setValue('coding')
     expect(state.apiKeyBaseUrl).toBe('https://relay.example.test/base')
     expect(state.apiBaseUrls.anthropic).toBe('https://api.kimi.ai/coding')
-    expect(state.apiBaseUrls.chat_completions).toBe('https://api.kimi.com/coding/v1')
+    expect(state.apiBaseUrls.chat_completions).toBe('')
   })
 
   it('submits team IDs from the shared fields', async () => {
@@ -143,7 +143,7 @@ describe('Coding quota account modals', () => {
     await flushPromises()
     expect(updateMock.mock.calls[0][1].credentials).toMatchObject({
       account_mode: 'coding', base_url: 'https://api.kimi.com/coding/v1',
-      api_base_urls: { chat_completions: 'https://api.kimi.com/coding/v1', anthropic: 'https://api.kimi.com/coding/v1' }
+      api_base_urls: { chat_completions: 'https://api.kimi.com/coding/v1', anthropic: 'https://api.kimi.com/coding' }
     })
   })
 

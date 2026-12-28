@@ -333,7 +333,23 @@ const grokModes = ['text', 'image', 'video', 'search'] as const
 const grokMode = ref<(typeof grokModes)[number]>('text')
 const grokModel = ref('')
 const isGrok = computed(() => props.account?.platform === 'grok')
-const canStart = computed(() => status.value !== 'connecting' && Boolean(props.account && (isGrok.value || selectedModelId.value)))
+const PROVIDER_ORDERED_DEFAULT_PLATFORMS = new Set([
+  'opencode_go',
+  'minimax',
+  'command_code',
+  'cline',
+  'typesafe',
+  'kimi',
+  'zhipu',
+  'deepseek',
+])
+const isProviderOrderedTestPlatform = computed(() =>
+  Boolean(props.account && PROVIDER_ORDERED_DEFAULT_PLATFORMS.has(props.account.platform))
+)
+const canStart = computed(() =>
+  status.value !== 'connecting' &&
+  Boolean(props.account && (isGrok.value || selectedModelId.value || isProviderOrderedTestPlatform.value))
+)
 const mediaFields = ref<InstanceType<typeof AccountTestMediaFields> | null>(null)
 const modeId = useId()
 const modelId = useId()
@@ -426,7 +442,9 @@ const loadAvailableModels = async () => {
       : models
     // Default selection by platform
     if (availableModels.value.length > 0) {
-      if (account.platform === 'gemini') {
+      if (account.platform === 'gemini' || PROVIDER_ORDERED_DEFAULT_PLATFORMS.has(account.platform)) {
+        // Backend returns provider-ordered candidates with the authoritative default model first
+        // (including ClinePass vs credits and model_mapping entries).
         selectedModelId.value = availableModels.value[0].id
       } else {
         // Try to select Sonnet as default, otherwise use first model

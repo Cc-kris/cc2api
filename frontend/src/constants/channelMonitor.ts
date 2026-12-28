@@ -17,9 +17,13 @@ export const PROVIDER_ANTIGRAVITY: Provider = 'antigravity'
 export const PROVIDER_KIMI: Provider = 'kimi'
 export const PROVIDER_ZHIPU: Provider = 'zhipu'
 export const PROVIDER_DEEPSEEK: Provider = 'deepseek'
+export const PROVIDER_MINIMAX: Provider = 'minimax'
+export const PROVIDER_OPENCODE_GO: Provider = 'opencode_go'
 
 export const DEFAULT_GROK_ENDPOINT = 'https://api.x.ai'
 export const DEFAULT_GROK_MODEL = 'grok-4.5'
+export const DEFAULT_MINIMAX_MODEL = 'MiniMax-M2.7'
+export const DEFAULT_OPENCODE_GO_MODEL = 'glm-5.3'
 
 export const API_MODE_CHAT_COMPLETIONS: APIMode = 'chat_completions'
 export const API_MODE_RESPONSES: APIMode = 'responses'
@@ -33,6 +37,8 @@ export const PROVIDERS: readonly Provider[] = [
   PROVIDER_KIMI,
   PROVIDER_ZHIPU,
   PROVIDER_DEEPSEEK,
+  PROVIDER_MINIMAX,
+  PROVIDER_OPENCODE_GO,
 ]
 
 export const API_MODES: readonly APIMode[] = [

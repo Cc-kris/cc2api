@@ -43,6 +43,33 @@
   <svg v-else-if="platform === 'deepseek'" :class="sizeClass" viewBox="0 0 24 24" fill="currentColor">
     <path d="M21.5 9.5c-1.1.2-2.2 0-3.2-.4-.7-2.7-.5-5.6.8-8.1-1.5-.3-3 .2-4.2 1.2-1 .8-1.7 1.9-2.1 3.1-2.7.1-5.3 1-7.4 2.6C3.8 8.9 2.4 10 1.5 10c.9.1 1.8-.1 2.6-.6-.2.8-.3 1.6-.3 2.4 0 5 4 9 9 9s9-4 9-9c0-1.5-.4-2.9-1-4.2.3-.2.5-.5.7-2.1Z" transform="translate(0,1)" />
   </svg>
+  <!-- MiniMax logo (sound wave bars) -->
+  <svg v-else-if="platform === 'minimax'" :class="sizeClass" viewBox="0 0 24 24" fill="currentColor">
+    <rect x="2.5" y="9" width="2.8" height="6" rx="1.4" />
+    <rect x="6.8" y="5" width="2.8" height="14" rx="1.4" />
+    <rect x="11.1" y="3" width="2.8" height="18" rx="1.4" />
+    <rect x="15.4" y="6.5" width="2.8" height="11" rx="1.4" />
+    <rect x="19.7" y="9.5" width="2.4" height="5" rx="1.2" />
+  </svg>
+  <!-- Command Code logo (terminal chevron) -->
+  <svg v-else-if="platform === 'command_code'" :class="sizeClass" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="3" y="4" width="18" height="16" rx="3" />
+    <path d="m7.5 10 3 2.5-3 2.5M12.5 15h4" />
+  </svg>
+  <!-- Cline logo (visor bot) -->
+  <svg v-else-if="platform === 'cline'" :class="sizeClass" viewBox="0 0 24 24" fill="currentColor">
+    <path d="M12 2.5a1.25 1.25 0 0 1 1.25 1.25V5h2.25A5.5 5.5 0 0 1 21 10.5v5a5.5 5.5 0 0 1-5.5 5.5h-7A5.5 5.5 0 0 1 3 15.5v-5A5.5 5.5 0 0 1 8.5 5h2.25V3.75A1.25 1.25 0 0 1 12 2.5Zm-3.25 8a1.75 1.75 0 1 0 0 3.5 1.75 1.75 0 0 0 0-3.5Zm6.5 0a1.75 1.75 0 1 0 0 3.5 1.75 1.75 0 0 0 0-3.5Z" />
+  </svg>
+  <!-- TypeSafe / Jev logo (shield check) -->
+  <svg v-else-if="platform === 'typesafe'" :class="sizeClass" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 2.8 4.5 6v5.7c0 4.6 3.1 8.7 7.5 9.8 4.4-1.1 7.5-5.2 7.5-9.8V6L12 2.8Z" />
+    <path d="m8.8 12.2 2.2 2.2 4.4-4.6" />
+  </svg>
+  <!-- OpenCode logo (geometric O frame) -->
+  <svg v-else-if="platform === 'opencode_go'" :class="sizeClass" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd">
+    <path d="M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm3.5 4.5v7h7v-7h-7Z" />
+    <path d="M10.2 10.2h3.6v3.6h-3.6z" opacity="0.45" />
+  </svg>
   <!-- Composite routing hub -->
   <svg v-else-if="platform === 'composite'" :class="sizeClass" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
     <path d="M7 7l10 10M17 7 7 17M7 12h10" />

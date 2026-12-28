@@ -9,6 +9,28 @@ import builtinCatalog from './platformCatalog.builtin.json'
 
 export type PlatformGateway = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'none'
 
+export type MultiProtocolKey = 'chat_completions' | 'responses' | 'anthropic'
+
+export interface MultiProtocolRule {
+  pattern: string
+  protocol: MultiProtocolKey
+  protocols?: MultiProtocolKey[]
+}
+
+export interface MultiProtocolMode {
+  mode: string
+  base_urls: Partial<Record<MultiProtocolKey, string>>
+  protocol_rules?: MultiProtocolRule[]
+}
+
+export interface MultiProtocolSpec {
+  default_mode: string
+  routing: 'by_inbound' | 'by_model'
+  responses_path?: string
+  model_catalog?: boolean
+  modes: MultiProtocolMode[]
+}
+
 export interface PlatformSpec {
   id: string
   display_name: string
@@ -17,6 +39,7 @@ export interface PlatformSpec {
   litellm_provider?: string
   group_platform: boolean
   quota_platform: boolean
+  multi_protocol?: MultiProtocolSpec
 }
 
 export interface PlatformCatalog {
@@ -116,4 +139,26 @@ export const platformDisplayName = platformLabel
 
 export function platformUsesGateway(platform: string | null | undefined, gateway: PlatformGateway): boolean {
   return getPlatformSpec(platform)?.gateway === gateway
+}
+
+export function getPlatformMultiProtocol(platform: string | null | undefined): MultiProtocolSpec | undefined {
+  return getPlatformSpec(platform)?.multi_protocol
+}
+
+export function getPlatformDefaultMode(platform: string | null | undefined): string {
+  return getPlatformMultiProtocol(platform)?.default_mode ?? ''
+}
+
+export function getPlatformModeSpec(platform: string | null | undefined, mode?: string): MultiProtocolMode | undefined {
+  const mp = getPlatformMultiProtocol(platform)
+  if (!mp || mp.modes.length === 0) return undefined
+  if (mode) {
+    const exact = mp.modes.find(item => item.mode === mode)
+    if (exact) return exact
+  }
+  return mp.modes.find(item => item.mode === mp.default_mode) ?? mp.modes[0]
+}
+
+export function getPlatformModeBaseURLs(platform: string | null | undefined, mode?: string): Partial<Record<MultiProtocolKey, string>> {
+  return getPlatformModeSpec(platform, mode)?.base_urls ?? {}
 }

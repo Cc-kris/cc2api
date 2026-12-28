@@ -1,6 +1,13 @@
 <template>
   <div ref="rootRef" v-if="showUsageWindows" :aria-busy="loading || activeQueryLoading">
-    <OllamaCloudUsageCell v-if="showOllamaCloudUsage" :usage="usageInfo" :loading="loading" :error="error" />
+    <OpenCodeGoUsageCell
+      v-if="showOpenCodeGoUsage"
+      :account="account"
+      :can-manage="canManageOpenCodeGo"
+      @account-updated="emit('account-updated', $event)"
+      @group-state-changed="emit('group-state-changed', $event)"
+    />
+    <OllamaCloudUsageCell v-else-if="showOllamaCloudUsage" :usage="usageInfo" :loading="loading" :error="error" />
     <!-- Anthropic OAuth and Setup Token accounts: fetch real usage data -->
     <template
       v-else-if="
@@ -692,6 +699,7 @@ import type { Account, AccountUsageInfo, GeminiCredentials, WindowStats } from '
 import type { AccountUsageBatch } from '@/composables/useAccountUsageBatch'
 import { ACCOUNT_USAGE_DESKTOP_QUERY, accountUsageIdentity, buildAccountUsageRefreshKey, canLoadAccountUsage, getAccountUsageCacheTTL } from '@/utils/accountUsageRefresh'
 import { isOfficialOllamaCloudAccount } from '@/utils/ollamaCloudUsage'
+import { isOpenCodeGoUsageAccount } from '@/utils/opencodeGoUsage'
 import { isGeminiThirdPartyApiKeyBaseUrl } from '@/utils/geminiExplicitCache'
 import { enqueueUsageRequest } from '@/utils/usageLoadQueue'
 import { formatCompactNumber, formatRelativeTime } from '@/utils/format'
@@ -699,6 +707,7 @@ import { supportsAccountQuota } from '@/utils/accountQuota'
 import UsageProgressBar from './UsageProgressBar.vue'
 import AccountQuotaInfo from './AccountQuotaInfo.vue'
 import OllamaCloudUsageCell from './OllamaCloudUsageCell.vue'
+import OpenCodeGoUsageCell from './OpenCodeGoUsageCell.vue'
 import GrokQuotaProbeCell from './GrokQuotaProbeCell.vue'
 import ClaudeResetCreditsCell from './ClaudeResetCreditsCell.vue'
 import OpenAIQuotaResetCell from './OpenAIQuotaResetCell.vue'
@@ -710,15 +719,20 @@ const props = withDefaults(
     todayStatsLoading?: boolean
     manualRefreshToken?: number
     desktopBatch?: AccountUsageBatch
+    canManageOpenCodeGo?: boolean
   }>(),
   {
     todayStats: null,
     todayStatsLoading: false,
-    manualRefreshToken: 0
+    manualRefreshToken: 0,
+    canManageOpenCodeGo: false
   }
 )
 
-const emit = defineEmits<{ 'account-updated': [account: Account] }>()
+const emit = defineEmits<{
+  'account-updated': [account: Account]
+  'group-state-changed': [account: Account]
+}>()
 
 // A reset-credit response already carries the fresh account. Its updated_at
 // change would otherwise trigger a second usage fetch, so the watcher skips
@@ -759,11 +773,13 @@ let desktopViewportListener: ((event: MediaQueryListEvent) => void) | null = nul
 let visibilityObserver: IntersectionObserver | null = null
 
 // Show usage windows for OAuth and Setup Token accounts
+const showOpenCodeGoUsage = computed(() => isOpenCodeGoUsageAccount(props.account))
 const officialOllamaCloud = computed(() => isOfficialOllamaCloudAccount(props.account))
 const showOllamaCloudUsage = computed(() => officialOllamaCloud.value || props.account.platform === 'ollama')
 const showUsageWindows = computed(() => {
   // Gemini: we can always compute local usage windows from DB logs (simulated quotas).
   if (props.account.platform === 'gemini') return true
+  if (showOpenCodeGoUsage.value) return true
   if (showOllamaCloudUsage.value) return true
   return props.account.type === 'oauth' || props.account.type === 'setup-token'
 })

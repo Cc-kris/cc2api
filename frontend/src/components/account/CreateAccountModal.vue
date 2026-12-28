@@ -178,19 +178,25 @@
             v-for="provider in [
               { id: 'kimi', label: 'Kimi' },
               { id: 'zhipu', label: '智谱' },
-              { id: 'deepseek', label: 'DeepSeek' }
+              { id: 'deepseek', label: 'DeepSeek' },
+              { id: 'minimax', label: 'MiniMax' },
+              { id: 'opencode_go', label: 'OpenCode' },
+              { id: 'command_code', label: 'Command Code' },
+              { id: 'cline', label: 'Cline' },
+              { id: 'typesafe', label: 'TypeSafe / Jev' }
             ]"
             :key="provider.id"
             type="button"
+            :data-testid="`platform-option-${provider.id}`"
             @click="form.platform = provider.id as AccountPlatform"
             :class="[
-              'flex flex-1 items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all',
+              'flex flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-md px-4 py-2.5 text-sm font-medium transition-all',
               form.platform === provider.id
                 ? 'bg-white text-primary-600 shadow-sm dark:bg-dark-600 dark:text-primary-400'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
             ]"
           >
-            <Icon name="globe" size="sm" />
+            <PlatformIcon :platform="provider.id" size="sm" />
             {{ provider.label }}
           </button>
           <button
@@ -1274,7 +1280,7 @@
 
       <!-- API Key input (only for apikey type, excluding Antigravity which has its own fields) -->
       <div
-        v-if="(form.type === 'apikey' || isDomesticOpenAICompatiblePlatform(form.platform)) && form.platform !== 'antigravity'"
+        v-if="((form.type === 'apikey' || isDomesticOpenAICompatiblePlatform(form.platform)) && form.platform !== 'antigravity') || isExtraMultiProtocolOrTypeSafe(form.platform)"
         class="space-y-4"
       >
         <div>
@@ -1300,9 +1306,21 @@
                           ? 'https://open.bigmodel.cn/api/paas'
                           : form.platform === 'deepseek'
                             ? 'https://api.deepseek.com'
-                            : form.platform === 'ollama'
-                              ? 'https://ollama.com'
-                      : 'https://api.anthropic.com'
+                            : form.platform === 'minimax'
+                              ? 'https://api.minimaxi.com/v1'
+                              : form.platform === 'command_code'
+                                ? 'https://api.commandcode.ai/provider/v1'
+                                : form.platform === 'cline'
+                                  ? 'https://api.cline.bot/api/v1'
+                                  : form.platform === 'typesafe'
+                                    ? 'https://api.typesafe.ai'
+                                    : form.platform === 'opencode_go'
+                                      ? (openCodeAccountMode === 'zen'
+                                          ? 'https://opencode.ai/zen/v1'
+                                          : 'https://opencode.ai/zen/go/v1')
+                                      : form.platform === 'ollama'
+                                        ? 'https://ollama.com'
+                                        : 'https://api.anthropic.com'
             "
           />
           <p class="input-hint">{{ baseUrlHint }}</p>
@@ -1351,19 +1369,65 @@
         </div>
         <OllamaCloudSessionField v-if="showOllamaCloudSession" v-model="ollamaCloudSession" />
 
-        <div v-if="isDomesticOpenAICompatiblePlatform(form.platform)" class="space-y-3 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50">
-          <label class="input-label">协议模式</label>
-          <select v-model="apiProtocol" class="input">
-            <option value="adaptive">自适应（推荐）</option>
-            <option value="chat_completions">Chat Completions</option>
-            <option value="anthropic">Anthropic Messages</option>
-            <option value="responses">Responses</option>
+        <div v-if="form.platform === 'opencode_go'" class="space-y-2 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50" data-testid="opencode-go-mode-section">
+          <label for="create-opencode-account-mode" class="input-label">{{ t('admin.accounts.opencodeGo.accountMode') }}</label>
+          <select
+            id="create-opencode-account-mode"
+            v-model="openCodeAccountMode"
+            name="opencode_account_mode"
+            class="input"
+            @change="updateCreateOpenCodeMode(openCodeAccountMode)"
+          >
+            <option value="go">{{ t('admin.accounts.opencodeGo.modeGo') }}</option>
+            <option value="zen">{{ t('admin.accounts.opencodeGo.modeZen') }}</option>
           </select>
-          <p class="input-hint">{{ t('admin.accounts.cnProtocolHint') }}</p>
-          <input v-model.trim="apiBaseUrls.chat_completions" type="url" class="input" placeholder="Chat Completions endpoint base URL" />
-          <input v-model.trim="apiBaseUrls.anthropic" type="url" class="input" placeholder="Anthropic Messages endpoint base URL" />
-          <input v-model.trim="apiBaseUrls.responses" type="url" class="input" :placeholder="t('admin.accounts.cnResponsesBaseUrlPlaceholder')" />
+          <p class="input-hint">
+            {{ openCodeAccountMode === 'zen' ? t('admin.accounts.opencodeGo.modeZenHint') : t('admin.accounts.opencodeGo.modeGoHint') }}
+          </p>
         </div>
+
+        <div v-if="isMultiProtocolFormPlatform(form.platform)" class="space-y-3 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50" data-testid="multi-protocol-section">
+          <template v-if="form.platform !== 'cline'">
+            <label class="input-label">{{ t('admin.accounts.multiProtocol.protocolMode') }}</label>
+            <select v-model="apiProtocol" class="input" data-testid="api-protocol-select">
+              <option value="adaptive">{{ t('admin.accounts.multiProtocol.adaptive') }}</option>
+              <option value="chat_completions">Chat Completions</option>
+              <option value="anthropic">Anthropic Messages</option>
+              <option value="responses">Responses</option>
+            </select>
+            <p class="input-hint">{{ isDomesticOpenAICompatiblePlatform(form.platform) ? t('admin.accounts.cnProtocolHint') : t('admin.accounts.multiProtocol.routingHint') }}</p>
+          </template>
+          <input
+            v-model.trim="apiBaseUrls.chat_completions"
+            type="url"
+            name="api_base_url_chat_completions"
+            class="input"
+            :placeholder="defaultProtocolBaseURLPlaceholder('chat_completions')"
+          />
+          <template v-if="form.platform !== 'cline'">
+            <input
+              v-model.trim="apiBaseUrls.anthropic"
+              type="url"
+              name="api_base_url_anthropic"
+              class="input"
+              :placeholder="defaultProtocolBaseURLPlaceholder('anthropic')"
+            />
+            <input
+              v-model.trim="apiBaseUrls.responses"
+              type="url"
+              name="api_base_url_responses"
+              class="input"
+              :placeholder="isDomesticOpenAICompatiblePlatform(form.platform) ? t('admin.accounts.cnResponsesBaseUrlPlaceholder') : defaultProtocolBaseURLPlaceholder('responses')"
+            />
+          </template>
+        </div>
+        <OpenCodeGoProtocolRulesEditor
+          v-if="form.platform === 'opencode_go' || form.platform === 'command_code'"
+          v-model="protocolRules"
+          v-model:has-custom="hasCustomProtocolRules"
+          :platform="form.platform"
+          :mode="form.platform === 'opencode_go' ? openCodeAccountMode : 'payg'"
+        />
         <CNQuotaFields
           v-if="isDomesticOpenAICompatiblePlatform(form.platform)"
           v-model="cnQuotaForm"
@@ -3942,7 +4006,10 @@ import {
 } from '@/utils/openaiWsMode'
 import OAuthAuthorizationFlow from './OAuthAuthorizationFlow.vue'
 import CNQuotaFields from './CNQuotaFields.vue'
+import OpenCodeGoProtocolRulesEditor from './OpenCodeGoProtocolRulesEditor.vue'
 import OllamaCloudSessionField from './OllamaCloudSessionField.vue'
+import { getPlatformModeBaseURLs } from '@/constants/platformCatalog'
+import { buildProtocolRulesPayload, validateProtocolRules, type ProtocolRuleFormEntry } from '@/utils/protocolRules'
 import { canConfigureOllamaCloudSession, setOllamaCloudSession } from '@/utils/ollamaCloudUsage'
 import {
   applyGeminiExplicitCacheSettings,
@@ -3986,6 +4053,15 @@ const baseUrlHint = computed(() => {
       ? t('admin.accounts.kimi.codingBaseUrlHint')
       : t('admin.accounts.kimi.baseUrlHint')
   }
+  if (form.platform === 'opencode_go') {
+    return openCodeAccountMode.value === 'zen'
+      ? t('admin.accounts.opencodeGo.modeZenHint')
+      : t('admin.accounts.opencodeGo.modeGoHint')
+  }
+  if (form.platform === 'typesafe') return t('admin.accounts.typesafe.baseUrlHint')
+  if (form.platform === 'cline') return t('admin.accounts.cline.baseUrlHint')
+  if (form.platform === 'command_code') return t('admin.accounts.commandCode.baseUrlHint')
+  if (form.platform === 'minimax') return t('admin.accounts.minimax.baseUrlHint')
   if (form.platform === 'grok') return ''
   return t('admin.accounts.baseUrlHint')
 })
@@ -4097,12 +4173,24 @@ const apiKeyValue = ref('')
 const ollamaCloudSession = ref('')
 const apiProtocol = ref<'adaptive' | 'chat_completions' | 'anthropic' | 'responses'>('adaptive')
 const apiBaseUrls = reactive({ chat_completions: '', anthropic: '', responses: '' })
+const openCodeAccountMode = ref<'go' | 'zen'>('go')
+const protocolRules = ref<ProtocolRuleFormEntry[]>([])
+const hasCustomProtocolRules = ref(false)
 const cnQuotaForm = ref<CNQuotaForm>(readCNQuotaForm())
 
 const isDomesticOpenAICompatiblePlatform = (platform: AccountPlatform): boolean =>
-  platform === 'kimi' || platform === 'zhipu' || platform === 'deepseek'
+  platform === 'kimi' || platform === 'zhipu' || platform === 'deepseek' || platform === 'minimax'
 
-const defaultAPIKeyBaseURL = (platform: AccountPlatform, mode: 'payg' | 'coding' = 'payg'): string => {
+const isExtraMultiProtocolOrTypeSafe = (platform: AccountPlatform): boolean =>
+  platform === 'opencode_go' || platform === 'command_code' || platform === 'cline' || platform === 'typesafe'
+
+const isMultiProtocolFormPlatform = (platform: AccountPlatform): boolean =>
+  isDomesticOpenAICompatiblePlatform(platform) ||
+  platform === 'opencode_go' ||
+  platform === 'command_code' ||
+  platform === 'cline'
+
+const defaultAPIKeyBaseURL = (platform: AccountPlatform, mode: 'payg' | 'coding' | 'go' | 'zen' = 'payg'): string => {
   switch (platform) {
     case 'openai':
       return 'https://api.openai.com'
@@ -4118,11 +4206,99 @@ const defaultAPIKeyBaseURL = (platform: AccountPlatform, mode: 'payg' | 'coding'
       return mode === 'coding' ? 'https://open.bigmodel.cn/api/coding/paas/v4' : 'https://open.bigmodel.cn/api/paas'
     case 'deepseek':
       return 'https://api.deepseek.com'
+    case 'minimax':
+      return 'https://api.minimaxi.com/v1'
+    case 'command_code':
+      return 'https://api.commandcode.ai/provider/v1'
+    case 'cline':
+      return 'https://api.cline.bot/api/v1'
+    case 'typesafe':
+      return 'https://api.typesafe.ai'
+    case 'opencode_go':
+      return mode === 'zen' ? 'https://opencode.ai/zen/v1' : 'https://opencode.ai/zen/go/v1'
     case 'ollama':
       return 'https://ollama.com'
     default:
       return 'https://api.anthropic.com'
   }
+}
+
+const defaultProtocolAnthropicBaseURL = (platform: AccountPlatform, mode: 'payg' | 'coding' | 'go' | 'zen' = 'payg'): string => {
+  const fromCatalog = getPlatformModeBaseURLs(platform, mode).anthropic
+  if (fromCatalog) return fromCatalog
+  return defaultAPIKeyBaseURL(platform, mode)
+}
+
+const isOfficialMultiProtocolBaseURL = (platform: AccountPlatform, mode: 'payg' | 'coding' | 'go' | 'zen', raw: string): boolean => {
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  if (!trimmed) return true
+  const modeDefaults = getPlatformModeBaseURLs(platform, mode)
+  const known = new Set<string>([
+    defaultAPIKeyBaseURL(platform, mode).replace(/\/+$/, ''),
+    ...(modeDefaults.chat_completions ? [modeDefaults.chat_completions.replace(/\/+$/, '')] : []),
+    ...(modeDefaults.anthropic ? [modeDefaults.anthropic.replace(/\/+$/, '')] : []),
+    ...(modeDefaults.responses ? [modeDefaults.responses.replace(/\/+$/, '')] : []),
+  ])
+  if (known.has(trimmed)) return true
+  if (platform === 'kimi') {
+    return isKimiPaygOfficialBaseURL(trimmed) || isKimiCodingOfficialBaseURL(trimmed)
+  }
+  return false
+}
+
+const buildMultiProtocolBaseURLs = (
+  platform: AccountPlatform,
+  mode: 'payg' | 'coding' | 'go' | 'zen',
+  genericBaseURL: string
+): Record<string, string> | undefined => {
+  const out: Record<string, string> = {}
+  const useOfficialDefaults = isOfficialMultiProtocolBaseURL(platform, mode, genericBaseURL)
+  const defaults = getPlatformModeBaseURLs(platform, mode)
+  const chat = apiBaseUrls.chat_completions.trim()
+  const anthropic = apiBaseUrls.anthropic.trim()
+  const responses = apiBaseUrls.responses.trim()
+
+  if (chat) out.chat_completions = chat
+  else if (useOfficialDefaults && defaults.chat_completions) out.chat_completions = defaults.chat_completions
+
+  if (platform !== 'cline') {
+    if (anthropic) out.anthropic = anthropic
+    else if (useOfficialDefaults && defaults.anthropic) out.anthropic = defaults.anthropic
+    if (responses) out.responses = responses
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+const currentPlatformMode = (): 'payg' | 'coding' | 'go' | 'zen' =>
+  form.platform === 'opencode_go' ? openCodeAccountMode.value : cnQuotaForm.value.accountMode
+
+const defaultProtocolBaseURLPlaceholder = (protocol: 'chat_completions' | 'anthropic' | 'responses'): string => {
+  const mode = currentPlatformMode()
+  if (protocol === 'anthropic') {
+    return defaultProtocolAnthropicBaseURL(form.platform, mode)
+  }
+  if (protocol === 'responses') {
+    return defaultAPIKeyBaseURL(form.platform, mode)
+  }
+  return defaultAPIKeyBaseURL(form.platform, mode)
+}
+
+const updateCreateOpenCodeMode = (mode: 'go' | 'zen') => {
+  const prev: 'go' | 'zen' = mode === 'zen' ? 'go' : 'zen'
+  const oldChat = defaultAPIKeyBaseURL('opencode_go', prev)
+  const nextChat = defaultAPIKeyBaseURL('opencode_go', mode)
+  const oldAnthropic = defaultProtocolAnthropicBaseURL('opencode_go', prev)
+  const nextAnthropic = defaultProtocolAnthropicBaseURL('opencode_go', mode)
+  const replace = (current: string, oldDefault: string, nextDefault: string) => {
+    const trimmed = current.trim()
+    if (!trimmed) return current
+    return trimmed === oldDefault ? nextDefault : current
+  }
+  apiKeyBaseUrl.value = replace(apiKeyBaseUrl.value, oldChat, nextChat) || nextChat
+  apiBaseUrls.chat_completions = replace(apiBaseUrls.chat_completions, oldChat, nextChat)
+  apiBaseUrls.anthropic = replace(apiBaseUrls.anthropic, oldAnthropic, nextAnthropic)
+  apiBaseUrls.responses = replace(apiBaseUrls.responses, oldChat, nextChat)
 }
 const showOllamaCloudSession = computed(() => canConfigureOllamaCloudSession(
   form.platform, form.type, apiKeyBaseUrl.value.trim() || defaultAPIKeyBaseURL(form.platform, cnQuotaForm.value.accountMode)
@@ -4136,12 +4312,15 @@ const showGeminiExplicitCacheUpstream = isGeminiThirdPartyApiKey
 
 const updateCreateCNQuotaMode = (mode: 'payg' | 'coding') => {
   const platform = form.platform
-  const oldDefault = defaultAPIKeyBaseURL(platform, mode === 'coding' ? 'payg' : 'coding')
+  const prevMode: 'payg' | 'coding' = mode === 'coding' ? 'payg' : 'coding'
+  const oldDefaults = getPlatformModeBaseURLs(platform, prevMode)
+  const nextDefaults = getPlatformModeBaseURLs(platform, mode)
+  const oldDefault = defaultAPIKeyBaseURL(platform, prevMode)
   const nextDefault = defaultAPIKeyBaseURL(platform, mode)
-  const shouldReplace = (current: string, replaceEmpty = true): boolean => {
+  const shouldReplace = (current: string, oldProtoDefault?: string): boolean => {
     const trimmed = current.trim()
-    if (!trimmed) return replaceEmpty
-    if (trimmed === oldDefault) return true
+    if (!trimmed) return false
+    if (trimmed === oldDefault || (oldProtoDefault && trimmed === oldProtoDefault)) return true
     if (platform === 'kimi') {
       return mode === 'coding'
         ? isKimiPaygOfficialBaseURL(trimmed)
@@ -4149,10 +4328,18 @@ const updateCreateCNQuotaMode = (mode: 'payg' | 'coding') => {
     }
     return false
   }
-  if (shouldReplace(apiKeyBaseUrl.value)) apiKeyBaseUrl.value = nextDefault
-  if (shouldReplace(apiBaseUrls.chat_completions)) apiBaseUrls.chat_completions = nextDefault
-  if (shouldReplace(apiBaseUrls.anthropic)) apiBaseUrls.anthropic = nextDefault
-  if (shouldReplace(apiBaseUrls.responses, false)) apiBaseUrls.responses = nextDefault
+  if (!apiKeyBaseUrl.value.trim() || shouldReplace(apiKeyBaseUrl.value, oldDefaults.chat_completions)) {
+    apiKeyBaseUrl.value = nextDefault
+  }
+  if (shouldReplace(apiBaseUrls.chat_completions, oldDefaults.chat_completions)) {
+    apiBaseUrls.chat_completions = nextDefaults.chat_completions || nextDefault
+  }
+  if (shouldReplace(apiBaseUrls.anthropic, oldDefaults.anthropic)) {
+    apiBaseUrls.anthropic = nextDefaults.anthropic || nextDefault
+  }
+  if (shouldReplace(apiBaseUrls.responses, oldDefaults.responses)) {
+    apiBaseUrls.responses = nextDefaults.responses || nextDefault
+  }
 }
 const editQuotaLimit = ref<number | null>(null)
 const editQuotaDailyLimit = ref<number | null>(null)
@@ -4752,7 +4939,7 @@ const form = reactive({
 const isOAuthFlow = computed(() => {
   // 国产 OpenAI-compatible 上游只支持 API Key。即使平台切换后的
   // 响应式同步尚未完成，也不能短暂进入 OAuth 第二步。
-  if (isDomesticOpenAICompatiblePlatform(form.platform)) {
+  if (isDomesticOpenAICompatiblePlatform(form.platform) || isExtraMultiProtocolOrTypeSafe(form.platform)) {
     return false
   }
   // Antigravity upstream 类型不需要 OAuth 流程
@@ -4945,11 +5132,16 @@ watch(
     ollamaCloudSession.value = ''
     geminiExplicitCacheUpstream.value = false
     geminiExplicitCacheMaxTTLSeconds.value = ''
+    openCodeAccountMode.value = 'go'
     apiKeyBaseUrl.value = defaultAPIKeyBaseURL(newPlatform)
-    apiProtocol.value = 'adaptive'
-    apiBaseUrls.chat_completions = apiKeyBaseUrl.value
-    apiBaseUrls.anthropic = apiKeyBaseUrl.value
+    apiProtocol.value = newPlatform === 'cline' ? 'chat_completions' : 'adaptive'
+    // Keep protocol override inputs empty by default so custom generic base_url
+    // is never silently shadowed by official defaults.
+    apiBaseUrls.chat_completions = ''
+    apiBaseUrls.anthropic = ''
     apiBaseUrls.responses = ''
+    protocolRules.value = []
+    hasCustomProtocolRules.value = false
     cnQuotaForm.value = readCNQuotaForm()
     // Clear model-related settings
     allowedModels.value = []
@@ -4975,7 +5167,15 @@ watch(
       antigravityModelRestrictionMode.value = 'mapping'
     } else if (isDomesticOpenAICompatiblePlatform(newPlatform)) {
       invalidateAntigravityDefaultMappings()
-      // 这三个上游仅支持 API Key；避免保留上一个平台的 OAuth 步骤状态。
+      // 这些上游仅支持 API Key；避免保留上一个平台的 OAuth 步骤状态。
+      accountCategory.value = 'apikey'
+      addMethod.value = 'oauth'
+      allowOverages.value = false
+      antigravityWhitelistModels.value = []
+      antigravityModelMappings.value = []
+      antigravityModelRestrictionMode.value = 'mapping'
+    } else if (isExtraMultiProtocolOrTypeSafe(newPlatform)) {
+      invalidateAntigravityDefaultMappings()
       accountCategory.value = 'apikey'
       addMethod.value = 'oauth'
       allowOverages.value = false
@@ -5726,7 +5926,7 @@ const handleSubmit = async () => {
 
   // 平台切换与提交可能发生在同一个事件循环内，显式锁定国产上游为 API Key，
   // 避免提交 payload 仍带有上一个平台遗留的 OAuth 类型。
-  if (form.platform === 'seedace' || form.platform === 'ollama' || isDomesticOpenAICompatiblePlatform(form.platform)) {
+  if (form.platform === 'seedace' || form.platform === 'ollama' || isDomesticOpenAICompatiblePlatform(form.platform) || isExtraMultiProtocolOrTypeSafe(form.platform)) {
     accountCategory.value = 'apikey'
     form.type = 'apikey'
   }
@@ -5915,14 +6115,48 @@ const handleSubmit = async () => {
   }
   setOllamaCloudSession(credentials, showOllamaCloudSession.value, ollamaCloudSession.value)
   if (isDomesticOpenAICompatiblePlatform(form.platform)) {
-    credentials.api_protocol = apiProtocol.value
-    const baseURLs: Record<string, string> = {
-      chat_completions: apiBaseUrls.chat_completions.trim() || String(credentials.base_url),
-      anthropic: apiBaseUrls.anthropic.trim() || String(credentials.base_url),
+    if (apiProtocol.value === 'responses' && form.platform === 'deepseek' && !apiBaseUrls.responses.trim()) {
+      appStore.showError(t('admin.accounts.deepseekResponsesEndpointRequired'))
+      return
     }
-    if (apiBaseUrls.responses.trim()) baseURLs.responses = apiBaseUrls.responses.trim()
-    credentials.api_base_urls = baseURLs
+    credentials.api_protocol = apiProtocol.value
+    const baseURLs = buildMultiProtocolBaseURLs(form.platform, cnQuotaForm.value.accountMode, String(credentials.base_url))
+    if (baseURLs) credentials.api_base_urls = baseURLs
     applyCNQuotaForm(credentials, form.platform, cnQuotaForm.value)
+  } else if (form.platform === 'opencode_go') {
+    const mode = openCodeAccountMode.value
+    const resolvedBaseURL = apiKeyBaseUrl.value.trim() || defaultAPIKeyBaseURL('opencode_go', mode)
+    credentials.base_url = resolvedBaseURL
+    credentials.account_mode = mode
+    credentials.api_protocol = apiProtocol.value
+    const baseURLs = buildMultiProtocolBaseURLs('opencode_go', mode, resolvedBaseURL)
+    if (baseURLs) credentials.api_base_urls = baseURLs
+    if (hasCustomProtocolRules.value) {
+      const ruleErr = validateProtocolRules(protocolRules.value)
+      if (ruleErr) {
+        appStore.showError(t(`admin.accounts.protocolRules.errors.${ruleErr.code}`))
+        return
+      }
+      credentials.protocol_rules = buildProtocolRulesPayload(protocolRules.value)
+    }
+  } else if (form.platform === 'command_code') {
+    credentials.account_mode = 'payg'
+    credentials.api_protocol = apiProtocol.value
+    const baseURLs = buildMultiProtocolBaseURLs('command_code', 'payg', String(credentials.base_url))
+    if (baseURLs) credentials.api_base_urls = baseURLs
+    if (hasCustomProtocolRules.value) {
+      const ruleErr = validateProtocolRules(protocolRules.value)
+      if (ruleErr) {
+        appStore.showError(t(`admin.accounts.protocolRules.errors.${ruleErr.code}`))
+        return
+      }
+      credentials.protocol_rules = buildProtocolRulesPayload(protocolRules.value)
+    }
+  } else if (form.platform === 'cline') {
+    credentials.account_mode = 'payg'
+    credentials.api_protocol = 'chat_completions'
+    const baseURLs = buildMultiProtocolBaseURLs('cline', 'payg', String(credentials.base_url))
+    if (baseURLs) credentials.api_base_urls = baseURLs
   }
   if (form.platform === 'gemini') {
     if (!isGeminiThirdPartyApiKey.value) {

@@ -1,5 +1,6 @@
 import type { Account } from '@/types'
 import { isOfficialOllamaCloudAccount } from '@/utils/ollamaCloudUsage'
+import { isOpenCodeGoUsageAccount } from '@/utils/opencodeGoUsage'
 
 export const ACCOUNT_USAGE_DESKTOP_QUERY = '(min-width: 768px)'
 export const ACCOUNT_USAGE_CACHE_TTL = 5 * 60 * 1000
@@ -8,7 +9,8 @@ export function getAccountUsageCacheTTL(account: Pick<Account, 'platform' | 'typ
   return isOfficialOllamaCloudAccount(account) ? 15 * 60 * 1000 : ACCOUNT_USAGE_CACHE_TTL
 }
 
-export function canLoadAccountUsage(account: Pick<Account, 'platform' | 'type' | 'credentials' | 'ollama_cloud_usage_eligible'>): boolean {
+export function canLoadAccountUsage(account: Pick<Account, 'platform' | 'type' | 'credentials' | 'ollama_cloud_usage_eligible' | 'opencode_go_usage'>): boolean {
+  if (isOpenCodeGoUsageAccount(account)) return false
   if (isOfficialOllamaCloudAccount(account)) return true
   const { platform, type } = account
   switch (platform) {
