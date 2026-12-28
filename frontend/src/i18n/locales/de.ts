@@ -1772,6 +1772,7 @@ export default {
         "moveUp": "Nach oben",
         "moveDown": "Nach unten",
         "additionalProtocols": "Akzeptiert auch",
+        "malformedWarning": "Vorhandene protocol_rules-Daten sind ungültig und bleiben unverändert erhalten, sofern Sie die Regeln nicht anpassen oder die Standardwerte wiederherstellen.",
         "errors": {
           "tooManyRules": "Es werden höchstens 64 Protokollregeln unterstützt.",
           "patternRequired": "Ein Muster ist erforderlich.",

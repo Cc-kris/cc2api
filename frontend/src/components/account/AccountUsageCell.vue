@@ -5,6 +5,7 @@
       :account="account"
       :can-manage="canManageOpenCodeGo"
       @account-updated="emit('account-updated', $event)"
+      @group-state-changed="emit('group-state-changed', $event)"
     />
     <OllamaCloudUsageCell v-else-if="showOllamaCloudUsage" :usage="usageInfo" :loading="loading" :error="error" />
     <!-- Anthropic OAuth and Setup Token accounts: fetch real usage data -->
@@ -728,7 +729,10 @@ const props = withDefaults(
   }
 )
 
-const emit = defineEmits<{ 'account-updated': [account: Account] }>()
+const emit = defineEmits<{
+  'account-updated': [account: Account]
+  'group-state-changed': [account: Account]
+}>()
 
 // A reset-credit response already carries the fresh account. Its updated_at
 // change would otherwise trigger a second usage fetch, so the watcher skips

@@ -230,4 +230,62 @@ describe('V11 multi-protocol account modals', () => {
     expect(payload.extra?.opencode_go_usage_auto_refresh).toBeUndefined()
     expect(payload.extra?.opencode_go_usage_snapshot).toBeUndefined()
   })
+
+  it.each([
+    ['null', null],
+    ['non-array string', 'not-an-array'],
+    ['array with null item', [null]],
+    ['array with invalid pattern', [{ pattern: 'bad pattern', protocol: 'anthropic' }]],
+    ['array with invalid protocol', [{ pattern: 'ok-*', protocol: 'bogus' }]],
+    ['array with invalid candidate protocols', [{ pattern: 'ok-*', protocol: 'anthropic', protocols: ['bogus'] }]],
+  ] as const)('preserves explicit malformed protocol_rules (%s) on rename and deletes only on restore defaults', async (_label, malformedValue) => {
+    const wrapper = mountEdit('opencode_go', {
+      account_mode: 'go',
+      api_protocol: 'adaptive',
+      base_url: 'https://opencode.ai/zen/go/v1',
+      protocol_rules: malformedValue,
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="protocol-rules-malformed-warning"]').exists()).toBe(true)
+
+    // Rename only — must preserve the original malformed protocol_rules key verbatim
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateMock).toHaveBeenCalledTimes(1)
+    const preservedCreds = updateMock.mock.calls[0][1].credentials
+    expect(Object.prototype.hasOwnProperty.call(preservedCreds, 'protocol_rules')).toBe(true)
+    expect(preservedCreds.protocol_rules).toEqual(malformedValue)
+
+    // Explicitly restore defaults — now delete protocol_rules
+    updateMock.mockClear()
+    await wrapper.get('[data-testid="protocol-rules-restore-defaults"]').trigger('click')
+    expect(wrapper.find('[data-testid="protocol-rules-malformed-warning"]').exists()).toBe(false)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateMock).toHaveBeenCalledTimes(1)
+    expect(updateMock.mock.calls[0][1].credentials).not.toHaveProperty('protocol_rules')
+  })
+
+  it('allows replacing malformed protocol_rules with valid custom rules on command_code', async () => {
+    const wrapper = mountEdit('command_code', {
+      account_mode: 'payg',
+      api_protocol: 'adaptive',
+      base_url: 'https://proxy.example.test/cmd',
+      protocol_rules: 'broken',
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="protocol-rules-malformed-warning"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="protocol-rules-customize"]').trigger('click')
+    expect(wrapper.find('[data-testid="protocol-rules-malformed-warning"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="protocol-rules-add"]').trigger('click')
+    const rows = wrapper.findAll('[data-testid^="protocol-rule-row-"]')
+    const idx = rows.length - 1
+    await wrapper.get(`[data-testid="protocol-rule-pattern-${idx}"]`).setValue('my-model-*')
+    await wrapper.get(`[data-testid="protocol-rule-protocol-${idx}"]`).setValue('anthropic')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const savedRules = updateMock.mock.calls[0][1].credentials.protocol_rules
+    expect(Array.isArray(savedRules)).toBe(true)
+    expect(savedRules[idx]).toEqual({ pattern: 'my-model-*', protocol: 'anthropic' })
+  })
 })

@@ -4069,6 +4069,7 @@ export default {
         moveUp: 'Move up',
         moveDown: 'Move down',
         additionalProtocols: 'Also accepts',
+        malformedWarning: 'Existing protocol_rules data is invalid and will be preserved as-is unless you customize rules or restore defaults.',
         errors: {
           tooManyRules: 'At most 64 protocol rules are supported.',
           patternRequired: 'Pattern is required.',

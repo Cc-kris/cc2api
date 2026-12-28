@@ -46,36 +46,55 @@ export function normalizeProtocolRulePattern(raw: string): {
   return { pattern }
 }
 
+const isValidProtocolRuleItem = (item: unknown): boolean => {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false
+  const entry = item as Record<string, unknown>
+  if (typeof entry.pattern !== 'string' || normalizeProtocolRulePattern(entry.pattern).error) {
+    return false
+  }
+  const hasProtocol = entry.protocol !== undefined
+  if (hasProtocol && !isNativeProtocol(entry.protocol)) return false
+  const hasProtocols = entry.protocols !== undefined
+  if (hasProtocols) {
+    if (!Array.isArray(entry.protocols)) return false
+    if (!entry.protocols.every(isNativeProtocol)) return false
+  }
+  return isNativeProtocol(entry.protocol) || (Array.isArray(entry.protocols) && entry.protocols.length > 0)
+}
+
 export function readProtocolRulesFromCredentials(credentials?: Record<string, unknown> | null): {
   hasCustom: boolean
+  malformed: boolean
+  rawMalformedValue: unknown
   rules: ProtocolRuleFormEntry[]
 } {
-  const raw = credentials?.protocol_rules
-  if (!Array.isArray(raw)) {
-    return { hasCustom: false, rules: [] }
+  if (!credentials || !Object.prototype.hasOwnProperty.call(credentials, 'protocol_rules')) {
+    return { hasCustom: false, malformed: false, rawMalformedValue: undefined, rules: [] }
   }
-  const rules: ProtocolRuleFormEntry[] = []
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue
+  const raw = credentials.protocol_rules
+  if (!Array.isArray(raw) || raw.length > MAX_PROTOCOL_RULES || !raw.every(isValidProtocolRuleItem)) {
+    return { hasCustom: false, malformed: true, rawMalformedValue: raw, rules: [] }
+  }
+  const rules: ProtocolRuleFormEntry[] = raw.map((item) => {
     const entry = item as Record<string, unknown>
-    const pattern = typeof entry.pattern === 'string' ? entry.pattern : ''
+    const pattern = entry.pattern as string
     const rawProtocols = Array.isArray(entry.protocols)
-      ? entry.protocols.filter(isNativeProtocol)
+      ? (entry.protocols as MultiProtocolKey[])
       : []
     const protocol: MultiProtocolKey = isNativeProtocol(entry.protocol)
       ? entry.protocol
-      : rawProtocols[0] ?? 'chat_completions'
+      : rawProtocols[0]
     const normalizedSet: MultiProtocolKey[] = [protocol]
     for (const candidate of rawProtocols) {
       if (!normalizedSet.includes(candidate)) normalizedSet.push(candidate)
     }
-    rules.push({
+    return {
       pattern,
       protocol,
       protocols: normalizedSet.slice(1),
-    })
-  }
-  return { hasCustom: true, rules }
+    }
+  })
+  return { hasCustom: true, malformed: false, rawMalformedValue: undefined, rules }
 }
 
 export function validateProtocolRules(rules: readonly ProtocolRuleFormEntry[]): ProtocolRuleValidationError | null {

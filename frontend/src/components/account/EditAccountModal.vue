@@ -312,8 +312,11 @@
           v-if="account.platform === 'opencode_go' || account.platform === 'command_code'"
           v-model="protocolRules"
           v-model:has-custom="hasCustomProtocolRules"
+          :malformed="protocolRulesMalformed"
           :platform="account.platform"
           :mode="account.platform === 'opencode_go' ? openCodeAccountMode : 'payg'"
+          @customize="handleCustomizeProtocolRules"
+          @restore-defaults="handleRestoreDefaultProtocolRules"
         />
         <CNQuotaFields
           v-if="isDomesticOpenAICompatiblePlatform(account.platform)"
@@ -3193,6 +3196,35 @@ const apiBaseUrls = reactive({ chat_completions: '', anthropic: '', responses: '
 const openCodeAccountMode = ref<'go' | 'zen'>('go')
 const protocolRules = ref<ProtocolRuleFormEntry[]>([])
 const hasCustomProtocolRules = ref(false)
+const protocolRulesMalformed = ref(false)
+const rawMalformedProtocolRules = ref<unknown>(undefined)
+const protocolRulesResetToDefault = ref(false)
+const handleCustomizeProtocolRules = () => {
+  protocolRulesMalformed.value = false
+  protocolRulesResetToDefault.value = false
+}
+const handleRestoreDefaultProtocolRules = () => {
+  protocolRulesMalformed.value = false
+  rawMalformedProtocolRules.value = undefined
+  protocolRulesResetToDefault.value = true
+}
+const applyProtocolRulesOnEdit = (newCredentials: Record<string, unknown>): boolean => {
+  if (hasCustomProtocolRules.value) {
+    const ruleErr = validateProtocolRules(protocolRules.value)
+    if (ruleErr) {
+      appStore.showError(t(`admin.accounts.protocolRules.errors.${ruleErr.code}`))
+      return false
+    }
+    newCredentials.protocol_rules = buildProtocolRulesPayload(protocolRules.value)
+    return true
+  }
+  if (protocolRulesMalformed.value && !protocolRulesResetToDefault.value) {
+    newCredentials.protocol_rules = rawMalformedProtocolRules.value
+    return true
+  }
+  delete newCredentials.protocol_rules
+  return true
+}
 const cnQuotaForm = ref<CNQuotaForm>(readCNQuotaForm())
 const isDomesticOpenAICompatiblePlatform = (platform: string): boolean =>
   platform === 'kimi' || platform === 'zhipu' || platform === 'deepseek' || platform === 'minimax'
@@ -4285,6 +4317,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     const hydratedRules = readProtocolRulesFromCredentials(credentials)
     hasCustomProtocolRules.value = hydratedRules.hasCustom
     protocolRules.value = hydratedRules.rules
+    protocolRulesMalformed.value = hydratedRules.malformed
+    rawMalformedProtocolRules.value = hydratedRules.rawMalformedValue
+    protocolRulesResetToDefault.value = false
     cnQuotaForm.value = readCNQuotaForm(credentials)
 
     // Load model mappings and detect mode
@@ -5203,32 +5238,14 @@ const handleSubmit = async () => {
         const baseURLs = buildEditMultiProtocolBaseURLs('opencode_go', mode, newBaseUrl)
         if (baseURLs) newCredentials.api_base_urls = baseURLs
         else delete newCredentials.api_base_urls
-        if (hasCustomProtocolRules.value) {
-          const ruleErr = validateProtocolRules(protocolRules.value)
-          if (ruleErr) {
-            appStore.showError(t(`admin.accounts.protocolRules.errors.${ruleErr.code}`))
-            return
-          }
-          newCredentials.protocol_rules = buildProtocolRulesPayload(protocolRules.value)
-        } else {
-          delete newCredentials.protocol_rules
-        }
+        if (!applyProtocolRulesOnEdit(newCredentials)) return
       } else if (props.account.platform === 'command_code') {
         newCredentials.account_mode = 'payg'
         newCredentials.api_protocol = apiProtocol.value
         const baseURLs = buildEditMultiProtocolBaseURLs('command_code', 'payg', newBaseUrl)
         if (baseURLs) newCredentials.api_base_urls = baseURLs
         else delete newCredentials.api_base_urls
-        if (hasCustomProtocolRules.value) {
-          const ruleErr = validateProtocolRules(protocolRules.value)
-          if (ruleErr) {
-            appStore.showError(t(`admin.accounts.protocolRules.errors.${ruleErr.code}`))
-            return
-          }
-          newCredentials.protocol_rules = buildProtocolRulesPayload(protocolRules.value)
-        } else {
-          delete newCredentials.protocol_rules
-        }
+        if (!applyProtocolRulesOnEdit(newCredentials)) return
       } else if (props.account.platform === 'cline') {
         newCredentials.account_mode = 'payg'
         newCredentials.api_protocol = 'chat_completions'

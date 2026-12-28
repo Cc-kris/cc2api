@@ -247,12 +247,69 @@ describe('OpenCodeGoUsageCell', () => {
     expect(wrapper.emitted('group-state-changed')).toHaveLength(1)
   })
 
-  it('renders OpenCodeGoUsageCell exclusively inside AccountUsageCell for Go and skips Zen', () => {
+  it('does not let stale refresh/toggle finally blocks clear newer loading or toggling states', async () => {
+    // Part 1: same account — refresh finishes while toggle is still pending
+    let resolveRefresh!: (v: OpenCodeGoUsageState) => void
+    let resolveToggle!: (v: OpenCodeGoUsageState) => void
+    apiMocks.refreshOpenCodeGoUsage.mockReturnValueOnce(new Promise((r) => { resolveRefresh = r }))
+    apiMocks.setOpenCodeGoUsageAutoRefresh.mockReturnValueOnce(new Promise((r) => { resolveToggle = r }))
+
+    const wrapper = mount(OpenCodeGoUsageCell, {
+      props: { account: makeAccount({ id: 101, opencode_go_usage: fullState({ account_id: 101, auto_refresh_enabled: false }) }), canManage: true },
+      global: { plugins: [makeI18n('en')] },
+    })
+
+    await wrapper.get('[data-testid="opencode-go-refresh"]').trigger('click')
+    await wrapper.get('[data-testid="opencode-go-auto-refresh-toggle"]').setValue(true)
+    expect(wrapper.get('[data-testid="opencode-go-refresh"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="opencode-go-auto-refresh-toggle"]').attributes('disabled')).toBeDefined()
+
+    // Old refresh resolves first — must clear refreshing only, NOT toggling
+    resolveRefresh(fullState({ account_id: 101, auto_refresh_enabled: false }))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="opencode-go-refresh"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="opencode-go-auto-refresh-toggle"]').attributes('disabled')).toBeDefined()
+
+    resolveToggle(fullState({ account_id: 101, auto_refresh_enabled: true }))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="opencode-go-auto-refresh-toggle"]').attributes('disabled')).toBeUndefined()
+    expect((wrapper.get('[data-testid="opencode-go-auto-refresh-toggle"]').element as HTMLInputElement).checked).toBe(true)
+
+    // Part 2: account switch — old refresh/toggle for 101 must not clear 102's pending state
+    let resolveOldRefresh!: (v: OpenCodeGoUsageState) => void
+    let resolveNewRefresh!: (v: OpenCodeGoUsageState) => void
+    apiMocks.refreshOpenCodeGoUsage
+      .mockReturnValueOnce(new Promise((r) => { resolveOldRefresh = r }))
+      .mockReturnValueOnce(new Promise((r) => { resolveNewRefresh = r }))
+
+    await wrapper.get('[data-testid="opencode-go-refresh"]').trigger('click')
+    await wrapper.setProps({ account: makeAccount({ id: 202, opencode_go_usage: fullState({ account_id: 202 }) }) })
+    await wrapper.get('[data-testid="opencode-go-refresh"]').trigger('click')
+    expect(wrapper.get('[data-testid="opencode-go-refresh"]').attributes('disabled')).toBeDefined()
+
+    resolveOldRefresh(fullState({ account_id: 101 }))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="opencode-go-refresh"]').attributes('disabled')).toBeDefined()
+
+    resolveNewRefresh(fullState({ account_id: 202 }))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="opencode-go-refresh"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('renders OpenCodeGoUsageCell exclusively inside AccountUsageCell for Go, forwards group-state-changed, and skips Zen', async () => {
+    apiMocks.refreshOpenCodeGoUsage.mockResolvedValueOnce(fullState({ account_id: 101 }))
     const goWrapper = mount(AccountUsageCell, {
-      props: { account: makeAccount({ platform: 'opencode_go', credentials: { account_mode: 'go' }, opencode_go_usage: fullState() }) },
+      props: {
+        account: makeAccount({ platform: 'opencode_go', credentials: { account_mode: 'go' }, opencode_go_usage: fullState() }),
+        canManageOpenCodeGo: true,
+      },
       global: { plugins: [makeI18n('en')] },
     })
     expect(goWrapper.find('[data-testid="opencode-go-usage-cell"]').exists()).toBe(true)
+    await goWrapper.get('[data-testid="opencode-go-refresh"]').trigger('click')
+    await flushPromises()
+    expect(goWrapper.emitted('group-state-changed')).toHaveLength(1)
+    expect(goWrapper.emitted('group-state-changed')?.[0]?.[0]).toMatchObject({ id: 101 })
 
     const zenWrapper = mount(AccountUsageCell, {
       props: { account: makeAccount({ platform: 'opencode_go', credentials: { account_mode: 'zen' } }) },

@@ -4159,6 +4159,7 @@ export default {
         moveUp: '上移',
         moveDown: '下移',
         additionalProtocols: '同时兼容',
+        malformedWarning: '现有 protocol_rules 数据格式无效；除非重新自定义规则或恢复默认，否则保存时将原样保留。',
         errors: {
           tooManyRules: '最多支持 64 条协议分流规则。',
           patternRequired: '请输入模型匹配模式。',

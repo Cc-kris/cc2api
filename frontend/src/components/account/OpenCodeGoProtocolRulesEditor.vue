@@ -19,7 +19,16 @@
         >
           {{ t('admin.accounts.protocolRules.customize') }}
         </button>
-        <template v-else>
+        <button
+          v-if="!hasCustom && malformed"
+          type="button"
+          data-testid="protocol-rules-restore-defaults"
+          class="btn btn-secondary btn-sm"
+          @click="restoreDefaults"
+        >
+          {{ t('admin.accounts.protocolRules.restoreDefaults') }}
+        </button>
+        <template v-else-if="hasCustom">
           <button
             type="button"
             data-testid="protocol-rules-add"
@@ -145,6 +154,15 @@
       </div>
     </div>
 
+    <p
+      v-if="malformed && !hasCustom"
+      role="alert"
+      data-testid="protocol-rules-malformed-warning"
+      class="rounded border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800 dark:border-amber-700/60 dark:bg-amber-900/20 dark:text-amber-300"
+    >
+      {{ t('admin.accounts.protocolRules.malformedWarning') }}
+    </p>
+
     <p v-if="errorMessage" role="alert" data-testid="protocol-rules-error" class="text-xs text-red-600 dark:text-red-400">
       {{ errorMessage }}
     </p>
@@ -162,16 +180,21 @@ import {
   validateProtocolRules,
 } from '@/utils/protocolRules'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   platform: string
   mode?: string
   hasCustom: boolean
+  malformed?: boolean
   modelValue: ProtocolRuleFormEntry[]
-}>()
+}>(), {
+  malformed: false,
+})
 
 const emit = defineEmits<{
   'update:hasCustom': [value: boolean]
   'update:modelValue': [value: ProtocolRuleFormEntry[]]
+  customize: []
+  'restore-defaults': []
 }>()
 
 const { t } = useI18n()
@@ -194,11 +217,13 @@ const enableCustom = () => {
     protocol: rule.protocol,
     protocols: (rule.protocols ?? []).filter((p) => p !== rule.protocol),
   }))
+  emit('customize')
   emit('update:hasCustom', true)
   emit('update:modelValue', seed)
 }
 
 const restoreDefaults = () => {
+  emit('restore-defaults')
   emit('update:hasCustom', false)
   emit('update:modelValue', [])
 }

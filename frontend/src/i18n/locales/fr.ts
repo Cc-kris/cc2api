@@ -1772,6 +1772,7 @@ export default {
         "moveUp": "Monter",
         "moveDown": "Descendre",
         "additionalProtocols": "Accepte aussi",
+        "malformedWarning": "Les données protocol_rules existantes sont invalides et seront conservées telles quelles sauf si vous personnalisez les règles ou restaurez les valeurs par défaut.",
         "errors": {
           "tooManyRules": "64 règles de protocole maximum sont prises en charge.",
           "patternRequired": "Un motif est requis.",

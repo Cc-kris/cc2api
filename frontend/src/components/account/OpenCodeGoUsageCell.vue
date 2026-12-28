@@ -145,6 +145,9 @@ const showAbsoluteReset = reactive<Record<'5h' | '7d' | '1m', boolean>>({
 
 let controller: AbortController | null = null
 let requestSequence = 0
+let querySeq = 0
+let refreshSeq = 0
+let toggleSeq = 0
 
 watch(
   () => props.account.opencode_go_usage,
@@ -157,6 +160,9 @@ watch(
   () => props.account.id,
   () => {
     requestSequence++
+    querySeq++
+    refreshSeq++
+    toggleSeq++
     controller?.abort()
     controller = null
     errorMessage.value = ''
@@ -169,6 +175,9 @@ watch(
 
 onBeforeUnmount(() => {
   requestSequence++
+  querySeq++
+  refreshSeq++
+  toggleSeq++
   controller?.abort()
   controller = null
 })
@@ -222,12 +231,22 @@ const formatActionError = (err: unknown, fallbackKey: string): string => {
   return extractApiErrorMessage(err, t(fallbackKey))
 }
 
+const abortPendingQuery = () => {
+  if (controller) {
+    controller.abort()
+    controller = null
+    querySeq++
+    loading.value = false
+  }
+}
+
 const handleQuery = async () => {
   if (loading.value) return
-  controller?.abort()
+  abortPendingQuery()
   const currentController = new AbortController()
   controller = currentController
   const seq = ++requestSequence
+  const opSeq = ++querySeq
   const targetAccountId = props.account.id
   loading.value = true
   errorMessage.value = ''
@@ -241,7 +260,7 @@ const handleQuery = async () => {
       errorMessage.value = formatActionError(err, 'admin.accounts.opencodeGo.queryFailed')
     }
   } finally {
-    if (seq === requestSequence) {
+    if (opSeq === querySeq && targetAccountId === props.account.id) {
       loading.value = false
       controller = null
     }
@@ -250,9 +269,9 @@ const handleQuery = async () => {
 
 const handleRefresh = async () => {
   if (refreshing.value || !props.canManage) return
-  controller?.abort()
-  controller = null
+  abortPendingQuery()
   const seq = ++requestSequence
+  const opSeq = ++refreshSeq
   const targetAccountId = props.account.id
   refreshing.value = true
   errorMessage.value = ''
@@ -266,9 +285,7 @@ const handleRefresh = async () => {
       errorMessage.value = formatActionError(err, 'admin.accounts.opencodeGo.refreshFailed')
     }
   } finally {
-    if (seq === requestSequence) {
-      refreshing.value = false
-    } else if (targetAccountId === props.account.id) {
+    if (opSeq === refreshSeq && targetAccountId === props.account.id) {
       refreshing.value = false
     }
   }
@@ -279,9 +296,9 @@ const handleToggleAutoRefresh = async (event: Event) => {
   const input = event.target as HTMLInputElement
   const previous = autoRefreshEnabled.value
   const next = input.checked
-  controller?.abort()
-  controller = null
+  abortPendingQuery()
   const seq = ++requestSequence
+  const opSeq = ++toggleSeq
   const targetAccountId = props.account.id
   toggling.value = true
   errorMessage.value = ''
@@ -296,7 +313,7 @@ const handleToggleAutoRefresh = async (event: Event) => {
       errorMessage.value = formatActionError(err, 'admin.accounts.opencodeGo.toggleFailed')
     }
   } finally {
-    if (seq === requestSequence || targetAccountId === props.account.id) {
+    if (opSeq === toggleSeq && targetAccountId === props.account.id) {
       toggling.value = false
     }
   }

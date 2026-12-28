@@ -387,6 +387,7 @@
               :can-manage-open-code-go="Boolean(authStore.isAdmin)"
               :desktop-batch="isDesktopUsage || isOfficialOllamaCloudAccount(row) ? desktopUsageBatch : undefined"
               @account-updated="handleAccountUpdated"
+              @group-state-changed="handleOpenCodeGoGroupStateChanged"
             />
           </template>
           <template #cell-proxy="{ row }">
