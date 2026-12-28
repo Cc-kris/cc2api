@@ -805,24 +805,49 @@ func TestGeminiCachedContentsCreate_BillingFailureAbortsCleansUpAndNeverReturns2
 		require.InDelta(t, cachedBillingTokens*cachedBillingInputPrice+cachedBillingTokens*cachedBillingStoragePrice*24, logs[0].ActualCost, 1e-9)
 	})
 
-	t.Run("save retries once after billing and cleans upstream on persistent save error", func(t *testing.T) {
+	t.Run("save failure inside billing tx rolls back full charge atomically without billing storage", func(t *testing.T) {
+		// 首次 TxHook(SaveInTx) 失败会回滚首次扣费，二次同步重试成功时仅扣费 1 次、落库 1 条绑定。
 		env := newCachedBillingEnv(t, 500, 900)
 		env.upstream.createBody = cachedBillingCreateBody(time.Now().Add(24 * time.Hour))
-		env.repo.failCreate = 1 // 首次 Save 瞬时失败，即时重试成功
+		env.repo.failCreate = 1
 
 		rec := env.create()
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		require.Zero(t, env.upstream.methodCalls(http.MethodDelete))
 		require.Len(t, env.repo.records, 1)
+		require.Len(t, env.applyRepo.snapshotAppliedCosts(), 1, "首次 SaveInTx 失败回滚，重试成功最终仅扣费 1 次")
 
+		// 两次 SaveInTx 均失败：整笔全额事务原子回滚，净扣费严格为 0（绝不扣未交付的存储费），上游清理并返回 503。
 		env2 := newCachedBillingEnv(t, 500, 900)
 		env2.upstream.createBody = cachedBillingCreateBody(time.Now().Add(24 * time.Hour))
-		env2.repo.failCreate = 2 // 两次 Save 均失败
+		env2.repo.failCreate = 2
 
 		rec2 := env2.create()
 		require.Equal(t, http.StatusServiceUnavailable, rec2.Code, rec2.Body.String())
 		require.Equal(t, 1, env2.upstream.methodCalls(http.MethodDelete))
 		require.Empty(t, env2.repo.records)
+		require.Empty(t, env2.applyRepo.snapshotAppliedCosts(), "P1-R5-03: Save 永久失败时全额扣费必须原子回滚，净扣费严格为 0")
+		require.Empty(t, env2.usage.all(), "回滚后不得写入全额存储费账单")
+
+		// 若配置异步工作池，回滚后（原全额未入 dedup）仅按 gcache:create-input: 补偿输入费，绝不收存储费。
+		env3 := newCachedBillingEnv(t, 500, 900)
+		pool := service.NewUsageRecordWorkerPoolWithOptions(service.UsageRecordWorkerPoolOptions{
+			WorkerCount:    2,
+			QueueSize:      16,
+			TaskTimeout:    2 * time.Second,
+			OverflowPolicy: config.UsageRecordOverflowPolicySync,
+		})
+		t.Cleanup(pool.Stop)
+		env3.h.usageRecordWorkerPool = pool
+		env3.upstream.createBody = cachedBillingCreateBody(time.Now().Add(24 * time.Hour))
+		env3.repo.failCreate = 2
+
+		rec3 := env3.create()
+		require.Equal(t, http.StatusServiceUnavailable, rec3.Code, rec3.Body.String())
+		totals3 := env3.waitForUsage(t, 1)
+		require.Len(t, totals3, 1)
+		require.InDelta(t, cachedBillingTokens*cachedBillingInputPrice, totals3[0], 1e-9, "Save 失败回滚后只补偿输入费，绝不收未交付存储费")
+		require.Empty(t, env3.repo.records)
 	})
 }
 
@@ -979,9 +1004,8 @@ func TestGeminiCachedContentsCreate_NormalBillingFailureInputCompensationFingerp
 
 		rec := env.create()
 		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
-		require.Empty(t, env.repo.records)
 
-		// 等待异步补偿任务完成查重（HasApplied 被调用且在途预占释放）。
+		// 等待异步补偿任务完成查重（HasApplied 被调用、残留本地绑定软删且在途预占释放）。
 		require.Eventually(t, func() bool {
 			return env.applyRepo.hasAppliedCallCount() >= 1
 		}, time.Second, 10*time.Millisecond, "异步补偿任务必须先只读查重原全额 request_id")
@@ -998,6 +1022,147 @@ func TestGeminiCachedContentsCreate_NormalBillingFailureInputCompensationFingerp
 		}
 		require.Len(t, env.applyRepo.snapshotAppliedCosts(), 1, "只存在首次实际提交的那 1 笔扣费，绝不双扣")
 		require.Zero(t, env.applyRepo.conflictCount(), "绝不触发金额指纹冲突")
+
+		publicID := strings.TrimPrefix(reqIDs[0], "gcache:create:")
+		getAfter := env.serve(http.MethodGet, "/v1beta/cachedContents/"+publicID, "",
+			gin.Params{{Key: "cacheID", Value: publicID}}, env.h.GeminiCachedContentsGet)
+		require.Equal(t, http.StatusNotFound, getAfter.Code, "超时已提交但客户端收到 503 且上游已清理时，本地残留绑定也应被软删")
+	})
+
+	t.Run("P1-R5-01 TOCTOU: delayed full commit blocks compensation via tx mutex and skips double charge", func(t *testing.T) {
+		env := newCachedBillingEnv(t, 500, 900)
+		publicID := "1234567890123456789012345678901234567890"
+		fullReqID := service.GeminiCachedContentCreateUsageRequestID(publicID)
+		inputReqID := service.GeminiCachedContentCreateInputUsageRequestID(publicID)
+		pricingAt := time.Now()
+		account := env.accounts[900]
+
+		fullEntered := make(chan struct{})
+		releaseFull := make(chan struct{})
+		env.applyRepo.beforeCommit = func(cmd *service.UsageBillingCommand) error {
+			if cmd.RequestID == fullReqID {
+				close(fullEntered)
+				<-releaseFull
+			}
+			return nil
+		}
+
+		// Goroutine 1: 原全额事务持 MutexKey 锁但在提交前阻塞（此时 HasApplied 仍返回 false）。
+		fullDone := make(chan error, 1)
+		go func() {
+			fullDone <- env.h.gatewayService.RecordUsage(context.Background(), &service.RecordUsageInput{
+				Result: &service.ForwardResult{
+					RequestID: fullReqID, Model: "gemini-2.5-pro",
+					Usage:                  service.ClaudeUsage{InputTokens: cachedBillingTokens},
+					CacheStorageTokenHours: cachedBillingTokens * 24,
+				},
+				APIKey: env.apiKey, User: env.apiKey.User, Account: account, PricingAt: pricingAt,
+				BillingMutexKey: fullReqID,
+			})
+		}()
+
+		<-fullEntered
+		appliedBeforeCommit, err := env.h.gatewayService.HasAppliedUsageBilling(context.Background(), fullReqID, env.apiKey.ID)
+		require.NoError(t, err)
+		require.False(t, appliedBeforeCommit, "模拟 TOCTOU 窗口：原全额事务尚未提交，HasApplied 返回 false")
+
+		// Goroutine 2: 在 HasApplied==false 的 TOCTOU 窗口内发起输入费补偿，须在事务互斥锁上等待原事务提交并跳过扣费。
+		var skipped bool
+		compDone := make(chan error, 1)
+		go func() {
+			compDone <- env.h.gatewayService.RecordUsage(context.Background(), &service.RecordUsageInput{
+				Result: &service.ForwardResult{
+					RequestID: inputReqID, Model: "gemini-2.5-pro",
+					Usage: service.ClaudeUsage{InputTokens: cachedBillingTokens},
+				},
+				APIKey: env.apiKey, User: env.apiKey.User, Account: account, PricingAt: pricingAt,
+				BillingMutexKey:               fullReqID,
+				BillingSkipIfAppliedRequestID: fullReqID,
+				BillingSkippedByPrerequisite:  &skipped,
+			})
+		}()
+
+		// 确认补偿在原全额事务提交前被事务锁阻塞，未提前落账。
+		select {
+		case err := <-compDone:
+			t.Fatalf("input compensation must wait for delayed full tx mutex, got early return: %v", err)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		// 放行原全额事务提交。
+		close(releaseFull)
+		require.NoError(t, <-fullDone)
+		require.NoError(t, <-compDone)
+		require.True(t, skipped, "持锁后同事务查重必须观测到原全额已提交并原子跳过输入费补扣")
+		require.Len(t, env.applyRepo.snapshotAppliedCosts(), 1, "绝不双扣：仅原全额扣费 1 次")
+		require.Len(t, env.usage.all(), 1, "被跳过的输入费补偿不得写入额外 usage_logs 行")
+		require.Equal(t, fullReqID, env.usage.all()[0].RequestID)
+	})
+
+	t.Run("P1-R5-01 TOCTOU: delayed full rollback unblocks compensation which charges input fee once", func(t *testing.T) {
+		env := newCachedBillingEnv(t, 500, 900)
+		publicID := "abcdefabcdefabcdefabcdefabcdefabcdefabcd"
+		fullReqID := service.GeminiCachedContentCreateUsageRequestID(publicID)
+		inputReqID := service.GeminiCachedContentCreateInputUsageRequestID(publicID)
+		pricingAt := time.Now()
+		account := env.accounts[900]
+
+		fullEntered := make(chan struct{})
+		releaseFull := make(chan struct{})
+		env.applyRepo.beforeCommit = func(cmd *service.UsageBillingCommand) error {
+			if cmd.RequestID == fullReqID {
+				close(fullEntered)
+				<-releaseFull
+				return errors.New("simulated full tx rollback")
+			}
+			return nil
+		}
+
+		fullDone := make(chan error, 1)
+		go func() {
+			fullDone <- env.h.gatewayService.RecordUsage(context.Background(), &service.RecordUsageInput{
+				Result: &service.ForwardResult{
+					RequestID: fullReqID, Model: "gemini-2.5-pro",
+					Usage:                  service.ClaudeUsage{InputTokens: cachedBillingTokens},
+					CacheStorageTokenHours: cachedBillingTokens * 24,
+				},
+				APIKey: env.apiKey, User: env.apiKey.User, Account: account, PricingAt: pricingAt,
+				BillingMutexKey: fullReqID,
+			})
+		}()
+
+		<-fullEntered
+		var skipped bool
+		compDone := make(chan error, 1)
+		go func() {
+			compDone <- env.h.gatewayService.RecordUsage(context.Background(), &service.RecordUsageInput{
+				Result: &service.ForwardResult{
+					RequestID: inputReqID, Model: "gemini-2.5-pro",
+					Usage: service.ClaudeUsage{InputTokens: cachedBillingTokens},
+				},
+				APIKey: env.apiKey, User: env.apiKey.User, Account: account, PricingAt: pricingAt,
+				BillingMutexKey:               fullReqID,
+				BillingSkipIfAppliedRequestID: fullReqID,
+				BillingSkippedByPrerequisite:  &skipped,
+			})
+		}()
+
+		select {
+		case err := <-compDone:
+			t.Fatalf("input compensation must wait for full tx lock, got early return: %v", err)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		close(releaseFull)
+		require.Error(t, <-fullDone)
+		require.NoError(t, <-compDone)
+		require.False(t, skipped, "原全额最终回滚时，补偿必须正确执行输入费扣费")
+		costs := env.applyRepo.snapshotAppliedCosts()
+		require.Len(t, costs, 1)
+		require.InDelta(t, cachedBillingTokens*cachedBillingInputPrice, costs[0], 1e-9)
+		logs := env.usage.all()
+		require.Len(t, logs, 1)
+		require.Equal(t, inputReqID, logs[0].RequestID)
 	})
 }
 
@@ -1080,6 +1245,37 @@ func TestGeminiCachedContentsCreate_UpstreamCleanupRetryAndAsyncCompensation(t *
 		time.Sleep(150 * time.Millisecond)
 		require.Equal(t, geminiCachedContentCleanupSyncMaxAttempts, env.upstream.methodCalls(http.MethodDelete),
 			"超过 expireTime 后异步清理任务应直接结束，不再继续调用上游 DELETE")
+	})
+
+	t.Run("uses unclamped upstream expireTime rather than shorter clamped local expireTime", func(t *testing.T) {
+		// 本地请求 ttl=1s 导致本地裁剪 expireTime 在 1s 后即到期，但上游返回 expireTime 为 2 小时后；
+		// 异步退避 1.1s 超过本地裁剪 expireTime 后仍未超过上游原始 expireTime，必须继续执行上游 DELETE。
+		withFastCachedContentRetryBackoffs(t, time.Millisecond, 1100*time.Millisecond, time.Millisecond)
+		env := newCachedBillingEnv(t, 500, 900)
+		pool := service.NewUsageRecordWorkerPoolWithOptions(service.UsageRecordWorkerPoolOptions{
+			WorkerCount:    2,
+			QueueSize:      16,
+			TaskTimeout:    4 * time.Second,
+			OverflowPolicy: config.UsageRecordOverflowPolicySync,
+		})
+		t.Cleanup(pool.Stop)
+		env.h.usageRecordWorkerPool = pool
+		env.upstream.createBody = cachedBillingCreateBody(time.Now().Add(2 * time.Hour))
+		env.upstream.deleteResponses = []cachedBillingUpstreamFailure{
+			{status: http.StatusInternalServerError, body: `{}`},
+			{status: http.StatusInternalServerError, body: `{}`},
+			{status: http.StatusInternalServerError, body: `{}`},
+			{status: http.StatusOK, body: `{}`},
+		}
+		env.applyRepo.failNext = 2
+
+		rec := env.serve(http.MethodPost, "/v1beta/cachedContents",
+			`{"model":"models/gemini-2.5-pro","ttl":"1s","contents":[{"role":"user","parts":[{"text":"doc"}]}]}`,
+			nil, env.h.GeminiCachedContentsCreate)
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		require.Eventually(t, func() bool {
+			return env.upstream.methodCalls(http.MethodDelete) == 4
+		}, 3*time.Second, 20*time.Millisecond, "必须按上游原始 expireTime 判定，不能因本地裁剪 expireTime 已过而误跳过清理")
 	})
 }
 
@@ -1396,9 +1592,11 @@ func TestGeminiCachedContentsPatch_MutationKeptOnlyWhenUpstreamOutcomeUnknown(t 
 	})
 }
 
-// cachedBillingRetryApplyRepo 真实模拟生产 usage_billing_dedup 的金额指纹去重语义与只读 HasApplied 查重能力。
+// cachedBillingRetryApplyRepo 真实模拟生产 usage_billing_dedup 的金额指纹去重、
+// pg_advisory_xact_lock 事务级互斥、同事务 SkipIfAppliedRequestID 查重、TxHook 原子提交/回滚与只读 HasApplied 能力。
 type cachedBillingRetryApplyRepo struct {
 	mu                  sync.Mutex
+	mutexMap            map[string]*sync.Mutex
 	failNext            int
 	failAfterCommitNext int
 	dedup               map[string]string
@@ -1407,11 +1605,31 @@ type cachedBillingRetryApplyRepo struct {
 	conflicts           int
 	hasAppliedCalls     int
 	onApply             func(cmd *service.UsageBillingCommand)
+	beforeCommit        func(cmd *service.UsageBillingCommand) error
 }
 
 var _ service.UsageBillingDedupChecker = (*cachedBillingRetryApplyRepo)(nil)
 
-func (r *cachedBillingRetryApplyRepo) Apply(_ context.Context, cmd *service.UsageBillingCommand) (*service.UsageBillingApplyResult, error) {
+func (r *cachedBillingRetryApplyRepo) lockTxMutex(key string) func() {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return func() {}
+	}
+	r.mu.Lock()
+	if r.mutexMap == nil {
+		r.mutexMap = map[string]*sync.Mutex{}
+	}
+	m, ok := r.mutexMap[key]
+	if !ok {
+		m = &sync.Mutex{}
+		r.mutexMap[key] = m
+	}
+	r.mu.Unlock()
+	m.Lock()
+	return m.Unlock
+}
+
+func (r *cachedBillingRetryApplyRepo) Apply(ctx context.Context, cmd *service.UsageBillingCommand) (*service.UsageBillingApplyResult, error) {
 	if cmd == nil {
 		return &service.UsageBillingApplyResult{}, nil
 	}
@@ -1419,15 +1637,36 @@ func (r *cachedBillingRetryApplyRepo) Apply(_ context.Context, cmd *service.Usag
 	if cmd.RequestID == "" {
 		return nil, service.ErrUsageBillingRequestIDRequired
 	}
+
+	// 1. 模拟 PostgreSQL pg_advisory_xact_lock：锁作用域覆盖整个事务直至提交或回滚。
+	unlockTx := r.lockTxMutex(cmd.MutexKey)
+	defer unlockTx()
+
+	// 2. 持锁后同事务检查 SkipIfAppliedRequestID。
 	r.mu.Lock()
+	if skipID := strings.TrimSpace(cmd.SkipIfAppliedRequestID); skipID != "" {
+		if _, already := r.dedup[fmt.Sprintf("%s#%d", skipID, cmd.APIKeyID)]; already {
+			r.mu.Unlock()
+			return &service.UsageBillingApplyResult{Applied: false, Duplicate: true, SkippedByPrerequisite: true}, nil
+		}
+	}
 	hook := r.onApply
+	beforeCommit := r.beforeCommit
 	r.mu.Unlock()
+
 	if hook != nil {
 		hook(cmd)
 	}
+	if beforeCommit != nil {
+		if err := beforeCommit(cmd); err != nil {
+			r.mu.Lock()
+			r.requestIDs = append(r.requestIDs, cmd.RequestID)
+			r.mu.Unlock()
+			return nil, err
+		}
+	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.requestIDs = append(r.requestIDs, cmd.RequestID)
 	if r.dedup == nil {
 		r.dedup = map[string]string{}
@@ -1436,29 +1675,53 @@ func (r *cachedBillingRetryApplyRepo) Apply(_ context.Context, cmd *service.Usag
 	if r.failAfterCommitNext > 0 {
 		r.failAfterCommitNext--
 		if existing, ok := r.dedup[key]; ok {
-			if existing != cmd.RequestFingerprint {
+			if strings.TrimSpace(existing) != strings.TrimSpace(cmd.RequestFingerprint) {
 				r.conflicts++
+				r.mu.Unlock()
 				return nil, service.ErrUsageBillingRequestConflict
 			}
-		} else {
-			r.dedup[key] = cmd.RequestFingerprint
-			r.appliedCosts = append(r.appliedCosts, cmd.BalanceCost)
+			r.mu.Unlock()
+			return nil, errors.New("simulated commit ack timeout after db write")
 		}
+		r.mu.Unlock()
+		if cmd.TxHook != nil {
+			if err := cmd.TxHook(ctx, nil); err != nil {
+				return nil, err
+			}
+		}
+		r.mu.Lock()
+		r.dedup[key] = cmd.RequestFingerprint
+		r.appliedCosts = append(r.appliedCosts, cmd.BalanceCost)
+		r.mu.Unlock()
 		return nil, errors.New("simulated commit ack timeout after db write")
 	}
 	if r.failNext > 0 {
 		r.failNext--
+		r.mu.Unlock()
 		return nil, errors.New("transient billing apply error")
 	}
 	if existing, ok := r.dedup[key]; ok {
 		if strings.TrimSpace(existing) != strings.TrimSpace(cmd.RequestFingerprint) {
 			r.conflicts++
+			r.mu.Unlock()
 			return nil, service.ErrUsageBillingRequestConflict
 		}
-		return &service.UsageBillingApplyResult{Applied: false}, nil
+		r.mu.Unlock()
+		return &service.UsageBillingApplyResult{Applied: false, Duplicate: true}, nil
 	}
+	r.mu.Unlock()
+
+	// 3. 模拟同事务 TxHook：若失败则整笔事务回滚（不写入 dedup、不计入 appliedCosts）。
+	if cmd.TxHook != nil {
+		if err := cmd.TxHook(ctx, nil); err != nil {
+			return nil, err
+		}
+	}
+
+	r.mu.Lock()
 	r.dedup[key] = cmd.RequestFingerprint
 	r.appliedCosts = append(r.appliedCosts, cmd.BalanceCost)
+	r.mu.Unlock()
 	return &service.UsageBillingApplyResult{Applied: true}, nil
 }
 

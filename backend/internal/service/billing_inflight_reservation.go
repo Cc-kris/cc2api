@@ -149,15 +149,13 @@ func (r *InflightReservation) Acquire() func() {
 	return func() { once.Do(r.decRef) }
 }
 
-// HandlerDone handler 结束：停止续期并归还 handler 引用（幂等）。
+// HandlerDone handler 结束：仅归还 handler 自身引用（幂等）；
+// 若仍有异步计费/补偿任务持有引用，续期协程会持续保活直至最后一个引用归还。
 func (r *InflightReservation) HandlerDone() {
 	if r == nil {
 		return
 	}
-	r.stopOnce.Do(func() {
-		r.stopRenewal()
-		r.decRef()
-	})
+	r.stopOnce.Do(r.decRef)
 }
 
 // Release 立即释放预占（幂等），不论引用计数。
@@ -192,6 +190,7 @@ func (r *InflightReservation) Release() {
 
 func (r *InflightReservation) decRef() {
 	if r.refs.Add(-1) <= 0 {
+		r.stopRenewal()
 		r.Release()
 	}
 }

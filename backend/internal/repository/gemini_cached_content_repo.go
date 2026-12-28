@@ -20,6 +20,8 @@ type geminiCachedContentRepository struct {
 	sql geminiCachedContentSQLExecutor
 }
 
+var _ service.GeminiCachedContentTxRepository = (*geminiCachedContentRepository)(nil)
+
 func NewGeminiCachedContentRepository(db *sql.DB) service.GeminiCachedContentRepository {
 	return &geminiCachedContentRepository{sql: db}
 }
@@ -41,6 +43,33 @@ RETURNING id, created_at, updated_at`,
 		record.Model, record.UpstreamModel, record.DisplayName, record.TotalTokenCount, record.ExpireTime, channelUsage)
 	if err := row.Scan(&record.ID, &record.CreatedAt, &record.UpdatedAt); err != nil {
 		return translatePersistenceError(err, nil, service.ErrGeminiCachedContentExists)
+	}
+	return nil
+}
+
+// CreateInTx 在调用方事务 tx 内幂等写入缓存绑定（ON CONFLICT (public_id) DO NOTHING），
+// 与 usage_billing_repo.Apply 共享同一 SQL 事务实现扣费与绑定发布的 ACID 原子提交。
+func (r *geminiCachedContentRepository) CreateInTx(ctx context.Context, tx *sql.Tx, record *service.GeminiCachedContent) error {
+	if tx == nil {
+		return r.Create(ctx, record)
+	}
+	channelUsage, err := json.Marshal(record.ChannelUsage)
+	if err != nil {
+		return err
+	}
+	row := tx.QueryRowContext(ctx, `
+INSERT INTO gemini_cached_contents (public_id, user_id, api_key_id, group_id, account_id, upstream_name, model,
+ upstream_model, display_name, total_token_count, expire_time, channel_usage)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+ON CONFLICT (public_id) DO NOTHING
+RETURNING id, created_at, updated_at`,
+		record.PublicID, record.UserID, record.APIKeyID, record.GroupID, record.AccountID, record.UpstreamName,
+		record.Model, record.UpstreamModel, record.DisplayName, record.TotalTokenCount, record.ExpireTime, channelUsage)
+	if err := row.Scan(&record.ID, &record.CreatedAt, &record.UpdatedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
 	}
 	return nil
 }

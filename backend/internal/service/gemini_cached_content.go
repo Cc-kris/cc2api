@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base32"
 	"encoding/json"
 	"errors"
@@ -140,6 +141,12 @@ type GeminiCachedContentRepository interface {
 	// SoftDeleteWithMutation 仅在 mutation_token 仍匹配 token 时软删记录并清除修改意图；
 	// 记录仍未删除但 token 已变更时返回 ErrGeminiCachedContentMutationConflict，已删除时幂等返回 nil。
 	SoftDeleteWithMutation(ctx context.Context, id int64, token string) error
+}
+
+// GeminiCachedContentTxRepository 支持在调用方提供的 SQL 事务内原子写入缓存绑定，
+// 供显式缓存创建全额扣费与绑定持久化单事务 ACID 提交使用。
+type GeminiCachedContentTxRepository interface {
+	CreateInTx(ctx context.Context, tx *sql.Tx, record *GeminiCachedContent) error
 }
 
 // IsGeminiExplicitCacheAccountType 只按平台与账号类型判断是否可能支持显式缓存，适用于调度快照账号。
@@ -949,6 +956,15 @@ func (s *GeminiCachedContentService) Save(ctx context.Context, record *GeminiCac
 	return s.repo.Create(ctx, record)
 }
 
+// SaveInTx 在给定事务 tx 中写入缓存绑定；仓储实现 GeminiCachedContentTxRepository 时走同事务 ACID 写入，
+// 否则回退到 Create（供内存测试桩使用）。
+func (s *GeminiCachedContentService) SaveInTx(ctx context.Context, tx *sql.Tx, record *GeminiCachedContent) error {
+	if txRepo, ok := s.repo.(GeminiCachedContentTxRepository); ok {
+		return txRepo.CreateInTx(ctx, tx, record)
+	}
+	return s.repo.Create(ctx, record)
+}
+
 func (s *GeminiCachedContentService) List(ctx context.Context, apiKeyID, groupID int64, beforeID int64, limit int) ([]*GeminiCachedContent, error) {
 	return s.repo.ListForOwner(ctx, apiKeyID, groupID, s.now(), beforeID, limit)
 }
@@ -1291,13 +1307,24 @@ func geminiCachedContentNotSent(err error) error {
 	return fmt.Errorf("%w: %w", ErrGeminiCachedContentRequestNotSent, err)
 }
 
-// doUpstream 调用上游缓存接口并返回 2xx 响应体，单次调用不超过 timeout。上游调用与客户端连接脱钩：客户端断开不会中途取消
-// 已发出的创建 / 修改，调用方据结果完成落库、计费或清理。请求发出前的失败包装为 ErrGeminiCachedContentRequestNotSent。
+// doUpstream 调用上游缓存接口并返回 2xx 响应体，单次调用不超过 timeout。上游调用与客户端显式取消脱钩：
+// 客户端断开不会中途取消已发出的创建 / 修改；但若外层 ctx 携带更紧的 deadline（如 15s 落库/清理或 worker 池超时），
+// 则严格尊重外层时间预算，避免后台清理超出调用方 deadline。请求发出前的失败包装为 ErrGeminiCachedContentRequestNotSent。
 func (s *GeminiCachedContentService) doUpstream(ctx context.Context, account *Account, method, target string, body []byte, timeout time.Duration) ([]byte, error) {
 	if s.compat == nil || s.compat.httpUpstream == nil {
 		return nil, geminiCachedContentNotSent(errors.New("gemini upstream client not configured"))
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	detached := context.WithoutCancel(ctx)
+	var cancel context.CancelFunc
+	if dl, ok := ctx.Deadline(); ok {
+		if dl.Before(time.Now().Add(timeout)) {
+			ctx, cancel = context.WithDeadline(detached, dl)
+		} else {
+			ctx, cancel = context.WithTimeout(detached, timeout)
+		}
+	} else {
+		ctx, cancel = context.WithTimeout(detached, timeout)
+	}
 	defer cancel()
 	var reader io.Reader
 	if body != nil {

@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -319,7 +320,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 		})
 		if err := reserveUpTo(amount); err != nil {
 			reqLog.Info("gemini.cached_content.storage_charge_rejected", zap.Float64("amount", amount), zap.Error(err))
-			cleanupErr, cleanupMode := h.cleanupGeminiCachedContentUpstreamWithRetry(reqLog, account, upstream.Name, expireTime)
+			cleanupErr, cleanupMode := h.cleanupGeminiCachedContentUpstreamWithRetry(reqLog, account, upstream.Name, upstream.ExpireTime)
 			requestID := service.GeminiCachedContentCreateUsageRequestID(publicID)
 			if billErr := h.submitGeminiCachedContentUsage(c, apiKey, account, subscription, pricingAt,
 				requestID, modelName, mappedModel, int(tokens), 0, usageFields, body); billErr != nil {
@@ -330,7 +331,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 					zap.Int64("account_id", account.ID),
 					zap.String("public_id", publicID),
 					zap.String("upstream_name", upstream.Name),
-					zap.Time("expire_time", expireTime),
+					zap.Time("expire_time", upstream.ExpireTime),
 					zap.String("request_id", requestID),
 					zap.Int64("input_tokens", tokens),
 					zap.NamedError("reserve_error", err),
@@ -361,24 +362,32 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 			ChannelUsage:    usageFields,
 		}
 
-		// P0-01: 先完成同步全额落账再持久化本地绑定，彻底消除落账期间/失败时对 GET/LIST/Resolve 的未付费缓存可见窗口。
+		// P0-01 + P1-R5-01 + P1-R5-03:
+		// 全额扣费与 gemini_cached_contents 绑定写入在 usage_billing_repo.Apply 的同一个 SQL 事务内完成
+		// （持 pg_advisory_xact_lock(gcache:create:<publicID>)）：
+		//   - Commit 前外部并发 GET/LIST/Resolve 绝对不可见（零未付费可见窗口）；
+		//   - SaveInTx 失败则整笔扣费原子回滚，用户绝不支付未交付的存储费；
+		//   - 与异步输入费补偿共用同一事务互斥锁，彻底消除 TOCTOU 双扣窗口。
 		requestID := service.GeminiCachedContentCreateUsageRequestID(publicID)
-		if billErr := h.submitGeminiCachedContentUsage(c, apiKey, account, subscription, pricingAt,
-			requestID, modelName, mappedModel, int(tokens), storageTokenHours, usageFields, body); billErr != nil {
-			// 计费尚未成功、本地绑定从未写入，严禁返回 200 或暴露缓存名称：
-			// 1) 有界重试 + 异步补偿清理上游孤儿缓存；
-			// 2) 通过只读查重决定是否以独立 request_id 补偿输入费（杜绝指纹冲突与双扣）；
+		saveTxHook := func(txCtx context.Context, tx *sql.Tx) error {
+			return svc.SaveInTx(txCtx, tx, record)
+		}
+		if billErr := h.submitGeminiCachedContentUsageWithTx(c, apiKey, account, subscription, pricingAt,
+			requestID, modelName, mappedModel, int(tokens), storageTokenHours, usageFields, body, requestID, saveTxHook); billErr != nil {
+			// 全额事务未确认提交，严禁返回 200 或暴露缓存名称：
+			// 1) 以未裁剪的上游原始 expireTime 判定并有界重试 + 异步补偿清理上游孤儿缓存；
+			// 2) 通过只读预检 + 同事务锁查重决定是否以独立 request_id 补偿输入费（杜绝 TOCTOU、双扣与指纹冲突）；
 			// 3) 返回 503。
-			cleanupErr, cleanupMode := h.cleanupGeminiCachedContentUpstreamWithRetry(reqLog, account, record.UpstreamName, expireTime)
+			cleanupErr, cleanupMode := h.cleanupGeminiCachedContentUpstreamWithRetry(reqLog, account, record.UpstreamName, upstream.ExpireTime)
 			inputCompRequestID := service.GeminiCachedContentCreateInputUsageRequestID(publicID)
-			compMode := h.enqueueGeminiCachedContentInputCompensationIfUnbilled(c, apiKey, account, subscription, pricingAt,
-				requestID, inputCompRequestID, modelName, mappedModel, int(tokens), usageFields, body)
+			compMode := h.enqueueGeminiCachedContentInputCompensationIfUnbilled(c, svc, apiKey, account, subscription, pricingAt,
+				publicID, requestID, inputCompRequestID, modelName, mappedModel, int(tokens), usageFields, body)
 			reqLog.Error("gemini.cached_content.create_billing_failed",
 				zap.Int64("api_key_id", apiKey.ID),
 				zap.Int64("account_id", account.ID),
 				zap.String("public_id", record.PublicID),
 				zap.String("upstream_name", record.UpstreamName),
-				zap.Time("expire_time", expireTime),
+				zap.Time("expire_time", upstream.ExpireTime),
 				zap.String("request_id", requestID),
 				zap.String("input_compensation_request_id", inputCompRequestID),
 				zap.Int64("input_tokens", tokens),
@@ -392,23 +401,13 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 			return
 		}
 
-		if saveErr := h.saveGeminiCachedContentWithRetry(c, svc, record); saveErr != nil {
-			cleanupErr, cleanupMode := h.cleanupGeminiCachedContentUpstreamWithRetry(reqLog, account, record.UpstreamName, expireTime)
-			reqLog.Error("gemini.cached_content.save_failed_after_billing",
-				zap.Int64("api_key_id", apiKey.ID),
-				zap.Int64("account_id", account.ID),
-				zap.String("public_id", record.PublicID),
-				zap.String("upstream_name", record.UpstreamName),
-				zap.Time("expire_time", expireTime),
-				zap.String("request_id", requestID),
-				zap.Int64("input_tokens", tokens),
-				zap.Float64("storage_token_hours", storageTokenHours),
-				zap.Error(saveErr),
-				zap.NamedError("upstream_cleanup_error", cleanupErr),
-				zap.String("upstream_cleanup_mode", cleanupMode),
-			)
-			googleError(c, http.StatusServiceUnavailable, "Failed to persist cached content")
-			return
+		// 若首次提交超时实际已落库、第二次同步重试命中幂等重放，补齐本地 record 元数据。
+		if record.ID == 0 {
+			resolveCtx, cancelResolve := geminiCachedContentPersistContext(c)
+			if existing, resolveErr := svc.Resolve(resolveCtx, record.APIKeyID, apiKey.GroupID, record.PublicID); resolveErr == nil && existing != nil {
+				*record = *existing
+			}
+			cancelResolve()
 		}
 		c.JSON(http.StatusOK, service.GeminiCachedContentView(record))
 		return
@@ -873,12 +872,34 @@ func (h *GatewayHandler) submitGeminiCachedContentUsage(
 	storageTokenHours float64,
 	usageFields service.ChannelUsageFields,
 	payload []byte,
+) error {
+	return h.submitGeminiCachedContentUsageWithTx(c, apiKey, account, subscription, pricingAt,
+		requestID, model, upstreamModel, inputTokens, storageTokenHours, usageFields, payload, "", nil)
+}
+
+func (h *GatewayHandler) submitGeminiCachedContentUsageWithTx(
+	c *gin.Context,
+	apiKey *service.APIKey,
+	account *service.Account,
+	subscription *service.UserSubscription,
+	pricingAt time.Time,
+	requestID string,
+	model string,
+	upstreamModel string,
+	inputTokens int,
+	storageTokenHours float64,
+	usageFields service.ChannelUsageFields,
+	payload []byte,
+	mutexKey string,
+	txHook func(ctx context.Context, tx *sql.Tx) error,
 ) (finalErr error) {
 	if inputTokens <= 0 && storageTokenHours <= 0 {
 		return nil
 	}
 	input := h.buildGeminiCachedContentUsageInput(c, apiKey, account, subscription, pricingAt,
 		requestID, model, upstreamModel, inputTokens, storageTokenHours, usageFields, payload)
+	input.BillingMutexKey = mutexKey
+	input.BillingTxHook = txHook
 	// 显式缓存创建/续期是确定性付费控制面操作：同步落账并接管全部在途预留引用；
 	// 首次落账失败时立即同步重试一次并保留结构化错误日志可观测性，绝不因异步队列满或进程退出静默丢账。
 	task, abandon := wrapUsageRecordTaskInflight(c.Request.Context(), func(ctx context.Context) {
@@ -963,16 +984,20 @@ func (h *GatewayHandler) enqueueGeminiCachedContentUsageCompensation(
 }
 
 // enqueueGeminiCachedContentInputCompensationIfUnbilled 在正常创建路径同步全额落账失败后，
-// 通过使用量工作池执行指纹安全且防双扣的输入费补偿（持有 inflight 预占引用，Dropped 时立即 abandon）：
-//  1. 先只读查询原全额 requestID（gcache:create:<publicID>）是否已在 usage_billing_dedup（含归档表）落账；
-//  2. 若已落账（说明原全额调用实为超时但已提交），跳过输入费补偿，避免双扣与金额指纹冲突；
-//  3. 若确认未落账，则使用独立的确定性 requestID（gcache:create-input:<publicID>）补扣仅含输入 token 费（storage=0）。
+// 通过使用量工作池执行事务级互斥、指纹安全且防双扣的输入费补偿（持有 inflight 预占引用，Dropped 时立即 abandon）：
+//  1. 外层只读查重预检（fail-closed：底层不支持查重/事务互斥接口或查重报错时绝不盲目补扣）；
+//  2. 若原全额已落账（说明原事务实为超时但已提交），跳过输入费补偿并尽力软删本地残留绑定；
+//  3. 若预检未落账，则携带 BillingMutexKey=fullRequestID 与 BillingSkipIfAppliedRequestID=fullRequestID
+//     提交独立 request_id（gcache:create-input:<publicID>），在 pg_advisory_xact_lock 保护的同一事务内二次原子查重，
+//     彻底消除 HasApplied 与补扣之间的 TOCTOU 双扣窗口。
 func (h *GatewayHandler) enqueueGeminiCachedContentInputCompensationIfUnbilled(
 	c *gin.Context,
+	svc *service.GeminiCachedContentService,
 	apiKey *service.APIKey,
 	account *service.Account,
 	subscription *service.UserSubscription,
 	pricingAt time.Time,
+	publicID string,
 	fullRequestID string,
 	inputRequestID string,
 	model string,
@@ -986,8 +1011,32 @@ func (h *GatewayHandler) enqueueGeminiCachedContentInputCompensationIfUnbilled(
 	}
 	inputOnly := h.buildGeminiCachedContentUsageInput(c, apiKey, account, subscription, pricingAt,
 		inputRequestID, model, upstreamModel, inputTokens, 0, usageFields, payload)
+	inputOnly.BillingMutexKey = fullRequestID
+	inputOnly.BillingSkipIfAppliedRequestID = fullRequestID
+	var skippedByPrereq bool
+	inputOnly.BillingSkippedByPrerequisite = &skippedByPrereq
 	apiKeyID := apiKey.ID
+	var groupID int64
+	if apiKey.GroupID != nil {
+		groupID = *apiKey.GroupID
+	}
 	accountID := account.ID
+	forgetOrphanBinding := func(ctx context.Context) {
+		if svc == nil || publicID == "" || groupID <= 0 {
+			return
+		}
+		gid := groupID
+		if existing, resolveErr := svc.Resolve(ctx, apiKeyID, &gid, publicID); resolveErr == nil && existing != nil {
+			if forgetErr := svc.Forget(ctx, existing); forgetErr != nil {
+				logger.L().With(
+					zap.String("component", "handler.gemini_v1beta.cached_contents"),
+					zap.Int64("api_key_id", apiKeyID),
+					zap.String("public_id", publicID),
+					zap.Error(forgetErr),
+				).Warn("gemini.cached_content.orphan_binding_forget_failed")
+			}
+		}
+	}
 	task, abandon := wrapUsageRecordTaskInflight(c.Request.Context(), func(ctx context.Context) {
 		var alreadyApplied bool
 		var checkErr error
@@ -1015,6 +1064,7 @@ func (h *GatewayHandler) enqueueGeminiCachedContentInputCompensationIfUnbilled(
 			return
 		}
 		if alreadyApplied {
+			forgetOrphanBinding(ctx)
 			logger.L().With(
 				zap.String("component", "handler.gemini_v1beta.cached_contents"),
 				zap.Int64("api_key_id", apiKeyID),
@@ -1026,6 +1076,7 @@ func (h *GatewayHandler) enqueueGeminiCachedContentInputCompensationIfUnbilled(
 		}
 		var recordErr error
 		for attempt := 0; attempt < geminiCachedContentCompensationMaxAttempts; attempt++ {
+			skippedByPrereq = false
 			recordErr = h.gatewayService.RecordUsage(ctx, inputOnly)
 			if recordErr == nil || attempt+1 >= geminiCachedContentCompensationMaxAttempts {
 				break
@@ -1043,6 +1094,17 @@ func (h *GatewayHandler) enqueueGeminiCachedContentInputCompensationIfUnbilled(
 				zap.String("input_request_id", inputRequestID),
 				zap.Error(recordErr),
 			).Error("gemini.cached_content.input_compensation_record_usage_failed")
+			return
+		}
+		if skippedByPrereq {
+			forgetOrphanBinding(ctx)
+			logger.L().With(
+				zap.String("component", "handler.gemini_v1beta.cached_contents"),
+				zap.Int64("api_key_id", apiKeyID),
+				zap.Int64("account_id", accountID),
+				zap.String("full_request_id", fullRequestID),
+				zap.String("input_request_id", inputRequestID),
+			).Warn("gemini.cached_content.input_compensation_skipped_in_tx_full_already_billed")
 		}
 	})
 	mode := h.usageRecordWorkerPool.Submit(task)
@@ -1050,40 +1112,6 @@ func (h *GatewayHandler) enqueueGeminiCachedContentInputCompensationIfUnbilled(
 		abandon()
 	}
 	return string(mode)
-}
-
-// saveGeminiCachedContentWithRetry 持久化缓存绑定，首次失败立即用独立超时重试一次；
-// 若重试返回 ErrGeminiCachedContentExists（首次插入实际已提交仅响应超时），回读记录实现幂等恢复。
-func (h *GatewayHandler) saveGeminiCachedContentWithRetry(
-	c *gin.Context,
-	svc *service.GeminiCachedContentService,
-	record *service.GeminiCachedContent,
-) error {
-	ctx, cancel := geminiCachedContentPersistContext(c)
-	err := svc.Save(ctx, record)
-	cancel()
-	if err == nil {
-		return nil
-	}
-	retryCtx, retryCancel := context.WithTimeout(context.Background(), geminiCachedContentPersistTimeout)
-	retryErr := svc.Save(retryCtx, record)
-	retryCancel()
-	if retryErr == nil {
-		return nil
-	}
-	if errors.Is(retryErr, service.ErrGeminiCachedContentExists) {
-		resolveCtx, resolveCancel := context.WithTimeout(context.Background(), geminiCachedContentPersistTimeout)
-		groupID := record.GroupID
-		existing, resolveErr := svc.Resolve(resolveCtx, record.APIKeyID, &groupID, record.PublicID)
-		resolveCancel()
-		if resolveErr == nil && existing != nil && existing.UpstreamName == record.UpstreamName {
-			record.ID = existing.ID
-			record.CreatedAt = existing.CreatedAt
-			record.UpdatedAt = existing.UpdatedAt
-			return nil
-		}
-	}
-	return retryErr
 }
 
 // geminiCachedContentPersistContext 返回与客户端连接脱钩的落库 context：上游操作已生效时，客户端断开不应让本地记录缺失。

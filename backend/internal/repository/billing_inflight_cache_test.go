@@ -804,3 +804,45 @@ func TestReserveFixedCharge_RenewsBalanceAndScopesUntilHandlerDone(t *testing.T)
 	require.NoError(t, err)
 	require.Zero(t, scopeRemaining)
 }
+
+// P1-R5-02: HandlerDone 后若异步补偿任务仍持有引用并阻塞超过初始 TTL，
+// 余额与 scope 维度的 Redis 续期必须持续保活，直到最后一个引用归还才停止续期并释放。
+func TestReserveFixedCharge_ContinuesRenewingAfterHandlerDoneUntilLastRefReleased(t *testing.T) {
+	mr, cache, svc := newInflightTestEnv(t, true, 1)
+	ctx := context.Background()
+	user := &service.User{ID: 94}
+	apiKey := &service.APIKey{ID: 30, UserID: user.ID, Quota: 3.0}
+	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 3.0))
+
+	res, err := svc.ReserveFixedCharge(ctx, user, apiKey, nil, nil, 2.0)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+
+	asyncDone := res.Acquire()
+	res.HandlerDone() // Handler 先返回，异步补偿任务仍持有最后一个引用
+
+	balZKey, _ := billingInflightKeys(user.ID)
+	scopeZKey, _ := billingInflightScopeKeys("apikey:30")
+	balScore1, err := mr.ZScore(balZKey, res.RequestID())
+	require.NoError(t, err)
+	scopeScore1, err := mr.ZScore(scopeZKey, res.RequestID())
+	require.NoError(t, err)
+
+	// 等待超过初始 1s TTL：余额与 scope 续期均须继续刷新，且并发第二笔 $2.0 请求仍被拒绝。
+	time.Sleep(1300 * time.Millisecond)
+	balScore2, err := mr.ZScore(balZKey, res.RequestID())
+	require.NoError(t, err)
+	scopeScore2, err := mr.ZScore(scopeZKey, res.RequestID())
+	require.NoError(t, err)
+	require.Greater(t, balScore2, balScore1, "HandlerDone 后异步引用持有期间余额预留仍须续期")
+	require.Greater(t, scopeScore2, scopeScore1, "HandlerDone 后异步引用持有期间 scope 预留仍须续期")
+
+	_, err = svc.ReserveFixedCharge(ctx, user, apiKey, nil, nil, 2.0)
+	require.Error(t, err, "跨初始 TTL 后并发请求仍须看到被持有的预占")
+
+	asyncDone()
+	require.Equal(t, int64(0), inflightCount(t, cache, user.ID))
+	scopeRemaining, err := cache.rdb.ZCard(ctx, scopeZKey).Result()
+	require.NoError(t, err)
+	require.Zero(t, scopeRemaining)
+}

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9586,6 +9587,14 @@ type RecordUsageInput struct {
 	// empty for ordinary requests to retain the historical RequestedModel flow.
 	RequestedPublicModel string
 
+	// BillingMutexKey / BillingSkipIfAppliedRequestID / BillingTxHook 透传至 UsageBillingCommand，
+	// 供显式缓存创建等控制面操作实现事务级互斥防 TOCTOU 与单事务 ACID 绑定写入。
+	BillingMutexKey               string
+	BillingSkipIfAppliedRequestID string
+	BillingTxHook                 func(ctx context.Context, tx *sql.Tx) error
+	// BillingSkippedByPrerequisite 非空时，若本次计费因 BillingSkipIfAppliedRequestID 已落账而原子跳过，回写为 true。
+	BillingSkippedByPrerequisite *bool
+
 	ChannelUsageFields // 渠道映射信息（由 handler 在 Forward 前解析）
 }
 
@@ -9614,8 +9623,12 @@ type postUsageBillingParams struct {
 	RequestFingerprint    string // optional stable identity for an immutable durable task
 	IsSubscriptionBill    bool
 	AccountRateMultiplier float64
-	APIKeyService         APIKeyQuotaUpdater
-	Platform              string // 来自 APIKey 关联 Group 的平台标识
+	APIKeyService                 APIKeyQuotaUpdater
+	Platform                      string // 来自 APIKey 关联 Group 的平台标识
+	BillingMutexKey               string
+	BillingSkipIfAppliedRequestID string
+	BillingTxHook                 func(ctx context.Context, tx *sql.Tx) error
+	skippedByPrerequisite         bool
 }
 
 // PlatformFromAPIKey 从 APIKey 关联的 Group 推导 platform 名称。
@@ -9787,13 +9800,16 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 	}
 
 	cmd := &UsageBillingCommand{
-		RequestID:          requestID,
-		APIKeyID:           p.APIKey.ID,
-		UserID:             p.User.ID,
-		AccountID:          p.Account.ID,
-		AccountType:        p.Account.Type,
-		RequestPayloadHash: strings.TrimSpace(p.RequestPayloadHash),
-		RequestFingerprint: p.RequestFingerprint,
+		RequestID:              requestID,
+		APIKeyID:               p.APIKey.ID,
+		UserID:                 p.User.ID,
+		AccountID:              p.Account.ID,
+		AccountType:            p.Account.Type,
+		RequestPayloadHash:     strings.TrimSpace(p.RequestPayloadHash),
+		RequestFingerprint:     p.RequestFingerprint,
+		MutexKey:               strings.TrimSpace(p.BillingMutexKey),
+		SkipIfAppliedRequestID: strings.TrimSpace(p.BillingSkipIfAppliedRequestID),
+		TxHook:                 p.BillingTxHook,
 	}
 	if usageLog != nil {
 		cmd.Model = usageLog.Model
@@ -9874,6 +9890,11 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 	// usage_logs.actual_cost 与财务销售值 usage_list_value 逐笔相等。
 	quantizeUsageBillingUserCost(usageLog, p)
 	if cmd == nil || cmd.RequestID == "" || repo == nil {
+		if p.BillingTxHook != nil {
+			if err := p.BillingTxHook(ctx, nil); err != nil {
+				return false, err
+			}
+		}
 		postUsageBilling(ctx, p, deps)
 		return true, nil
 	}
@@ -9887,6 +9908,10 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 	}
 
 	if result == nil || !result.Applied {
+		if result != nil && result.SkippedByPrerequisite {
+			p.skippedByPrerequisite = true
+			return false, nil
+		}
 		deps.deferredService.ScheduleLastUsedUpdate(p.Account.ID)
 		return false, nil
 	}
@@ -10247,9 +10272,13 @@ func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInpu
 		APIKeyService:          input.APIKeyService,
 		QuotaPlatform:          input.QuotaPlatform,
 		UpstreamCostMultiplier: input.UpstreamCostMultiplier,
-		UpstreamAttempts:       input.UpstreamAttempts,
-		ChannelUsageFields:     input.ChannelUsageFields,
-		RequestedPublicModel:   input.RequestedPublicModel,
+		UpstreamAttempts:              input.UpstreamAttempts,
+		ChannelUsageFields:            input.ChannelUsageFields,
+		RequestedPublicModel:          input.RequestedPublicModel,
+		BillingMutexKey:               input.BillingMutexKey,
+		BillingSkipIfAppliedRequestID: input.BillingSkipIfAppliedRequestID,
+		BillingTxHook:                 input.BillingTxHook,
+		BillingSkippedByPrerequisite:  input.BillingSkippedByPrerequisite,
 	}, &recordUsageOpts{
 		EnableClaudePath: true,
 	})
@@ -10273,8 +10302,12 @@ type recordUsageCoreInput struct {
 	APIKeyService          APIKeyQuotaUpdater
 	QuotaPlatform          string
 	UpstreamCostMultiplier *decimal.Decimal
-	UpstreamAttempts       []UsageUpstreamAttempt
-	RequestedPublicModel   string
+	UpstreamAttempts              []UsageUpstreamAttempt
+	RequestedPublicModel          string
+	BillingMutexKey               string
+	BillingSkipIfAppliedRequestID string
+	BillingTxHook                 func(ctx context.Context, tx *sql.Tx) error
+	BillingSkippedByPrerequisite  *bool
 	ChannelUsageFields
 }
 
@@ -10431,18 +10464,22 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		quotaPlatform = PlatformFromAPIKey(apiKey)
 	}
 	requestID := usageLog.RequestID
-	_, billingErr := applyUsageBilling(ctx, requestID, usageLog, &postUsageBillingParams{
-		Cost:                  cost,
-		User:                  user,
-		APIKey:                apiKey,
-		Account:               account,
-		Subscription:          subscription,
-		RequestPayloadHash:    resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash),
-		IsSubscriptionBill:    isSubscriptionBilling,
-		AccountRateMultiplier: accountRateMultiplier,
-		APIKeyService:         input.APIKeyService,
-		Platform:              quotaPlatform,
-	}, s.billingDeps(), s.usageBillingRepo)
+	billingParams := &postUsageBillingParams{
+		Cost:                          cost,
+		User:                          user,
+		APIKey:                        apiKey,
+		Account:                       account,
+		Subscription:                  subscription,
+		RequestPayloadHash:            resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash),
+		IsSubscriptionBill:            isSubscriptionBilling,
+		AccountRateMultiplier:         accountRateMultiplier,
+		APIKeyService:                 input.APIKeyService,
+		Platform:                      quotaPlatform,
+		BillingMutexKey:               input.BillingMutexKey,
+		BillingSkipIfAppliedRequestID: input.BillingSkipIfAppliedRequestID,
+		BillingTxHook:                 input.BillingTxHook,
+	}
+	_, billingErr := applyUsageBilling(ctx, requestID, usageLog, billingParams, s.billingDeps(), s.usageBillingRepo)
 
 	if billingErr != nil {
 		// 显式缓存等强制计费请求（gcache:*）在扣费失败时绝不写入 actual_cost=0 占位日志：
@@ -10452,6 +10489,12 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 			writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
 		}
 		return billingErr
+	}
+	if billingParams.skippedByPrerequisite {
+		if input.BillingSkippedByPrerequisite != nil {
+			*input.BillingSkippedByPrerequisite = true
+		}
+		return nil
 	}
 	writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
 

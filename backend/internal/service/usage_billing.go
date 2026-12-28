@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -46,6 +47,18 @@ type UsageBillingCommand struct {
 	FinanceBusinessType    string
 	FinanceExcluded        bool
 	FinanceExclusionReason string
+
+	// MutexKey 可选：当非空时，Apply 在 SQL 事务首步执行
+	// SELECT pg_advisory_xact_lock(hashtextextended($1, 0)) 获取事务级排他锁，
+	// 串行化关联请求（如显式缓存全额创建与输入费补偿），消除 TOCTOU 双扣窗口。不参与指纹计算。
+	MutexKey string
+	// SkipIfAppliedRequestID 可选：当非空时，Apply 在获取事务级排他锁后的同一事务内查询
+	// (SkipIfAppliedRequestID, APIKeyID) 是否已在 usage_billing_dedup（含归档表）落账；
+	// 已落账则跳过本次扣费并返回 Applied=false, Duplicate=true, SkippedByPrerequisite=true。不参与指纹计算。
+	SkipIfAppliedRequestID string
+	// TxHook 可选：当非空且本次命令实际 Apply（Applied=true）时，在同一 SQL 事务内扣费之后、
+	// Commit 之前执行；返回错误则整笔扣费事务原子回滚。不参与指纹计算。
+	TxHook func(ctx context.Context, tx *sql.Tx) error
 }
 
 func (c *UsageBillingCommand) Normalize() {
@@ -153,6 +166,8 @@ type AccountQuotaState struct {
 
 type UsageBillingApplyResult struct {
 	Applied                bool
+	Duplicate              bool
+	SkippedByPrerequisite  bool
 	APIKeyQuotaExhausted   bool
 	NewBalance             *float64           // post-deduction balance (nil = no balance deduction)
 	QuotaState             *AccountQuotaState // post-increment quota state (nil = no quota increment)

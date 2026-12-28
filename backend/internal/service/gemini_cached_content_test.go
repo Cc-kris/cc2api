@@ -558,3 +558,21 @@ func TestGeminiCachedContentCreateUpstreamGateway(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "https://upstream.example.com/gw/v1beta/cachedContents/gatewayid0001", resource)
 }
+
+// 验证 doUpstream 在剥离客户端显式取消的同时，若外层 ctx 带有更紧的 deadline，
+// 会严格保留外层时间预算而不会重新拉长为 30s。
+func TestGeminiCachedContentDoUpstream_RespectsTighterOuterDeadlineWhileDetachingCancel(t *testing.T) {
+	svc, httpStub := newGeminiCachedContentServiceForTest(t, http.StatusOK, `{}`)
+	account := &Account{ID: 12, Platform: PlatformGemini, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "k"}}
+
+	tightDeadline := time.Now().Add(200 * time.Millisecond)
+	outerCtx, cancel := context.WithDeadline(context.Background(), tightDeadline)
+	cancel() // 显式取消外层 ctx，模拟客户端提前断开
+
+	err := svc.DeleteUpstream(outerCtx, account, &GeminiCachedContent{UpstreamName: "cachedContents/up1"})
+	require.NoError(t, err, "客户端显式 cancel 不应中止已发出的上游 DELETE")
+	require.NotNil(t, httpStub.lastReq)
+	reqDeadline, ok := httpStub.lastReq.Context().Deadline()
+	require.True(t, ok)
+	require.WithinDuration(t, tightDeadline, reqDeadline, 20*time.Millisecond, "必须保留外层更紧的 deadline 而非重置为 30s")
+}
