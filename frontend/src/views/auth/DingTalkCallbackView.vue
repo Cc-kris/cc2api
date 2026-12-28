@@ -245,6 +245,7 @@ import PendingOAuthCreateAccountForm, {
 import { apiClient } from '@/api/client'
 import { hasI18nKey } from '@/utils/apiError'
 import { useAuthStore, useAppStore } from '@/stores'
+import { resolveLoginRedirect } from '@/router/loginRedirect'
 import {
   exchangePendingOAuthCompletion,
   getOAuthCompletionKind,
@@ -380,12 +381,7 @@ function readLegacyFragmentLogin(params: URLSearchParams): OAuthTokenResponse | 
 }
 
 function sanitizeRedirectPath(path: string | null | undefined): string {
-  if (!path) return '/dashboard'
-  if (!path.startsWith('/')) return '/dashboard'
-  if (path.startsWith('//')) return '/dashboard'
-  if (path.includes('://')) return '/dashboard'
-  if (path.includes('\n') || path.includes('\r')) return '/dashboard'
-  return path
+  return resolveLoginRedirect(path, '/dashboard')
 }
 
 function currentAdoptionDecision(): OAuthAdoptionDecision {

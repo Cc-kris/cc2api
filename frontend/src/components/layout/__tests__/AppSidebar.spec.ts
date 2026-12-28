@@ -2,7 +2,21 @@ import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+import { mount } from '@vue/test-utils'
+import { defineComponent, h } from 'vue'
+import { useAppStore, useAuthStore } from '@/stores'
+import AppSidebar from '../AppSidebar.vue'
+
+vi.mock('vue-router', () => ({
+  useRoute: () => ({ path: '/dashboard' }),
+  useRouter: () => ({ push: vi.fn() })
+}))
+vi.mock('vue-i18n', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('vue-i18n')>()),
+  useI18n: () => ({ t: (key: string) => key })
+}))
 
 const componentPath = resolve(dirname(fileURLToPath(import.meta.url)), '../AppSidebar.vue')
 const componentSource = readFileSync(componentPath, 'utf8')
@@ -123,5 +137,65 @@ describe('AppSidebar MCP navigation', () => {
     expect(componentSource).toContain("h(Icon, { name: 'mcp' })")
     expect(componentSource).toContain("{ path: '/settings/mcp', label: t('mcp.title'), icon: MCPIcon, featureFlag: flagMCP }")
     expect(componentSource).toContain("if (flagMCP()) {\n      filtered.push({ path: '/settings/mcp', label: t('mcp.title'), icon: MCPIcon })")
+  })
+
+  function mountSidebar(options: { mcpEnabled: boolean; role: 'user' | 'admin'; runMode: 'standard' | 'simple' }) {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn()
+      }))
+    })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const appStore = useAppStore()
+    appStore.cachedPublicSettings = { mcp_enabled: options.mcpEnabled } as any
+    appStore.publicSettingsLoaded = true
+    const authStore = useAuthStore()
+    authStore.token = 'tok'
+    authStore.user = { id: 1, email: 'test@example.com', role: options.role } as any
+    authStore.runMode = options.runMode
+
+    const RouterLinkStub = defineComponent({
+      props: ['to'],
+      setup(props, { slots }) {
+        return () => h('a', { href: typeof props.to === 'string' ? props.to : '' }, slots.default?.())
+      }
+    })
+
+    return mount(AppSidebar, {
+      global: {
+        plugins: [pinia],
+        stubs: {
+          'router-link': RouterLinkStub,
+          RouterLink: RouterLinkStub,
+          VersionBadge: true,
+          transition: false
+        }
+      }
+    })
+  }
+
+  it.each([
+    ['user standard disabled', { mcpEnabled: false, role: 'user' as const, runMode: 'standard' as const }, false],
+    ['user standard enabled', { mcpEnabled: true, role: 'user' as const, runMode: 'standard' as const }, true],
+    ['user simple disabled', { mcpEnabled: false, role: 'user' as const, runMode: 'simple' as const }, false],
+    ['user simple enabled', { mcpEnabled: true, role: 'user' as const, runMode: 'simple' as const }, true],
+    ['admin standard disabled', { mcpEnabled: false, role: 'admin' as const, runMode: 'standard' as const }, false],
+    ['admin standard enabled', { mcpEnabled: true, role: 'admin' as const, runMode: 'standard' as const }, true],
+    ['admin simple disabled', { mcpEnabled: false, role: 'admin' as const, runMode: 'simple' as const }, false],
+    ['admin simple enabled', { mcpEnabled: true, role: 'admin' as const, runMode: 'simple' as const }, true],
+  ])('mounted sidebar gating: %s', (_label, opts, visible) => {
+    const wrapper = mountSidebar(opts)
+    expect(wrapper.find('a[href="/settings/mcp"]').exists()).toBe(visible)
+    wrapper.unmount()
   })
 })

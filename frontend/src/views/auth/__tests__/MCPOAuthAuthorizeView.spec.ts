@@ -5,13 +5,14 @@ import MCPOAuthAuthorizeView from '../MCPOAuthAuthorizeView.vue'
 import type { MCPAuthorization, MCPConsent } from '@/api/mcp'
 
 const { auth, previewAuthorization, authorize, routeState, assign } = vi.hoisted(() => ({
-  auth: { isAdmin: false, user: { email: 'user@example.com' } },
+  auth: { isAdmin: false, token: 'token-user-1' as string | null, user: { id: 1, email: 'user@example.com' } },
   previewAuthorization: vi.fn(), authorize: vi.fn(), assign: vi.fn(),
   routeState: { current: {} as { fullPath: string; query: Record<string, unknown> } }
 }))
+const reactiveAuth = reactive(auth)
 vi.mock('vue-router', () => ({ useRoute: () => routeState.current }))
 vi.mock('@/api/mcp', () => ({ mcpAPI: { previewAuthorization, authorize } }))
-vi.mock('@/stores/auth', () => ({ useAuthStore: () => auth }))
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => reactiveAuth }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 vi.mock('@/components/auth/TotpStepUpDialog.vue', () => ({
   default: {
@@ -20,17 +21,32 @@ vi.mock('@/components/auth/TotpStepUpDialog.vue', () => ({
   }
 }))
 
+// Canonical RFC 7636 Appendix B S256 code_challenge.
+const validChallenge = 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM'
 const longClientID = 'mcp_client_' + 'n'.repeat(22) + '.' + 'p'.repeat(160) + '.' + 's'.repeat(43)
 const request: MCPAuthorization = {
   response_type: 'code', client_id: longClientID, redirect_uri: 'https://client.example.com/callback?workspace=team',
-  scope: 'mcp', state: 'opaque+value&with=reserved?characters', code_challenge: 'a'.repeat(43),
+  scope: 'mcp', state: 'opaque+value&with=reserved?characters', code_challenge: validChallenge,
   code_challenge_method: 'S256', resource: 'https://api.example.com/api/v1/mcp'
 }
 const consent: MCPConsent = {
   client_id: request.client_id, client_name: 'Desktop assistant', redirect_uri: request.redirect_uri,
   resource: request.resource, scope: 'mcp'
 }
-const redirectURL = `${request.redirect_uri}&code=opaque-code&state=encoded-state`
+
+function buildCallbackURL(params: Record<string, string | null>, base = request.redirect_uri): string {
+  const url = new URL(base)
+  for (const [key, value] of Object.entries(params)) {
+    if (value === null) {
+      url.searchParams.delete(key)
+    } else {
+      url.searchParams.set(key, value)
+    }
+  }
+  return url.toString()
+}
+
+const redirectURL = buildCallbackURL({ code: 'opaque-code', state: request.state! })
 const originalLocation = window.location
 const mounted: ReturnType<typeof mount>[] = []
 
@@ -41,8 +57,12 @@ function render() {
 }
 
 beforeEach(() => {
-  vi.clearAllMocks()
-  auth.isAdmin = false
+  vi.resetAllMocks()
+  localStorage.clear()
+  localStorage.setItem('auth_token', 'token-user-1')
+  reactiveAuth.isAdmin = false
+  reactiveAuth.token = 'token-user-1'
+  reactiveAuth.user = { id: 1, email: 'user@example.com' }
   routeState.current = reactive({ fullPath: '/oauth/mcp/authorize?request=1', query: { ...request } })
   previewAuthorization.mockResolvedValue({ ...consent })
   authorize.mockResolvedValue({ redirect_url: redirectURL })
@@ -55,10 +75,10 @@ afterEach(() => {
 })
 
 describe('MCP OAuth consent', () => {
-  it('previews the exact query, truncates long client IDs with title, and waits for explicit consent', async () => {
+  it('previews the exact query with AbortSignal, truncates long client IDs with title, and waits for explicit consent', async () => {
     const wrapper = render()
     await flushPromises()
-    expect(previewAuthorization).toHaveBeenCalledWith(request)
+    expect(previewAuthorization).toHaveBeenCalledWith(request, expect.objectContaining({ signal: expect.any(AbortSignal) }))
     expect(wrapper.get('[data-testid="client-name"]').text()).toBe(consent.client_name)
     const clientIdEl = wrapper.get('[data-testid="client-id"]')
     expect(clientIdEl.classes()).toContain('truncate')
@@ -71,7 +91,10 @@ describe('MCP OAuth consent', () => {
     expect(wrapper.find('#mcp-consent-scope option[value="admin"]').exists()).toBe(false)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(authorize).toHaveBeenCalledWith({ authorization: request, approved: true, scope: 'user', read_only: true })
+    expect(authorize).toHaveBeenCalledWith(
+      { authorization: request, approved: true, scope: 'user', read_only: true },
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    )
     expect(assign).toHaveBeenCalledWith(redirectURL)
   })
 
@@ -82,7 +105,7 @@ describe('MCP OAuth consent', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     const { scope: _scope, ...expected } = request
-    expect(previewAuthorization).toHaveBeenCalledWith(expected)
+    expect(previewAuthorization).toHaveBeenCalledWith(expected, expect.anything())
     expect(authorize.mock.calls[0][0].authorization).toEqual(expected)
   })
 
@@ -101,6 +124,7 @@ describe('MCP OAuth consent', () => {
     { response_type: 'token' },
     { code_challenge_method: 'plain' },
     { code_challenge: 'short' },
+    { code_challenge: 'a'.repeat(43) }, // non-canonical base64url padding bits
     { scope: 'mcp admin' },
     { extra: 'unsupported' }
   ])('blocks malformed requests before preview: %j', async (override) => {
@@ -132,8 +156,17 @@ describe('MCP OAuth consent', () => {
     expect(wrapper.find('form').exists()).toBe(false)
   })
 
-  it('rejects unexpected redirect URLs returned by the server on submit', async () => {
-    authorize.mockResolvedValue({ redirect_url: 'https://evil.example/callback?code=stolen' })
+  it.each([
+    ['javascript URL', 'javascript:alert(1)'],
+    ['external origin', 'https://evil.example/callback?workspace=team&code=x&state=' + encodeURIComponent(request.state!)],
+    ['different pathname', 'https://client.example.com/other?workspace=team&code=x&state=' + encodeURIComponent(request.state!)],
+    ['tampered fixed query', buildCallbackURL({ workspace: 'attacker', code: 'opaque-code', state: request.state! })],
+    ['missing fixed query', buildCallbackURL({ workspace: null, code: 'opaque-code', state: request.state! })],
+    ['mismatched state', buildCallbackURL({ code: 'opaque-code', state: 'wrong-state' })],
+    ['missing code on approve', buildCallbackURL({ state: request.state! })],
+    ['error present on approve', buildCallbackURL({ code: 'opaque-code', error: 'access_denied', state: request.state! })]
+  ])('rejects invalid redirect URL on approve: %s', async (_label, badURL) => {
+    authorize.mockResolvedValue({ redirect_url: badURL })
     const wrapper = render()
     await flushPromises()
     await wrapper.get('form').trigger('submit')
@@ -142,19 +175,76 @@ describe('MCP OAuth consent', () => {
     expect(assign).not.toHaveBeenCalled()
   })
 
-  it('denies with the original authorization and follows only the server result', async () => {
-    const deniedURL = `${request.redirect_uri}&error=access_denied&state=encoded-state`
-    authorize.mockResolvedValue({ redirect_url: deniedURL })
+  it('rejects unexpected state when request omitted state', async () => {
+    delete routeState.current.query.state
+    authorize.mockResolvedValue({ redirect_url: buildCallbackURL({ code: 'opaque-code', state: 'injected' }) })
+    const wrapper = render()
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toBe('mcp.invalidRedirect')
+    expect(assign).not.toHaveBeenCalled()
+  })
+
+  it('denies with the original authorization and validates error=access_denied without code', async () => {
+    const deniedURL = buildCallbackURL({ error: 'access_denied', state: request.state! })
+    authorize.mockResolvedValueOnce({ redirect_url: deniedURL })
     const wrapper = render()
     await flushPromises()
     await wrapper.get('[data-testid="deny"]').trigger('click')
     await flushPromises()
-    expect(authorize).toHaveBeenCalledWith({ authorization: request, approved: false, scope: 'user', read_only: true })
+    expect(authorize).toHaveBeenCalledWith(
+      { authorization: request, approved: false, scope: 'user', read_only: true },
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    )
     expect(assign).toHaveBeenCalledWith(deniedURL)
   })
 
+  it('rejects wrong error or code returned on deny', async () => {
+    authorize.mockResolvedValueOnce({ redirect_url: buildCallbackURL({ error: 'server_error', state: request.state! }) })
+    const wrapper = render()
+    await flushPromises()
+    await wrapper.get('[data-testid="deny"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toBe('mcp.invalidRedirect')
+    expect(assign).not.toHaveBeenCalled()
+  })
+
+  it('blocks submission if another tab switches account via storage event', async () => {
+    const wrapper = render()
+    await flushPromises()
+    localStorage.setItem('auth_token', 'token-user-2')
+    window.dispatchEvent(new StorageEvent('storage', { key: 'auth_token', newValue: 'token-user-2' }))
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toBe('mcp.sessionChanged')
+    expect(wrapper.find('form').exists()).toBe(false)
+    expect(authorize).not.toHaveBeenCalled()
+  })
+
+  it('aborts and rejects approval if account switches while waiting for TOTP step-up', async () => {
+    reactiveAuth.isAdmin = true
+    authorize.mockRejectedValueOnce({ reason: 'STEP_UP_REQUIRED' })
+    const wrapper = render()
+    await flushPromises()
+    await wrapper.get('#mcp-consent-scope').setValue('admin')
+    await wrapper.get('#mcp-consent-permissions').setValue('false')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(authorize).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="step-up"]').exists()).toBe(true)
+
+    localStorage.setItem('auth_token', 'token-user-2')
+    reactiveAuth.token = 'token-user-2'
+    reactiveAuth.user = { id: 2, email: 'other@example.com' }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="step-up"]').exists()).toBe(false)
+    expect(wrapper.get('[role="alert"]').text()).toBe('mcp.sessionChanged')
+    expect(authorize).toHaveBeenCalledTimes(1)
+    expect(assign).not.toHaveBeenCalled()
+  })
+
   it('requires admin step-up before retrying approval and keeps selected permissions', async () => {
-    auth.isAdmin = true
+    reactiveAuth.isAdmin = true
     authorize.mockRejectedValueOnce({ reason: 'STEP_UP_REQUIRED' }).mockResolvedValueOnce({ redirect_url: redirectURL })
     const wrapper = render()
     await flushPromises()
@@ -173,7 +263,7 @@ describe('MCP OAuth consent', () => {
   })
 
   it('explains that administrator write access always needs two-factor verification', async () => {
-    auth.isAdmin = true
+    reactiveAuth.isAdmin = true
     const wrapper = render()
     await flushPromises()
     expect(wrapper.find('[data-testid="admin-write-hint"]').exists()).toBe(false)
@@ -186,7 +276,7 @@ describe('MCP OAuth consent', () => {
   })
 
   it('surfaces machine credential step-up blocks cleanly', async () => {
-    auth.isAdmin = true
+    reactiveAuth.isAdmin = true
     authorize.mockRejectedValueOnce({ code: 'STEP_UP_MCP_OAUTH_FORBIDDEN' })
     const wrapper = render()
     await flushPromises()
@@ -199,7 +289,7 @@ describe('MCP OAuth consent', () => {
   })
 
   it('cancels admin step-up without granting access', async () => {
-    auth.isAdmin = true
+    reactiveAuth.isAdmin = true
     authorize.mockRejectedValue({ reason: 'STEP_UP_REQUIRED' })
     const wrapper = render()
     await flushPromises()
@@ -212,15 +302,17 @@ describe('MCP OAuth consent', () => {
     expect(assign).not.toHaveBeenCalled()
   })
 
-  it('invalidates stale preview responses and in-flight submissions when route query changes', async () => {
+  it('aborts stale preview responses and in-flight submissions when route changes or unmounts', async () => {
     let resolveFirst!: (value: MCPConsent) => void
     previewAuthorization
       .mockReturnValueOnce(new Promise<MCPConsent>(resolve => { resolveFirst = resolve }))
       .mockResolvedValueOnce({ ...consent, client_id: 'client-2', client_name: 'Second app' })
     const wrapper = render()
+    const firstSignal = previewAuthorization.mock.calls[0][1].signal as AbortSignal
     routeState.current.query = { ...request, client_id: 'client-2' }
     routeState.current.fullPath = '/oauth/mcp/authorize?request=2'
     await flushPromises()
+    expect(firstSignal.aborted).toBe(true)
     resolveFirst({ ...consent, client_name: 'Stale app' })
     await flushPromises()
     expect(wrapper.get('[data-testid="client-name"]').text()).toBe('Second app')
@@ -228,7 +320,9 @@ describe('MCP OAuth consent', () => {
     let resolveAuthorize!: (value: { redirect_url: string }) => void
     authorize.mockReturnValueOnce(new Promise(resolve => { resolveAuthorize = resolve }))
     await wrapper.get('form').trigger('submit')
+    const authorizeSignal = authorize.mock.calls[0][1].signal as AbortSignal
     wrapper.unmount()
+    expect(authorizeSignal.aborted).toBe(true)
     resolveAuthorize({ redirect_url: redirectURL })
     await flushPromises()
     expect(assign).not.toHaveBeenCalled()

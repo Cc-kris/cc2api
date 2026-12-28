@@ -325,6 +325,7 @@ import PendingOAuthCreateAccountForm, {
 } from '@/components/auth/PendingOAuthCreateAccountForm.vue'
 import { apiClient } from '@/api/client'
 import { useAuthStore, useAppStore } from '@/stores'
+import { resolveLoginRedirect } from '@/router/loginRedirect'
 import {
   completeWeChatOAuthRegistration,
   exchangePendingOAuthCompletion,
@@ -471,12 +472,7 @@ function readLegacyFragmentLogin(params: URLSearchParams): OAuthTokenResponse | 
 }
 
 function sanitizeRedirectPath(path: string | null | undefined): string {
-  if (!path) return '/dashboard'
-  if (!path.startsWith('/')) return '/dashboard'
-  if (path.startsWith('//')) return '/dashboard'
-  if (path.includes('://')) return '/dashboard'
-  if (path.includes('\n') || path.includes('\r')) return '/dashboard'
-  return path
+  return resolveLoginRedirect(path, '/dashboard')
 }
 
 async function ensurePublicSettingsLoaded(): Promise<void> {

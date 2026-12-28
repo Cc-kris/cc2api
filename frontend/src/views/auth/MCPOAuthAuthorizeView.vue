@@ -79,6 +79,17 @@ import { Icon } from '@/components/icons'
 import { isStepUpBlocked, isStepUpCancelled, stepUpBlockedMessageKey, useStepUp } from '@/composables/useStepUp'
 import { useAuthStore } from '@/stores/auth'
 
+interface SubjectIdentity {
+  readonly subjectUserId: number | undefined
+  readonly subjectToken: string | null
+}
+
+interface AuthorizationSnapshot extends SubjectIdentity {
+  readonly authorization: Readonly<MCPAuthorization>
+}
+
+const OAUTH_RESPONSE_KEYS = new Set(['code', 'error', 'error_description', 'state'])
+
 const { t } = useI18n()
 const route = useRoute()
 const authStore = useAuthStore()
@@ -90,7 +101,8 @@ const submitError = ref('')
 const consent = ref<MCPConsent | null>(null)
 const scope = ref<MCPAccessScope>('user')
 const readOnly = ref(true)
-let authorization: Readonly<MCPAuthorization> | null = null
+let snapshot: AuthorizationSnapshot | null = null
+let activeController: AbortController | null = null
 let generation = 0
 
 const redirectOrigin = computed(() => {
@@ -101,6 +113,45 @@ const redirectOrigin = computed(() => {
     return ''
   }
 })
+
+function readCurrentSubject(): SubjectIdentity {
+  let subjectToken: string | null = null
+  try {
+    subjectToken = typeof window !== 'undefined' ? window.localStorage.getItem('auth_token') : null
+  } catch {
+    subjectToken = null
+  }
+  return {
+    subjectUserId: authStore.user?.id,
+    subjectToken
+  }
+}
+
+function isSubjectMatching(expected: SubjectIdentity): boolean {
+  const current = readCurrentSubject()
+  return current.subjectUserId === expected.subjectUserId && current.subjectToken === expected.subjectToken
+}
+
+function cancelInFlight(): void {
+  if (activeController) {
+    activeController.abort()
+    activeController = null
+  }
+}
+
+function invalidateConsent(message = ''): void {
+  generation++
+  cancelInFlight()
+  stepUp.onCancel()
+  snapshot = null
+  consent.value = null
+  loading.value = false
+  submitting.value = false
+  submitError.value = ''
+  if (message) {
+    previewError.value = message
+  }
+}
 
 function errorMessage(error: unknown, fallback: string): string {
   const message = (error as { message?: unknown } | null)?.message
@@ -117,11 +168,12 @@ function parseAuthorization(): MCPAuthorization {
     }
     values[key] = value
   }
+  // Canonical S256 PKCE challenge: 32-byte SHA-256 encoded with unpadded base64url (last char has 2 zero padding bits).
   if (
     required.some(key => !values[key]) ||
     values.response_type !== 'code' ||
     values.code_challenge_method !== 'S256' ||
-    !/^[A-Za-z0-9_-]{43}$/.test(values.code_challenge) ||
+    !/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(values.code_challenge) ||
     (values.scope !== undefined && values.scope !== '' && values.scope !== 'mcp')
   ) {
     throw new Error(t('mcp.invalidRequest'))
@@ -150,38 +202,120 @@ function validatePreview(result: MCPConsent, request: MCPAuthorization): void {
   }
 }
 
+function fixedQueryEntries(url: URL): Array<[string, string]> {
+  const entries: Array<[string, string]> = []
+  for (const [key, value] of url.searchParams.entries()) {
+    if (!OAUTH_RESPONSE_KEYS.has(key)) {
+      entries.push([key, value])
+    }
+  }
+  entries.sort(([k1, v1], [k2, v2]) => k1.localeCompare(k2) || v1.localeCompare(v2))
+  return entries
+}
+
+function validateRedirectURL(
+  rawRedirectURL: string,
+  expectedRedirect: URL,
+  expectedState: string,
+  approved: boolean
+): void {
+  if (typeof rawRedirectURL !== 'string' || !rawRedirectURL) {
+    throw new Error(t('mcp.invalidRedirect'))
+  }
+  let destination: URL
+  try {
+    destination = new URL(rawRedirectURL)
+  } catch {
+    throw new Error(t('mcp.invalidRedirect'))
+  }
+  if (
+    !['https:', 'http:'].includes(destination.protocol) ||
+    destination.origin !== expectedRedirect.origin ||
+    destination.pathname !== expectedRedirect.pathname ||
+    destination.username ||
+    destination.password ||
+    destination.hash
+  ) {
+    throw new Error(t('mcp.invalidRedirect'))
+  }
+  const expectedFixed = fixedQueryEntries(expectedRedirect)
+  const actualFixed = fixedQueryEntries(destination)
+  if (
+    expectedFixed.length !== actualFixed.length ||
+    expectedFixed.some(([k, v], i) => actualFixed[i][0] !== k || actualFixed[i][1] !== v)
+  ) {
+    throw new Error(t('mcp.invalidRedirect'))
+  }
+  const returnedStates = destination.searchParams.getAll('state')
+  if (expectedState) {
+    if (returnedStates.length !== 1 || returnedStates[0] !== expectedState) {
+      throw new Error(t('mcp.invalidRedirect'))
+    }
+  } else if (returnedStates.length !== 0) {
+    throw new Error(t('mcp.invalidRedirect'))
+  }
+  const codes = destination.searchParams.getAll('code')
+  const errors = destination.searchParams.getAll('error')
+  if (approved) {
+    if (codes.length !== 1 || !codes[0] || errors.length !== 0) {
+      throw new Error(t('mcp.invalidRedirect'))
+    }
+  } else {
+    if (errors.length !== 1 || errors[0] !== 'access_denied' || codes.length !== 0) {
+      throw new Error(t('mcp.invalidRedirect'))
+    }
+  }
+}
+
 async function loadConsent(): Promise<void> {
   const current = ++generation
+  cancelInFlight()
   stepUp.onCancel()
   loading.value = true
   submitting.value = false
   previewError.value = ''
   submitError.value = ''
   consent.value = null
-  authorization = null
+  snapshot = null
   scope.value = 'user'
   readOnly.value = true
+  const requestSubject = readCurrentSubject()
+  const controller = new AbortController()
+  activeController = controller
   try {
     const request = parseAuthorization()
-    const result = await mcpAPI.previewAuthorization({ ...request })
+    const result = await mcpAPI.previewAuthorization({ ...request }, { signal: controller.signal })
     if (current !== generation) return
+    if (!isSubjectMatching(requestSubject)) {
+      invalidateConsent(t('mcp.sessionChanged'))
+      return
+    }
     validatePreview(result, request)
-    authorization = Object.freeze({ ...request })
+    snapshot = Object.freeze({
+      authorization: Object.freeze({ ...request }),
+      ...requestSubject
+    })
     consent.value = result
   } catch (error) {
     if (current === generation) previewError.value = errorMessage(error, t('mcp.consentLoadFailed'))
   } finally {
+    if (activeController === controller) activeController = null
     if (current === generation) loading.value = false
   }
 }
 
 async function decide(approved: boolean): Promise<void> {
-  if (loading.value || submitting.value || !consent.value || !authorization) return
+  if (loading.value || submitting.value || !consent.value || !snapshot) return
+  if (!isSubjectMatching(snapshot)) {
+    invalidateConsent(t('mcp.sessionChanged'))
+    return
+  }
   const current = generation
+  const currentSnapshot = snapshot
   const expectedRedirect = new URL(consent.value.redirect_uri)
-  const snapshot = authorization
+  const expectedState = currentSnapshot.authorization.state ?? ''
   const input = {
-    authorization: { ...snapshot },
+    authorization: { ...currentSnapshot.authorization },
     approved,
     scope: approved && authStore.isAdmin ? scope.value : 'user' as const,
     read_only: approved ? readOnly.value : true
@@ -190,33 +324,33 @@ async function decide(approved: boolean): Promise<void> {
   submitError.value = ''
   try {
     const action = async () => {
-      // A changed route or unmounted page must not retry a previous consent.
-      if (current !== generation) throw new Error(t('mcp.invalidRequest'))
+      // A changed route, unmounted page, or switched account must not submit or retry a previous consent.
+      if (current !== generation || !isSubjectMatching(currentSnapshot)) {
+        invalidateConsent(t('mcp.sessionChanged'))
+        throw new Error(t('mcp.sessionChanged'))
+      }
+      cancelInFlight()
+      const controller = new AbortController()
+      activeController = controller
       try {
-        return await mcpAPI.authorize(input)
+        return await mcpAPI.authorize(input, { signal: controller.signal })
       } catch (error) {
-        // Do not open a step-up prompt for a request that is no longer shown.
-        if (current !== generation) throw new Error(t('mcp.invalidRequest'))
+        // Do not open a step-up prompt for a request that is no longer valid.
+        if (current !== generation || !isSubjectMatching(currentSnapshot)) {
+          invalidateConsent(t('mcp.sessionChanged'))
+          throw new Error(t('mcp.sessionChanged'))
+        }
         throw error
+      } finally {
+        if (activeController === controller) activeController = null
       }
     }
     const result = approved && input.scope === 'admin' ? await stepUp.run(action) : await action()
-    if (current !== generation) return
-    let destination: URL
-    try {
-      destination = new URL(result.redirect_url)
-    } catch {
-      throw new Error(t('mcp.invalidRedirect'))
+    if (current !== generation || !isSubjectMatching(currentSnapshot)) {
+      invalidateConsent(t('mcp.sessionChanged'))
+      return
     }
-    if (
-      destination.origin !== expectedRedirect.origin ||
-      destination.pathname !== expectedRedirect.pathname ||
-      destination.username ||
-      destination.password ||
-      destination.hash
-    ) {
-      throw new Error(t('mcp.invalidRedirect'))
-    }
+    validateRedirectURL(result.redirect_url, expectedRedirect, expectedState, approved)
     window.location.assign(result.redirect_url)
   } catch (error) {
     if (current !== generation) return
@@ -229,10 +363,36 @@ async function decide(approved: boolean): Promise<void> {
   }
 }
 
+function handleStorageEvent(event: StorageEvent): void {
+  if (event.key !== 'auth_token' && event.key !== 'auth_user' && event.key !== null) return
+  if (snapshot && !isSubjectMatching(snapshot)) {
+    invalidateConsent(t('mcp.sessionChanged'))
+    return
+  }
+  if (loading.value || submitting.value) {
+    invalidateConsent(t('mcp.sessionChanged'))
+  }
+}
+
 watch(() => route.fullPath, loadConsent, { immediate: true })
+watch(
+  () => [authStore.user?.id, authStore.token] as const,
+  () => {
+    if (snapshot && !isSubjectMatching(snapshot)) {
+      invalidateConsent(t('mcp.sessionChanged'))
+    }
+  }
+)
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', handleStorageEvent)
+}
 onBeforeUnmount(() => {
   generation++
-  authorization = null
+  cancelInFlight()
+  snapshot = null
   stepUp.onCancel()
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('storage', handleStorageEvent)
+  }
 })
 </script>

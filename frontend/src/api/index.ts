@@ -19,7 +19,8 @@ export {
   type MCPGrant,
   type MCPAuthorization,
   type MCPConsent,
-  type MCPAuthorizationDecision
+  type MCPAuthorizationDecision,
+  type MCPRequestOptions
 } from './mcp'
 export { redeemAPI, type RedeemHistoryItem } from './redeem'
 export { paymentAPI } from './payment'

@@ -41,24 +41,44 @@ export interface MCPAuthorizationDecision {
   read_only: boolean
 }
 
+export interface MCPRequestOptions {
+  signal?: AbortSignal
+}
+
 export const mcpAPI = {
-  async getConnectionConfig(): Promise<{ resource: string }> {
-    const { data } = await apiClient.get<{ resource: string }>('/user/mcp/config')
+  async getConnectionConfig(options?: MCPRequestOptions): Promise<{ resource: string }> {
+    const { data } = await apiClient.get<{ resource: string }>('/user/mcp/config', {
+      signal: options?.signal,
+      skipTimezone: true
+    })
     return data
   },
-  async listGrants(): Promise<MCPGrant[]> {
-    const { data } = await apiClient.get<MCPGrant[]>('/user/mcp/grants')
+  async listGrants(options?: MCPRequestOptions): Promise<MCPGrant[]> {
+    const { data } = await apiClient.get<MCPGrant[]>('/user/mcp/grants', {
+      signal: options?.signal,
+      skipTimezone: true
+    })
     return data
   },
-  async revokeGrant(id: string): Promise<void> {
-    await apiClient.delete(`/user/mcp/grants/${encodeURIComponent(id)}`)
-  },
-  async previewAuthorization(authorization: MCPAuthorization): Promise<MCPConsent> {
-    const { data } = await apiClient.get<MCPConsent>('/user/mcp/authorize', { params: { ...authorization } })
+  async revokeGrant(id: string, options?: MCPRequestOptions): Promise<{ revoked: boolean }> {
+    const { data } = await apiClient.delete<{ revoked: boolean }>(`/user/mcp/grants/${encodeURIComponent(id)}`, {
+      signal: options?.signal
+    })
     return data
   },
-  async authorize(input: MCPAuthorizationDecision): Promise<{ redirect_url: string }> {
-    const { data } = await apiClient.post<{ redirect_url: string }>('/user/mcp/authorize', input)
+  async previewAuthorization(authorization: MCPAuthorization, options?: MCPRequestOptions): Promise<MCPConsent> {
+    const { data } = await apiClient.get<MCPConsent>('/user/mcp/authorize', {
+      params: { ...authorization },
+      signal: options?.signal,
+      skipTimezone: true
+    })
+    return data
+  },
+  async authorize(input: MCPAuthorizationDecision, options?: MCPRequestOptions): Promise<{ redirect_url: string }> {
+    const { data } = await apiClient.post<{ redirect_url: string }>('/user/mcp/authorize', input, {
+      signal: options?.signal,
+      skipAuthRefreshRetry: true
+    })
     return data
   }
 }

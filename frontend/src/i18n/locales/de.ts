@@ -2308,6 +2308,7 @@ export default {
     "deny": "Ablehnen",
     "invalidRequest": "Diese Autorisierungsanfrage ist ungültig oder unvollständig. Es wurde kein Zugriff gewährt.",
     "invalidRedirect": "Der Server hat eine unerwartete Rücksprungadresse zurückgegeben. Bitte verbinden Sie sich erneut über Ihren Client.",
-    "consentSubmitFailed": "Autorisierung konnte nicht abgeschlossen werden. Bitte versuchen Sie es erneut."
+    "consentSubmitFailed": "Autorisierung konnte nicht abgeschlossen werden. Bitte versuchen Sie es erneut.",
+    "sessionChanged": "Ihr angemeldetes Konto wurde geändert. Bitte prüfen und bestätigen Sie diese Anfrage erneut."
   }
 }

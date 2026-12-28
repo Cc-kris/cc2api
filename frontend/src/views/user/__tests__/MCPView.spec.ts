@@ -57,13 +57,15 @@ beforeEach(() => {
   vi.clearAllMocks()
   getConnectionConfig.mockResolvedValue({ resource: 'https://mcp.example.com/api/v1/mcp' })
   listGrants.mockResolvedValue([])
-  revokeGrant.mockResolvedValue(undefined)
+  revokeGrant.mockResolvedValue({ revoked: true })
 })
 
 describe('MCPView', () => {
   it('shows server connection config and copies only the server resource', async () => {
     const wrapper = render()
     await flushPromises()
+    expect(getConnectionConfig).toHaveBeenCalledWith(expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    expect(listGrants).toHaveBeenCalledWith(expect.objectContaining({ signal: expect.any(AbortSignal) }))
     expect((wrapper.get('#mcp-endpoint').element as HTMLInputElement).value).toBe('https://mcp.example.com/api/v1/mcp')
     await wrapper.get('[data-testid="copy-endpoint"]').trigger('click')
     expect(copyToClipboard).toHaveBeenCalledWith('https://mcp.example.com/api/v1/mcp')
@@ -135,7 +137,7 @@ describe('MCPView', () => {
     expect(wrapper.find(`[data-grant-id="${longGrantID}"]`).exists()).toBe(true)
   })
 
-  it('revokes only after confirmation and updates the application state', async () => {
+  it('revokes only after confirmation and updates the application state when revoked is true', async () => {
     listGrants.mockResolvedValue([item])
     const wrapper = render()
     await flushPromises()
@@ -147,6 +149,23 @@ describe('MCPView', () => {
     expect(wrapper.get(`[data-grant-id="${longGrantID}"]`).text()).toContain('mcp.revoked')
     expect(wrapper.find(`[data-grant-id="${longGrantID}"] button`).exists()).toBe(false)
     expect(showSuccess).toHaveBeenCalledWith('mcp.revokeSuccess')
+  })
+
+  it.each([
+    { revoked: false },
+    {}
+  ])('keeps the grant active when revoke returns unexpected payload: %j', async (payload) => {
+    listGrants.mockResolvedValue([item])
+    revokeGrant.mockResolvedValueOnce(payload)
+    const wrapper = render()
+    await flushPromises()
+    await wrapper.get(`[data-grant-id="${longGrantID}"] button`).trigger('click')
+    await wrapper.get('[data-testid="confirm-revoke"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toBe('mcp.revokeFailed')
+    expect(wrapper.get(`[data-grant-id="${longGrantID}"]`).text()).toContain('mcp.active')
+    expect(wrapper.find('[data-testid="confirm-revoke"]').exists()).toBe(true)
+    expect(showSuccess).not.toHaveBeenCalled()
   })
 
   it('keeps the revoke dialog and grant active when revocation fails', async () => {

@@ -10571,6 +10571,7 @@ export default {
     invalidRequest: 'This authorization request is invalid or incomplete. No access has been granted.',
     invalidRedirect: 'The server returned an unexpected return address. Please reconnect from your client.',
     consentSubmitFailed: 'Unable to complete authorization. Please try again.',
+    sessionChanged: 'Your sign-in account changed. Please review and approve this request again.',
   },
 
 }

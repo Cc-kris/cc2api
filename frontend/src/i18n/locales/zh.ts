@@ -10754,6 +10754,7 @@ export default {
     invalidRequest: '授权请求无效或不完整，尚未授予任何访问权限。',
     invalidRedirect: '服务器返回了非预期的地址，请从客户端重新发起连接。',
     consentSubmitFailed: '无法完成授权，请重试。',
+    sessionChanged: '当前登录账户已变更，请重新核对并确认授权。',
   },
 
 }

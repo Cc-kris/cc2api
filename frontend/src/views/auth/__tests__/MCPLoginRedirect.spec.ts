@@ -7,10 +7,15 @@ import OidcOAuthSection from '@/components/auth/OidcOAuthSection.vue'
 import DingTalkOAuthSection from '@/components/auth/DingTalkOAuthSection.vue'
 import WechatOAuthSection from '@/components/auth/WechatOAuthSection.vue'
 import OAuthCallbackView from '../OAuthCallbackView.vue'
+import LinuxDoCallbackView from '../LinuxDoCallbackView.vue'
+import OidcCallbackView from '../OidcCallbackView.vue'
+import DingTalkCallbackView from '../DingTalkCallbackView.vue'
+import DingTalkEmailCompletionView from '../DingTalkEmailCompletionView.vue'
+import WechatCallbackView from '../WechatCallbackView.vue'
 
-const { route, login, push, replace, exchangeCompletion } = vi.hoisted(() => ({
+const { route, login, push, replace, exchangeCompletion, apiPost } = vi.hoisted(() => ({
   route: { path: '/login', query: {} as Record<string, unknown>, hash: '' },
-  login: vi.fn(), push: vi.fn(), replace: vi.fn(), exchangeCompletion: vi.fn()
+  login: vi.fn(), push: vi.fn(), replace: vi.fn(), exchangeCompletion: vi.fn(), apiPost: vi.fn()
 }))
 vi.mock('vue-router', () => ({ useRoute: () => route, useRouter: () => ({ push, replace, currentRoute: { value: route } }) }))
 vi.mock('vue-i18n', () => ({
@@ -18,10 +23,13 @@ vi.mock('vue-i18n', () => ({
   useI18n: () => ({ t: (key: string) => key, locale: { value: 'en' } })
 }))
 vi.mock('@/stores', () => ({
-  useAuthStore: () => ({ login, loginWithPasskey: vi.fn(), login2FA: vi.fn(), setToken: vi.fn() }),
+  useAuthStore: () => ({
+    login, loginWithPasskey: vi.fn(), login2FA: vi.fn(), setToken: vi.fn(),
+    setPendingAuthSession: vi.fn(), clearPendingAuthSession: vi.fn(), pendingAuthSession: null
+  }),
   useAppStore: () => ({ showError: vi.fn(), showSuccess: vi.fn(), showWarning: vi.fn(), cachedPublicSettings: {}, publicSettingsLoaded: true })
 }))
-vi.mock('@/api/client', () => ({ apiClient: { post: vi.fn() } }))
+vi.mock('@/api/client', () => ({ apiClient: { post: (...args: unknown[]) => apiPost(...args) } }))
 vi.mock('@/api/auth', async () => {
   const actual = await vi.importActual<typeof import('@/api/auth')>('@/api/auth')
   return {
@@ -36,12 +44,12 @@ vi.mock('@/api/auth', async () => {
 vi.mock('@/composables/useClipboard', () => ({ useClipboard: () => ({ copyToClipboard: vi.fn() }) }))
 
 const authorizationPath = '/oauth/mcp/authorize?' + new URLSearchParams({
-  response_type: 'code', client_id: 'desktop', redirect_uri: 'http://127.0.0.1:54321/callback',
+  response_type: 'code', client_id: 'desktop', redirect_uri: 'https://client.example.com/callback',
   resource: 'https://api.example.com/api/v1/mcp', state: 'opaque+a&b=c',
-  code_challenge: 'a'.repeat(43), code_challenge_method: 'S256'
+  code_challenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM', code_challenge_method: 'S256'
 }).toString()
 const unencodedAuthorizationPath =
-  '/oauth/mcp/authorize?response_type=code&client_id=desktop&redirect_uri=http://127.0.0.1:54321/callback&resource=https://api.example.com/api/v1/mcp'
+  '/oauth/mcp/authorize?response_type=code&client_id=desktop&redirect_uri=https://client.example.com/callback&resource=https://api.example.com/api/v1/mcp&state=opaque+a&b=c'
 const mounted: ReturnType<typeof mount>[] = []
 const originalLocation = window.location
 
@@ -103,28 +111,57 @@ describe('MCP authorization through existing sign-in flows', () => {
     expect(start.searchParams.get('redirect')).toBe(authorizationPath)
   })
 
-  it('returns from successful social sign-in to the intact OAuth consent request', async () => {
-    route.path = '/auth/oauth/callback'
+  it.each([
+    ['email oauth', '/auth/oauth/callback', OAuthCallbackView],
+    ['linuxdo', '/auth/linuxdo/callback', LinuxDoCallbackView],
+    ['oidc', '/auth/oidc/callback', OidcCallbackView],
+    ['dingtalk', '/auth/dingtalk/callback', DingTalkCallbackView],
+    ['wechat', '/auth/wechat/callback', WechatCallbackView]
+  ] as const)('%s callback preserves encoded and unencoded MCP redirects and blocks open redirects', async (_name, path, component) => {
+    const stubs = { AuthLayout: { template: '<div><slot /></div>' }, PendingOAuthCreateAccountForm: true, TotpLoginModal: true, Icon: true }
+    route.path = path
     route.query = {}
-    exchangeCompletion.mockResolvedValue({ access_token: 'test-session', redirect: authorizationPath })
-    const wrapper = mount(OAuthCallbackView)
-    mounted.push(wrapper)
+
+    // Encoded query with reserved chars
+    exchangeCompletion.mockResolvedValueOnce({ access_token: 'test-session', redirect: authorizationPath })
+    mounted.push(mount(component, { global: { stubs } }))
     await flushPromises()
-    expect(replace).toHaveBeenCalledWith(authorizationPath)
+    expect(replace).toHaveBeenLastCalledWith(authorizationPath)
+
+    // Unencoded https:// inside redirect_uri query parameter
+    exchangeCompletion.mockResolvedValueOnce({ access_token: 'test-session', redirect: unencodedAuthorizationPath })
+    mounted.push(mount(component, { global: { stubs } }))
+    await flushPromises()
+    expect(replace).toHaveBeenLastCalledWith(unencodedAuthorizationPath)
+
+    // Open redirect negative cases
+    for (const unsafe of ['https://evil.example/phish', '//evil.example/phish', '/\\evil.example']) {
+      exchangeCompletion.mockResolvedValueOnce({ access_token: 'test-session', redirect: unsafe })
+      mounted.push(mount(component, { global: { stubs } }))
+      await flushPromises()
+      expect(replace).toHaveBeenLastCalledWith('/dashboard')
+    }
   })
 
-  it('preserves unencoded redirect_uri query values while blocking open redirects', async () => {
-    route.path = '/auth/oauth/callback'
+  it('dingtalk email completion preserves unencoded MCP redirects and blocks open redirects', async () => {
+    const formStub = {
+      template: '<button data-testid="submit-form" @click="$emit(\'submit\', { email: \'a@b.com\', password: \'pw123456\' })">go</button>'
+    }
+    const stubs = { AuthLayout: { template: '<div><slot /></div>' }, PendingOAuthCreateAccountForm: formStub }
+    route.path = '/auth/dingtalk/email-completion'
     route.query = {}
-    exchangeCompletion.mockResolvedValueOnce({ access_token: 'test-session', redirect: unencodedAuthorizationPath })
-    const wrapper = mount(OAuthCallbackView)
-    mounted.push(wrapper)
-    await flushPromises()
-    expect(replace).toHaveBeenCalledWith(unencodedAuthorizationPath)
 
-    exchangeCompletion.mockResolvedValueOnce({ access_token: 'test-session', redirect: 'https://evil.example/phish' })
-    const unsafeWrapper = mount(OAuthCallbackView)
-    mounted.push(unsafeWrapper)
+    apiPost.mockResolvedValueOnce({ data: { access_token: 'tok', redirect: unencodedAuthorizationPath } })
+    const wrapper1 = mount(DingTalkEmailCompletionView, { global: { stubs } })
+    mounted.push(wrapper1)
+    await wrapper1.get('[data-testid="submit-form"]').trigger('click')
+    await flushPromises()
+    expect(replace).toHaveBeenLastCalledWith(unencodedAuthorizationPath)
+
+    apiPost.mockResolvedValueOnce({ data: { access_token: 'tok', redirect: 'https://evil.example/phish' } })
+    const wrapper2 = mount(DingTalkEmailCompletionView, { global: { stubs } })
+    mounted.push(wrapper2)
+    await wrapper2.get('[data-testid="submit-form"]').trigger('click')
     await flushPromises()
     expect(replace).toHaveBeenLastCalledWith('/dashboard')
   })

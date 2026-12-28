@@ -105,6 +105,8 @@ const revokeTarget = ref<MCPGrant | null>(null)
 const revoking = ref(false)
 const revokeError = ref('')
 let unmounted = false
+let connectionController: AbortController | null = null
+let grantsController: AbortController | null = null
 
 function errorMessage(error: unknown, fallback: string): string {
   const message = (error as { message?: unknown } | null)?.message
@@ -116,12 +118,18 @@ async function loadConnection(): Promise<void> {
   connectionLoading.value = true
   connectionError.value = ''
   endpoint.value = ''
+  connectionController?.abort()
+  const controller = new AbortController()
+  connectionController = controller
   try {
-    const result = await mcpAPI.getConnectionConfig()
+    const result = await mcpAPI.getConnectionConfig({ signal: controller.signal })
     if (!unmounted) endpoint.value = result.resource
   } catch (error) {
-    if (!unmounted) connectionError.value = errorMessage(error, t('mcp.connectionLoadFailed'))
+    if (!unmounted && !controller.signal.aborted) {
+      connectionError.value = errorMessage(error, t('mcp.connectionLoadFailed'))
+    }
   } finally {
+    if (connectionController === controller) connectionController = null
     connectionLoading.value = false
   }
 }
@@ -140,12 +148,18 @@ async function loadGrants(): Promise<void> {
   if (loading.value || revoking.value) return
   loading.value = true
   loadError.value = ''
+  grantsController?.abort()
+  const controller = new AbortController()
+  grantsController = controller
   try {
-    const result = await mcpAPI.listGrants()
+    const result = await mcpAPI.listGrants({ signal: controller.signal })
     if (!unmounted) grants.value = result
   } catch (error) {
-    if (!unmounted) loadError.value = errorMessage(error, t('mcp.loadFailed'))
+    if (!unmounted && !controller.signal.aborted) {
+      loadError.value = errorMessage(error, t('mcp.loadFailed'))
+    }
   } finally {
+    if (grantsController === controller) grantsController = null
     loading.value = false
   }
 }
@@ -162,8 +176,12 @@ async function revokeGrant(): Promise<void> {
   revokeError.value = ''
   const id = revokeTarget.value.id
   try {
-    await mcpAPI.revokeGrant(id)
+    const result = await mcpAPI.revokeGrant(id)
     if (unmounted) return
+    if (result?.revoked !== true) {
+      revokeError.value = t('mcp.revokeFailed')
+      return
+    }
     grants.value = grants.value.map(grant => grant.id === id ? { ...grant, revoked_at: new Date().toISOString() } : grant)
     revokeTarget.value = null
     appStore.showSuccess(t('mcp.revokeSuccess'))
@@ -178,5 +196,9 @@ onMounted(() => {
   void loadConnection()
   void loadGrants()
 })
-onBeforeUnmount(() => { unmounted = true })
+onBeforeUnmount(() => {
+  unmounted = true
+  connectionController?.abort()
+  grantsController?.abort()
+})
 </script>

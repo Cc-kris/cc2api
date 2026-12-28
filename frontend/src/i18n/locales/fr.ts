@@ -2308,6 +2308,7 @@ export default {
     "deny": "Refuser",
     "invalidRequest": "Cette demande d’autorisation est invalide ou incomplète. Aucun accès n’a été accordé.",
     "invalidRedirect": "Le serveur a renvoyé une adresse de retour inattendue. Veuillez vous reconnecter depuis votre client.",
-    "consentSubmitFailed": "Impossible de finaliser l’autorisation. Veuillez réessayer."
+    "consentSubmitFailed": "Impossible de finaliser l’autorisation. Veuillez réessayer.",
+    "sessionChanged": "Votre compte connecté a changé. Veuillez vérifier et confirmer à nouveau cette demande."
   }
 }
