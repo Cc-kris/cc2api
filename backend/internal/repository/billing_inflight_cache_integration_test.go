@@ -141,7 +141,7 @@ func TestInflightReservationIntegration_FixedChargeConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			res, err := svc.ReserveFixedCharge(ctx, &service.User{ID: userID}, nil, nil, 0.025)
+			res, err := svc.ReserveFixedCharge(ctx, &service.User{ID: userID}, nil, nil, nil, 0.025)
 			if err != nil {
 				rejected.Add(1)
 				return

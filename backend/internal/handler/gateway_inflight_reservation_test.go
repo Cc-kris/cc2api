@@ -208,6 +208,18 @@ func (c *countingInflightCache) ReserveInflightBalanceCovered(ctx context.Contex
 	return ok, sum, err
 }
 
+func (c *countingInflightCache) ReserveInflightBalancePending(ctx context.Context, userID int64, requestID string, amount float64, ttl time.Duration) (float64, error) {
+	reserver, isReserver := c.BillingCache.(service.InflightBalancePendingReserver)
+	if !isReserver {
+		return 0, errors.New("billing cache does not implement InflightBalancePendingReserver")
+	}
+	sum, err := reserver.ReserveInflightBalancePending(ctx, userID, requestID, amount, ttl)
+	if err == nil {
+		c.reserves.Add(1)
+	}
+	return sum, err
+}
+
 func (c *countingInflightCache) ReleaseInflightBalance(ctx context.Context, userID int64, requestID string) error {
 	c.releases.Add(1)
 	releaser, isReleaser := c.BillingCache.(service.InflightBalanceReservationCache)
@@ -377,7 +389,7 @@ func TestXSearch_InflightFixedChargeRejectsSecondConcurrentRequest(t *testing.T)
 	h := newXSearchInflightHandler(t, billing)
 
 	// 第一个 x_search 请求正在途（0.025）。
-	held, err := billing.ReserveFixedCharge(context.Background(), &service.User{ID: 38}, nil, nil, 0.025)
+	held, err := billing.ReserveFixedCharge(context.Background(), &service.User{ID: 38}, nil, nil, nil, 0.025)
 	require.NoError(t, err)
 	defer held.HandlerDone()
 

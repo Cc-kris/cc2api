@@ -967,6 +967,10 @@ func filterSchedulerCredentials(credentials map[string]any) map[string]any {
 		return nil
 	}
 	keys := []string{"model_mapping", "api_key", "project_id", "oauth_type", "auth_mode", "openai_auth_mode", "plan_type", "account_scheduling_threshold",
+		// Gemini 显式缓存的候选过滤（GeminiExplicitCacheExclusions）读本投影判定账号是否支持显式缓存：
+		// 官方地址、Vertex 认证方式与上游网关的显式缓存声明。缺这几个键时只能按类型粗筛，
+		// 不支持的账号要逐个选中后才被剔除。
+		"base_url", service.GeminiExplicitCacheUpstreamCredentialKey, service.GeminiExplicitCacheUpstreamMaxTTLCredentialKey,
 		// OpenAI 端点能力集必须进投影：候选过滤（alpha search / 图片尺寸档位 / 兼容平台）
 		// 按 SupportsOpenAIEndpointCapability 判定，而快照候选只读本投影。裁掉该键后，
 		// 显式限制的账号在快照里表现为「未配置即放行」，与 DB/导入结果不一致（V07-R48）。

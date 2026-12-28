@@ -433,7 +433,7 @@ func (s *SeedaceVideoService) AdmitCreate(ctx context.Context, apiKey *APIKey, s
 	if !ok {
 		return nil, nil
 	}
-	return s.billingCacheService.ReserveFixedCharge(ctx, apiKey.User, apiKey.Group, subscription, amount)
+	return s.billingCacheService.ReserveFixedCharge(ctx, apiKey.User, apiKey, apiKey.Group, subscription, amount)
 }
 
 func seedaceLegacyResolution(model string) string {

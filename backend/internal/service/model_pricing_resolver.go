@@ -138,8 +138,8 @@ func (r *ModelPricingResolver) Resolve(ctx context.Context, input PricingInput) 
 		}
 	}
 
-	// 1. 获取基础定价
-	basePricing, source := r.resolveBasePricing(input.Model)
+	// 1. 获取基础定价（贯通 RequestStartedAt 以便跨优惠截止窗 / 历史时点复算一致）
+	basePricing, source := r.resolveBasePricingAt(input.Model, input.RequestStartedAt)
 
 	resolved := &ResolvedPricing{
 		Mode:                   BillingModeToken,
@@ -338,9 +338,17 @@ func parseGroupPrice(s string) *float64 {
 	return &v
 }
 
-// resolveBasePricing 从 LiteLLM 或 Fallback 获取基础定价
-func (r *ModelPricingResolver) resolveBasePricing(model string) (*ModelPricing, string) {
-	pricing, err := r.billingService.GetModelPricing(model)
+// resolveBasePricingAt 在指定时刻 at 从 LiteLLM 或 Fallback 获取基础定价（at 为零时取当前时刻）。
+func (r *ModelPricingResolver) resolveBasePricingAt(model string, at time.Time) (*ModelPricing, string) {
+	var (
+		pricing *ModelPricing
+		err     error
+	)
+	if at.IsZero() {
+		pricing, err = r.billingService.GetModelPricing(model)
+	} else {
+		pricing, err = r.billingService.GetModelPricingAt(model, at)
+	}
 	if err != nil {
 		slog.Debug("failed to get model pricing from LiteLLM, using fallback",
 			"model", model, "error", err)

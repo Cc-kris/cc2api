@@ -71,6 +71,7 @@ type SalesPricingAmountSnapshot struct {
 	Output          string `json:"output"`
 	CacheCreation   string `json:"cache_creation"`
 	CacheRead       string `json:"cache_read"`
+	CacheStorage    string `json:"cache_storage,omitempty"`
 	ImageInput      string `json:"image_input,omitempty"`
 	ImageOutput     string `json:"image_output"`
 	OriginalTotal   string `json:"original_total"`
@@ -240,6 +241,9 @@ func ResolveV2SalesPricingContextAndCost(
 			input.ServiceTier = *log.ServiceTier
 		}
 	}
+	if input.RequestStartedAt.IsZero() && ctx != nil {
+		input.RequestStartedAt, _ = ctx.Value(channelPricingStartKey{}).(time.Time)
+	}
 	resolved, err := resolveUnifiedSalesPricing(ctx, resolver, channels, groupID, input)
 	if err != nil {
 		return nil, nil, err
@@ -306,9 +310,58 @@ func ApplyConfiguredSalesPricing(
 	if compositeUsage {
 		requestedModel = legacyContext.EffectiveModel
 	}
+	cacheStorageCost := 0.0
+	if legacyCost != nil && legacyCost.CacheStorageCost > 0 {
+		cacheStorageCost = legacyCost.CacheStorageCost
+	}
+	storageOnly := cacheStorageCost > 0 && log != nil &&
+		log.InputTokens == 0 && log.OutputTokens == 0 &&
+		log.CacheCreationTokens == 0 && log.CacheReadTokens == 0 &&
+		log.ImageInputTokens == 0 && log.ImageOutputTokens == 0 &&
+		log.ImageCount == 0 && log.VideoCount == 0
+	resolveV2WithStorage := func() (*SalesPricingContext, *CostBreakdown, error) {
+		if storageOnly {
+			// 纯显式缓存存储续期不触发 V2 按次 / token 重算，沿用存储费口径并生成一致的 V2 上下文快照。
+			v2Ctx := &SalesPricingContext{
+				RequestedModel: requestedModel,
+				EffectiveModel: requestedModel,
+				Version:        SalesPricingVersionV2,
+				PricingSource:  "system",
+				Multiplier:     multiplier,
+			}
+			if legacyContext != nil {
+				v2Ctx.RequestedModel = legacyContext.RequestedModel
+				v2Ctx.EffectiveModel = legacyContext.EffectiveModel
+				v2Ctx.PricingSource = legacyContext.PricingSource
+				v2Ctx.Checksum = legacyContext.Checksum
+				v2Ctx.Prices = legacyContext.Prices
+				v2Ctx.RuleLayer = legacyContext.RuleLayer
+				v2Ctx.ServiceTier = legacyContext.ServiceTier
+				v2Ctx.TimeMultiplier = legacyContext.TimeMultiplier
+			}
+			v2Cost := &CostBreakdown{
+				CacheStorageCost: cacheStorageCost,
+				TotalCost:        cacheStorageCost,
+				ActualCost:       cacheStorageCost * multiplier.InexactFloat64(),
+			}
+			return v2Ctx, v2Cost, nil
+		}
+		v2Context, v2Cost, err := ResolveV2SalesPricingContextAndCost(ctx, resolver, channels, billingService, groupID, requestedModel, log, multiplier)
+		if err != nil {
+			return nil, nil, err
+		}
+		if cacheStorageCost > 0 && v2Cost != nil {
+			merged := *v2Cost
+			merged.CacheStorageCost = cacheStorageCost
+			merged.TotalCost += cacheStorageCost
+			merged.ActualCost += cacheStorageCost * multiplier.InexactFloat64()
+			v2Cost = &merged
+		}
+		return v2Context, v2Cost, nil
+	}
 	switch version {
 	case SalesPricingVersionShadow:
-		v2Context, v2Cost, err := ResolveV2SalesPricingContextAndCost(ctx, resolver, channels, billingService, groupID, requestedModel, log, multiplier)
+		v2Context, v2Cost, err := resolveV2WithStorage()
 		if err != nil {
 			_ = ApplySalesPricingContextToUsageLog(log, legacyContext, legacyCost)
 			return legacyCost, err
@@ -322,7 +375,7 @@ func ApplyConfiguredSalesPricing(
 		}
 		return legacyCost, nil
 	case SalesPricingVersionV2:
-		v2Context, v2Cost, err := ResolveV2SalesPricingContextAndCost(ctx, resolver, channels, billingService, groupID, requestedModel, log, multiplier)
+		v2Context, v2Cost, err := resolveV2WithStorage()
 		if err != nil {
 			_ = ApplySalesPricingContextToUsageLog(log, legacyContext, legacyCost)
 			return legacyCost, err
@@ -392,10 +445,20 @@ func ResolveLegacySalesPricingContext(
 	if billingMode == "" {
 		billingMode = BillingModeToken
 	}
+	var pricingAt time.Time
+	if ctx != nil {
+		pricingAt, _ = ctx.Value(channelPricingStartKey{}).(time.Time)
+	}
+	getBasePricing := func(model string) (*ModelPricing, error) {
+		if pricingAt.IsZero() {
+			return billingService.GetModelPricing(model)
+		}
+		return billingService.GetModelPricingAt(model, pricingAt)
+	}
 	if len(settingServices) > 0 && settingServices[0] != nil && !settingServices[0].IsSalesPricingResolverEnabled(ctx) {
 		resolved := &ResolvedPricing{Mode: billingMode, Source: "system"}
 		if billingMode == BillingModeToken && billingService != nil {
-			if pricing, err := billingService.GetModelPricing(effectiveModel); err == nil {
+			if pricing, err := getBasePricing(effectiveModel); err == nil {
 				resolved.BasePricing = pricing
 			}
 		} else if billingMode != BillingModeToken {
@@ -420,9 +483,9 @@ func ResolveLegacySalesPricingContext(
 	var resolved *ResolvedPricing
 	if billingMode == BillingModeToken {
 		if resolver != nil {
-			resolved = resolver.Resolve(ctx, PricingInput{Model: effectiveModel, GroupID: groupID})
+			resolved = resolver.Resolve(ctx, PricingInput{Model: effectiveModel, GroupID: groupID, RequestStartedAt: pricingAt})
 		} else if billingService != nil {
-			pricing, err := billingService.GetModelPricing(effectiveModel)
+			pricing, err := getBasePricing(effectiveModel)
 			if err == nil {
 				resolved = &ResolvedPricing{Mode: BillingModeToken, BasePricing: pricing, Source: "system"}
 			}
@@ -431,7 +494,7 @@ func ResolveLegacySalesPricingContext(
 			resolved = &ResolvedPricing{Mode: BillingModeToken, Source: "system"}
 		}
 	} else if resolver != nil {
-		candidate := resolver.Resolve(ctx, PricingInput{Model: effectiveModel, GroupID: groupID})
+		candidate := resolver.Resolve(ctx, PricingInput{Model: effectiveModel, GroupID: groupID, RequestStartedAt: pricingAt})
 		if candidate != nil && candidate.Mode == billingMode {
 			resolved = candidate
 		}
@@ -536,6 +599,7 @@ func buildSalesPricingUsageSnapshot(log *UsageLog, pricing *SalesPricingContext,
 			Output:          decimal.NewFromFloat(cost.OutputCost).StringFixed(10),
 			CacheCreation:   decimal.NewFromFloat(cost.CacheCreationCost).StringFixed(10),
 			CacheRead:       decimal.NewFromFloat(cost.CacheReadCost).StringFixed(10),
+			CacheStorage:    cacheStorageAmountSnapshot(cost.CacheStorageCost),
 			ImageOutput:     decimal.NewFromFloat(cost.ImageOutputCost).StringFixed(10),
 			ImageInput:      imageInputAmountSnapshot(cost.ImageInputCost),
 			OriginalTotal:   decimal.NewFromFloat(cost.TotalCost).StringFixed(10),
@@ -554,6 +618,14 @@ func buildSalesPricingUsageSnapshot(log *UsageLog, pricing *SalesPricingContext,
 
 // imageInputAmountSnapshot 只在有图片输入费用时写入快照，旧快照结构保持不变。
 func imageInputAmountSnapshot(cost float64) string {
+	if cost == 0 {
+		return ""
+	}
+	return decimal.NewFromFloat(cost).StringFixed(10)
+}
+
+// cacheStorageAmountSnapshot 只在有显式缓存存储费用时写入快照，非缓存请求快照结构保持不变。
+func cacheStorageAmountSnapshot(cost float64) string {
 	if cost == 0 {
 		return ""
 	}

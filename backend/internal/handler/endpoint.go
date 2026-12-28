@@ -29,6 +29,7 @@ const (
 	EndpointXSearch                    = "/x_search"
 	EndpointAlphaSearch                = "/v1/alpha/search"
 	EndpointGeminiModels               = "/v1beta/models"
+	EndpointGeminiCachedContents       = "/v1beta/cachedContents"
 	EndpointAntigravityGenerateContent = "/v1internal:streamGenerateContent"
 )
 
@@ -81,6 +82,8 @@ func NormalizeInboundEndpoint(path string) string {
 		return EndpointXSearch
 	case strings.Contains(path, EndpointGeminiModels):
 		return EndpointGeminiModels
+	case strings.Contains(path, EndpointGeminiCachedContents):
+		return EndpointGeminiCachedContents
 	default:
 		return path
 	}
@@ -146,6 +149,9 @@ func DeriveUpstreamEndpoint(inbound, rawRequestPath, platform string) string {
 		return EndpointSystemOne
 
 	case service.PlatformGemini:
+		if inbound == EndpointGeminiCachedContents {
+			return EndpointGeminiCachedContents
+		}
 		return EndpointGeminiModels
 
 	case service.PlatformAntigravity:

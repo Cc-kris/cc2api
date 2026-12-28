@@ -289,6 +289,22 @@ func (m *memInflightCache) ReserveInflightBalanceCovered(_ context.Context, _ in
 	return m.reserve(id, amount, balance, ttl, true)
 }
 
+func (m *memInflightCache) ReserveInflightBalancePending(_ context.Context, _ int64, id string, amount float64, ttl time.Duration) (float64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failRes {
+		return 0, errors.New("redis down")
+	}
+	m.gc()
+	sum := 0.0
+	for _, v := range m.res {
+		sum += v
+	}
+	m.res[id] = amount
+	m.exp[id] = time.Now().Add(ttl)
+	return sum, nil
+}
+
 func (m *memInflightCache) ReleaseInflightBalance(_ context.Context, _ int64, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -368,19 +384,28 @@ func TestInflightReservation_RenewedWhileHandlerActive(t *testing.T) {
 
 	res, err := svc.ReserveInflight(context.Background(), user, nil, nil, 0.9)
 	require.NoError(t, err)
-	time.Sleep(2500 * time.Millisecond) // > 2 × TTL
+	time.Sleep(1500 * time.Millisecond) // > TTL
 	require.Equal(t, 1, cache.count(), "renewal keeps the reservation alive past its TTL")
-	require.Greater(t, cache.renews.Load(), int32(3))
+	require.Greater(t, cache.renews.Load(), int32(2))
 	_, err = svc.ReserveInflight(context.Background(), user, nil, nil, 0.9)
 	require.ErrorIs(t, err, ErrInsufficientBalance)
 
+	// P1-R5-02: HandlerDone 后仍有异步任务持有引用，续期协程须继续保活直到最后一个引用归还。
 	done := res.Acquire()
 	res.HandlerDone()
-	renewsAtStop := cache.renews.Load()
-	time.Sleep(1200 * time.Millisecond)
-	require.Equal(t, renewsAtStop, cache.renews.Load(), "no renewal after handler end")
-	require.Equal(t, 0, cache.count(), "post-handler hold is bounded by TTL")
+	renewsAtHandlerDone := cache.renews.Load()
+	time.Sleep(1400 * time.Millisecond) // > 初始 TTL（1s），验证 Handler 返回后仍持续续期不提前过期
+	require.Greater(t, cache.renews.Load(), renewsAtHandlerDone, "async task ref keeps renewal active past HandlerDone")
+	require.Equal(t, 1, cache.count(), "reservation must not expire while async compensation still holds ref")
+	_, err = svc.ReserveInflight(context.Background(), user, nil, nil, 0.9)
+	require.ErrorIs(t, err, ErrInsufficientBalance, "concurrent request must still observe held reservation past initial TTL")
+
+	// 最后一个引用归还后立即停止续期并释放预占。
 	done()
+	require.Equal(t, 0, cache.count(), "reservation released once last ref returns")
+	renewsAfterFinalRelease := cache.renews.Load()
+	time.Sleep(500 * time.Millisecond)
+	require.Equal(t, renewsAfterFinalRelease, cache.renews.Load(), "renewal stops once last ref returns")
 }
 
 func TestSyncBalanceCacheAfterDeduction_SynchronousWhenInflightEnabled(t *testing.T) {
@@ -438,7 +463,7 @@ func TestInflightReservation_MaxReservationCapsEstimateNotFixedCharge(t *testing
 	require.InDelta(t, 0.5, res.Amount(), 1e-12, "estimate capped by max_reservation_usd")
 	res.HandlerDone()
 
-	res, err = svc.ReserveFixedCharge(ctx, &User{ID: 1}, nil, nil, 3)
+	res, err = svc.ReserveFixedCharge(ctx, &User{ID: 1}, nil, nil, nil, 3)
 	require.NoError(t, err)
 	require.InDelta(t, 3, res.Amount(), 1e-12, "fixed charge is exact and not capped")
 	res.HandlerDone()
