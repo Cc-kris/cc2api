@@ -201,6 +201,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useAdminSettingsStore, useAppStore, useAuthStore, useOnboardingStore } from '@/stores'
 import VersionBadge from '@/components/common/VersionBadge.vue'
+import Icon from '@/components/icons/Icon.vue'
 import { canAccessAdminPath, hasScopedAdminAccess, isPlatformOwnerRole, normalizeAdminViewerRole } from '@/utils/adminAccess'
 import { sanitizeSvg } from '@/utils/sanitize'
 import { sanitizeSiteLogo } from '@/utils/sanitizeSiteLogo'
@@ -492,6 +493,10 @@ const TicketIcon = {
     )
 }
 
+const MCPIcon = {
+  render: () => h(Icon, { name: 'mcp' })
+}
+
 const CogIcon = {
   render: () =>
     h(
@@ -682,6 +687,7 @@ const purchaseNavLabel = () => {
 const flagModelSquare = makeSidebarFlag(FeatureFlags.modelSquare)
 const flagAffiliate = makeSidebarFlag(FeatureFlags.affiliate)
 const flagRiskControl = makeSidebarFlag(FeatureFlags.riskControl)
+const flagMCP = makeSidebarFlag(FeatureFlags.mcp)
 const flagOpsMonitoring = () => adminSettingsStore.opsMonitoringEnabled
 const flagAdminChannelMonitor = () => adminSettingsStore.channelMonitorEnabled
 const flagAdminPayment = () => adminSettingsStore.paymentEnabled
@@ -706,6 +712,7 @@ function buildSelfNavItems(withDashboard: boolean): NavItem[] {
     { path: '/redeem', label: t('nav.redeem'), icon: GiftIcon, hideInSimpleMode: true },
     { path: '/affiliate', label: t('nav.affiliate'), icon: UsersIcon, hideInSimpleMode: true, featureFlag: flagAffiliate },
     { path: '/profile', label: t('nav.profile'), icon: UserIcon },
+    { path: '/settings/mcp', label: t('mcp.title'), icon: MCPIcon, featureFlag: flagMCP },
     ...customMenuItemsForUser.value.map((item): NavItem => ({
       path: resolveCustomMenuPath(item),
       label: item.label,
@@ -827,6 +834,9 @@ const adminNavItems = computed((): NavItem[] => {
   if (authStore.isSimpleMode) {
     const filtered = visible.filter(item => !item.hideInSimpleMode)
     filtered.push({ path: '/keys', label: t('nav.apiKeys'), icon: KeyIcon })
+    if (flagMCP()) {
+      filtered.push({ path: '/settings/mcp', label: t('mcp.title'), icon: MCPIcon })
+    }
     if (settingsItem) {
       filtered.push(settingsItem)
     }

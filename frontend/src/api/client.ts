@@ -17,6 +17,13 @@ import {
 
 export { buildApiUrl, getAPIBaseURL }
 
+declare module 'axios' {
+  interface AxiosRequestConfig {
+    skipAuthRefreshRetry?: boolean
+    skipTimezone?: boolean
+  }
+}
+
 // ==================== Axios Instance Configuration ====================
 
 const API_BASE_URL = getAPIBaseURL()
@@ -52,6 +59,16 @@ const isGroupUsageSummaryRequest = (config: InternalAxiosRequestConfig): boolean
   }
 }
 
+const isMCPUserRequest = (config: InternalAxiosRequestConfig): boolean => {
+  try {
+    const url = new URL(apiClient.getUri({ ...config, params: null }), document.baseURI)
+    const apiOrigin = new URL(API_BASE_URL, document.baseURI).origin
+    return url.origin === apiOrigin && url.pathname.startsWith('/api/v1/user/mcp/')
+  } catch {
+    return false
+  }
+}
+
 apiClient.interceptors.request.use(
   (config: InternalAxiosRequestConfig) => {
     // Attach token from localStorage
@@ -66,7 +83,12 @@ apiClient.interceptors.request.use(
     }
 
     // Other GET endpoints may use the browser timezone for default date ranges.
-    if (config.method === 'get' && !isGroupUsageSummaryRequest(config)) {
+    if (
+      config.method === 'get' &&
+      !config.skipTimezone &&
+      !isGroupUsageSummaryRequest(config) &&
+      !isMCPUserRequest(config)
+    ) {
       if (!config.params) {
         config.params = {}
       }
@@ -193,12 +215,22 @@ apiClient.interceptors.response.use(
       // 401: Try to refresh the token if we have a refresh token
       // This handles TOKEN_EXPIRED, INVALID_TOKEN, TOKEN_REVOKED, etc.
       if (status === 401 && !originalRequest._retry) {
+        if (originalRequest.signal?.aborted) {
+          return Promise.reject(new axios.CanceledError('Request aborted before auth refresh'))
+        }
         const refreshToken = localStorage.getItem('refresh_token')
         const isAuthEndpoint =
           url.includes('/auth/login') || url.includes('/auth/register') || url.includes('/auth/refresh')
 
         // If we have a refresh token and this is not an auth endpoint, try to refresh
         if (refreshToken && !isAuthEndpoint) {
+          if (originalRequest.skipAuthRefreshRetry) {
+            return Promise.reject({
+              status,
+              code: apiData.code || 'AUTH_REFRESH_REQUIRED',
+              message: apiData.message || apiData.detail || error.message,
+            })
+          }
           const refreshSessionUser = localStorage.getItem('auth_user')
           originalRequest._retry = true
 
@@ -210,6 +242,10 @@ apiClient.interceptors.response.use(
                 ? authHeader.slice('Bearer '.length)
                 : null
             const tokens = await refreshAuthTokens({ failedAccessToken })
+
+            if (originalRequest.signal?.aborted) {
+              return Promise.reject(new axios.CanceledError('Request aborted during auth refresh'))
+            }
 
             // Retry the original request with the refreshed token
             if (originalRequest.headers) {

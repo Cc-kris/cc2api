@@ -312,6 +312,7 @@ export const useAppStore = defineStore('app', () => {
       compact_home_enabled: config.compact_home_enabled === true,
       allow_user_view_error_requests: config.allow_user_view_error_requests === true,
       usage_ip_geo_enabled: config.usage_ip_geo_enabled === true,
+      mcp_enabled: config.mcp_enabled === true,
     }
     if (typeof window !== 'undefined') {
       window.__APP_CONFIG__ = { ...hydrated }
@@ -383,6 +384,7 @@ export const useAppStore = defineStore('app', () => {
         github_oauth_enabled: false,
         google_oauth_enabled: false,
         backend_mode_enabled: false,
+        mcp_enabled: false,
         passkey_enabled: false,
         version: siteVersion.value,
         balance_low_notify_enabled: false,
