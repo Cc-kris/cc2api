@@ -1663,6 +1663,13 @@ export default {
       }
     },
     "groups": {
+      "platforms": {
+        "minimax": "MiniMax",
+        "command_code": "Command Code",
+        "cline": "Cline",
+        "typesafe": "TypeSafe / Jev",
+        "opencode_go": "OpenCode"
+      },
       "audioPricing": {
         "title": "Тарифы аудио Grok Voice",
         "description": "Настройте необязательные базовые цены для конечных точек Grok Voice. Оставьте пустым для значений по умолчанию; введите 0 для бесплатного использования.",
@@ -1748,7 +1755,31 @@ export default {
         "debounceMustBeLess": "Тихий период должен быть строго меньше максимального интервала ожидания.",
         "settingsSaved": "Настройки обновления OpenCode Go сохранены",
         "settingsLoadFailed": "Не удалось загрузить настройки обновления OpenCode Go",
-        "settingsSaveFailed": "Не удалось сохранить настройки обновления OpenCode Go"
+        "settingsSaveFailed": "Не удалось сохранить настройки обновления OpenCode Go",
+        "settingsOpenButton": "Настроить обновление"
+      },
+      "deepseekResponsesEndpointRequired": "Фиксированный режим Responses для DeepSeek требует явного базового URL конечной точки Responses.",
+      "protocolRules": {
+        "title": "Правила маршрутизации протоколов по моделям",
+        "defaultHint": "Используются встроенные правила профиля провайдера. Настраивайте только при необходимости.",
+        "customHint": "Пользовательские правила проверяются сверху вниз; срабатывает первое совпадение.",
+        "customize": "Настроить правила",
+        "add": "Добавить правило",
+        "restoreDefaults": "Сбросить к стандартным",
+        "noDefaultRules": "Для этого режима нет встроенных правил протокола.",
+        "emptyCustom": "Пользовательские правила не заданы. Несовпадающие модели используют Chat Completions.",
+        "patternPlaceholder": "Шаблон модели (например, claude-* или gpt-*)",
+        "moveUp": "Выше",
+        "moveDown": "Ниже",
+        "additionalProtocols": "Также поддерживает",
+        "errors": {
+          "tooManyRules": "Поддерживается не более 64 правил протокола.",
+          "patternRequired": "Необходимо указать шаблон.",
+          "patternTooLong": "Длина шаблона не должна превышать 128 символов.",
+          "patternWhitespace": "Шаблон не должен содержать пробелы или табуляцию.",
+          "patternInvalidWildcard": "Шаблон может содержать не более одного символа * в конце.",
+          "protocolInvalid": "Протокол должен быть chat_completions, anthropic или responses."
+        }
       },
       "multiProtocol": {
         "protocolMode": "Режим протокола",

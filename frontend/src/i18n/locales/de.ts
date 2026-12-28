@@ -1663,6 +1663,13 @@ export default {
       }
     },
     "groups": {
+      "platforms": {
+        "minimax": "MiniMax",
+        "command_code": "Command Code",
+        "cline": "Cline",
+        "typesafe": "TypeSafe / Jev",
+        "opencode_go": "OpenCode"
+      },
       "audioPricing": {
         "title": "Grok Voice-Audiopreise",
         "description": "Optionale Basispreise für Grok Voice-Endpunkte festlegen. Leer lassen für Standardpreise; 0 für kostenlos eingeben.",
@@ -1748,7 +1755,31 @@ export default {
         "debounceMustBeLess": "Die Ruhezeit muss strikt kleiner als das maximale Warteintervall sein.",
         "settingsSaved": "OpenCode Go-Aktualisierungseinstellungen gespeichert",
         "settingsLoadFailed": "OpenCode Go-Aktualisierungseinstellungen konnten nicht geladen werden",
-        "settingsSaveFailed": "OpenCode Go-Aktualisierungseinstellungen konnten nicht gespeichert werden"
+        "settingsSaveFailed": "OpenCode Go-Aktualisierungseinstellungen konnten nicht gespeichert werden",
+        "settingsOpenButton": "Aktualisierung konfigurieren"
+      },
+      "deepseekResponsesEndpointRequired": "Im festen Responses-Modus für DeepSeek ist eine explizite Basis-URL des Responses-Endpunkts erforderlich.",
+      "protocolRules": {
+        "title": "Modell-Protokollroutingregeln",
+        "defaultHint": "Es werden die integrierten Anbieterprofilregeln verwendet. Nur bei Bedarf pro Modell überschreiben.",
+        "customHint": "Benutzerdefinierte Regeln werden von oben nach unten ausgewertet; das erste passende Muster gewinnt.",
+        "customize": "Regeln anpassen",
+        "add": "Regel hinzufügen",
+        "restoreDefaults": "Standard wiederherstellen",
+        "noDefaultRules": "Keine integrierten Protokollregeln für diesen Modus.",
+        "emptyCustom": "Keine benutzerdefinierten Regeln. Nicht passende Modelle nutzen Chat Completions.",
+        "patternPlaceholder": "Modellmuster (z. B. claude-* oder gpt-*)",
+        "moveUp": "Nach oben",
+        "moveDown": "Nach unten",
+        "additionalProtocols": "Akzeptiert auch",
+        "errors": {
+          "tooManyRules": "Es werden höchstens 64 Protokollregeln unterstützt.",
+          "patternRequired": "Ein Muster ist erforderlich.",
+          "patternTooLong": "Das Muster darf höchstens 128 Zeichen lang sein.",
+          "patternWhitespace": "Das Muster darf keine Leerzeichen oder Tabulatoren enthalten.",
+          "patternInvalidWildcard": "Das Muster darf höchstens einen abschließenden *-Platzhalter enthalten.",
+          "protocolInvalid": "Protokoll muss chat_completions, anthropic oder responses sein."
+        }
       },
       "multiProtocol": {
         "protocolMode": "Protokollmodus",

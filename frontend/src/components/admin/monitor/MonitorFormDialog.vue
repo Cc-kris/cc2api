@@ -651,14 +651,12 @@ function selectProvider(provider: Provider) {
     selectMode('active')
     clearQuotaPlaceholder()
   }
+  if (clearGrokEndpoint) form.endpoint = ''
+  if (clearDefaultModel) form.primary_model = ''
   if (provider === PROVIDER_GROK) {
     if (!form.endpoint.trim()) form.endpoint = DEFAULT_GROK_ENDPOINT
     if (!form.primary_model.trim()) form.primary_model = DEFAULT_GROK_MODEL
-    return
-  }
-  if (clearGrokEndpoint) form.endpoint = ''
-  if (clearDefaultModel) form.primary_model = ''
-  if (provider === PROVIDER_MINIMAX && !form.primary_model.trim()) {
+  } else if (provider === PROVIDER_MINIMAX && !form.primary_model.trim()) {
     form.primary_model = DEFAULT_MINIMAX_MODEL
   } else if (provider === PROVIDER_OPENCODE_GO && !form.primary_model.trim()) {
     form.primary_model = DEFAULT_OPENCODE_GO_MODEL

@@ -1,6 +1,11 @@
 <template>
   <div ref="rootRef" v-if="showUsageWindows" :aria-busy="loading || activeQueryLoading">
-    <OpenCodeGoUsageCell v-if="showOpenCodeGoUsage" :account="account" @account-updated="emit('account-updated', $event)" />
+    <OpenCodeGoUsageCell
+      v-if="showOpenCodeGoUsage"
+      :account="account"
+      :can-manage="canManageOpenCodeGo"
+      @account-updated="emit('account-updated', $event)"
+    />
     <OllamaCloudUsageCell v-else-if="showOllamaCloudUsage" :usage="usageInfo" :loading="loading" :error="error" />
     <!-- Anthropic OAuth and Setup Token accounts: fetch real usage data -->
     <template
@@ -713,11 +718,13 @@ const props = withDefaults(
     todayStatsLoading?: boolean
     manualRefreshToken?: number
     desktopBatch?: AccountUsageBatch
+    canManageOpenCodeGo?: boolean
   }>(),
   {
     todayStats: null,
     todayStatsLoading: false,
-    manualRefreshToken: 0
+    manualRefreshToken: 0,
+    canManageOpenCodeGo: false
   }
 )
 

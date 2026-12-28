@@ -673,6 +673,11 @@ export type CompositeRouteTargetPlatform =
   | 'kimi'
   | 'zhipu'
   | 'deepseek'
+  | 'minimax'
+  | 'command_code'
+  | 'cline'
+  | 'typesafe'
+  | 'opencode_go'
 
 /** Public fields returned by the composite route registry. */
 export interface CompositeModelRoute {

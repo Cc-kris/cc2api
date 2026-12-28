@@ -1663,6 +1663,13 @@ export default {
       }
     },
     "groups": {
+      "platforms": {
+        "minimax": "MiniMax",
+        "command_code": "Command Code",
+        "cline": "Cline",
+        "typesafe": "TypeSafe / Jev",
+        "opencode_go": "OpenCode"
+      },
       "audioPricing": {
         "title": "Tarification audio Grok Voice",
         "description": "Configurez les prix de base facultatifs pour les points de terminaison Grok Voice. Laissez vide pour utiliser les valeurs par défaut ; saisissez 0 pour la gratuité.",
@@ -1748,7 +1755,31 @@ export default {
         "debounceMustBeLess": "La période de calme doit être strictement inférieure à l'intervalle d'attente maximal.",
         "settingsSaved": "Paramètres d'actualisation OpenCode Go enregistrés",
         "settingsLoadFailed": "Échec du chargement des paramètres d'actualisation OpenCode Go",
-        "settingsSaveFailed": "Échec de l'enregistrement des paramètres d'actualisation OpenCode Go"
+        "settingsSaveFailed": "Échec de l'enregistrement des paramètres d'actualisation OpenCode Go",
+        "settingsOpenButton": "Configurer l'actualisation"
+      },
+      "deepseekResponsesEndpointRequired": "Le mode Responses fixe sur DeepSeek requiert une URL de base de point de terminaison Responses explicite.",
+      "protocolRules": {
+        "title": "Règles de routage de protocole par modèle",
+        "defaultHint": "Utilisation des règles intégrées du profil fournisseur. Personnalisez uniquement si nécessaire.",
+        "customHint": "Les règles personnalisées sont évaluées de haut en bas ; le premier motif correspondant s'applique.",
+        "customize": "Personnaliser les règles",
+        "add": "Ajouter une règle",
+        "restoreDefaults": "Rétablir les défauts",
+        "noDefaultRules": "Aucune règle de protocole intégrée pour ce mode.",
+        "emptyCustom": "Aucune règle personnalisée. Les modèles non appariés basculent vers Chat Completions.",
+        "patternPlaceholder": "Motif de modèle (ex. claude-* ou gpt-*)",
+        "moveUp": "Monter",
+        "moveDown": "Descendre",
+        "additionalProtocols": "Accepte aussi",
+        "errors": {
+          "tooManyRules": "64 règles de protocole maximum sont prises en charge.",
+          "patternRequired": "Un motif est requis.",
+          "patternTooLong": "Le motif doit contenir au maximum 128 caractères.",
+          "patternWhitespace": "Le motif ne doit pas contenir d'espaces ni de tabulations.",
+          "patternInvalidWildcard": "Le motif peut utiliser au maximum un astérisque * en fin de chaîne.",
+          "protocolInvalid": "Le protocole doit être chat_completions, anthropic ou responses."
+        }
       },
       "multiProtocol": {
         "protocolMode": "Mode de protocole",

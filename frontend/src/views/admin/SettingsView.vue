@@ -4748,6 +4748,22 @@
                   </div>
                 </div>
               </fieldset>
+              <fieldset class="space-y-3 border-t border-gray-100 pt-4 dark:border-dark-700" data-testid="settings-opencode-go-usage-section">
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <legend class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.opencodeGo.settingsTitle') }}</legend>
+                    <p class="mt-0.5 text-sm text-gray-500 dark:text-gray-400">{{ t('admin.accounts.opencodeGo.settingsDescription') }}</p>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-secondary"
+                    data-testid="settings-opencode-go-usage-open"
+                    @click="showOpenCodeGoUsageSettings = true"
+                  >
+                    {{ t('admin.accounts.opencodeGo.settingsOpenButton') }}
+                  </button>
+                </div>
+              </fieldset>
             </div>
           </div>
 
@@ -8671,6 +8687,11 @@
       />
       <TotpStepUpDialog :controller="settingsStepUp" />
     </div>
+    <OpenCodeGoUsageSettingsModal
+      v-if="showOpenCodeGoUsageSettings"
+      :show="showOpenCodeGoUsageSettings"
+      @close="showOpenCodeGoUsageSettings = false"
+    />
   </AppLayout>
 </template>
 
@@ -8680,6 +8701,7 @@ import { getActivePinia } from "pinia";
 import { listQuotaPlatformIds, platformLabel } from "@/constants/platformCatalog";
 import { useI18n } from "vue-i18n";
 import { adminAPI } from "@/api";
+import OpenCodeGoUsageSettingsModal from "@/components/admin/account/OpenCodeGoUsageSettingsModal.vue";
 import { useAuthStore } from "@/stores/auth";
 import {
   appendAuthSourceDefaultsToUpdateRequest,
@@ -12015,6 +12037,7 @@ const providerSaving = ref(false);
 const providers = ref<ProviderInstance[]>([]);
 const showProviderDialog = ref(false);
 const showDeleteProviderDialog = ref(false);
+const showOpenCodeGoUsageSettings = ref(false);
 const editingProvider = ref<ProviderInstance | null>(null);
 const deletingProviderId = ref<number | null>(null);
 const providerDialogRef = ref<InstanceType<

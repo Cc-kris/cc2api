@@ -1296,6 +1296,13 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(showError).toHaveBeenCalledWith('admin.settings.scheduling.thresholdInvalid');
   });
 
+  it('exposes the OpenCode Go usage refresh settings entry inside SettingsView', async () => {
+    const wrapper = mountView(); await flushPromises();
+    const btn = wrapper.get('[data-testid="settings-opencode-go-usage-open"]');
+    expect(btn.exists()).toBe(true);
+    expect(btn.text()).toBe('admin.accounts.opencodeGo.settingsOpenButton');
+  });
+
   it("renders advanced scheduler copy as local experimental gateway policy", async () => {
     const wrapper = mountView();
 

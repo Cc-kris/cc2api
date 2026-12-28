@@ -3,10 +3,16 @@
     :show="show"
     :title="t('admin.accounts.opencodeGo.settingsTitle')"
     width="normal"
-    @close="$emit('close')"
+    @close="handleClose"
   >
     <div v-if="loading" class="py-8 text-center text-sm text-gray-500">
       {{ t('common.loading') }}
+    </div>
+    <div v-else-if="loadError" class="space-y-3 py-6 text-center" role="alert" data-testid="opencode-go-settings-load-error">
+      <p class="text-sm text-red-600 dark:text-red-400">{{ loadError }}</p>
+      <button type="button" class="btn btn-secondary btn-sm" data-testid="opencode-go-settings-retry" @click="loadSettings">
+        {{ t('common.retry') }}
+      </button>
     </div>
     <form v-else id="opencode-go-usage-settings-form" class="space-y-4" @submit.prevent="handleSave">
       <p class="text-sm text-gray-600 dark:text-gray-400">
@@ -72,7 +78,7 @@
 
     <template #footer>
       <div class="flex justify-end gap-3">
-        <button type="button" class="btn btn-secondary" @click="$emit('close')">
+        <button type="button" class="btn btn-secondary" :disabled="saving" @click="handleClose">
           {{ t('common.cancel') }}
         </button>
         <button
@@ -80,7 +86,7 @@
           form="opencode-go-usage-settings-form"
           data-testid="opencode-go-settings-save"
           class="btn btn-primary"
-          :disabled="loading || saving"
+          :disabled="loading || saving || !loadedSuccessfully"
         >
           {{ saving ? t('common.submitting') : t('common.save') }}
         </button>
@@ -90,7 +96,7 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue'
+import { onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
@@ -109,21 +115,57 @@ const { t } = useI18n()
 const appStore = useAppStore()
 const loading = ref(false)
 const saving = ref(false)
+const loadedSuccessfully = ref(false)
+const loadError = ref('')
 const validationError = ref('')
 const form = reactive<OpenCodeGoUsageSettings>({ ...OPENCODE_GO_USAGE_DEFAULTS })
 
+let sessionSeq = 0
+let loadController: AbortController | null = null
+
+const cancelActiveLoad = () => {
+  loadController?.abort()
+  loadController = null
+}
+
+onBeforeUnmount(() => {
+  sessionSeq++
+  cancelActiveLoad()
+})
+
+const handleClose = () => {
+  if (saving.value) return
+  sessionSeq++
+  cancelActiveLoad()
+  emit('close')
+}
+
 const loadSettings = async () => {
+  cancelActiveLoad()
+  const currentSession = ++sessionSeq
+  const controller = new AbortController()
+  loadController = controller
   loading.value = true
+  loadedSuccessfully.value = false
+  loadError.value = ''
   validationError.value = ''
   try {
-    const settings = await adminAPI.accounts.getOpenCodeGoUsageSettings()
+    const settings = await adminAPI.accounts.getOpenCodeGoUsageSettings(controller.signal)
+    if (currentSession !== sessionSeq || controller.signal.aborted || !props.show) return
     form.enabled = Boolean(settings.enabled)
     form.interval_minutes = settings.interval_minutes
     form.debounce_minutes = settings.debounce_minutes
+    loadedSuccessfully.value = true
   } catch (err) {
-    appStore.showError(extractApiErrorMessage(err, t('admin.accounts.opencodeGo.settingsLoadFailed')))
+    if (currentSession !== sessionSeq || controller.signal.aborted || !props.show) return
+    const msg = extractApiErrorMessage(err, t('admin.accounts.opencodeGo.settingsLoadFailed'))
+    loadError.value = msg
+    appStore.showError(msg)
   } finally {
-    loading.value = false
+    if (currentSession === sessionSeq) {
+      loading.value = false
+      loadController = null
+    }
   }
 }
 
@@ -132,19 +174,25 @@ watch(
   (show) => {
     if (show) {
       void loadSettings()
+    } else {
+      sessionSeq++
+      cancelActiveLoad()
+      loading.value = false
+      saving.value = false
     }
   },
   { immediate: true },
 )
 
 const handleSave = async () => {
-  if (saving.value) return
+  if (saving.value || !loadedSuccessfully.value) return
   validationError.value = ''
   const errorKey = validateOpenCodeGoUsageSettings(form)
   if (errorKey) {
     validationError.value = t(`admin.accounts.opencodeGo.${errorKey}`)
     return
   }
+  const currentSession = sessionSeq
   saving.value = true
   try {
     const saved = await adminAPI.accounts.updateOpenCodeGoUsageSettings({
@@ -152,6 +200,7 @@ const handleSave = async () => {
       interval_minutes: form.interval_minutes,
       debounce_minutes: form.debounce_minutes,
     })
+    if (currentSession !== sessionSeq) return
     form.enabled = Boolean(saved.enabled)
     form.interval_minutes = saved.interval_minutes
     form.debounce_minutes = saved.debounce_minutes
@@ -159,9 +208,12 @@ const handleSave = async () => {
     emit('saved', saved)
     emit('close')
   } catch (err) {
+    if (currentSession !== sessionSeq) return
     validationError.value = extractApiErrorMessage(err, t('admin.accounts.opencodeGo.settingsSaveFailed'))
   } finally {
-    saving.value = false
+    if (currentSession === sessionSeq) {
+      saving.value = false
+    }
   }
 }
 </script>

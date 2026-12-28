@@ -28,7 +28,7 @@
       v-for="window in windows"
       :key="window.id"
       :data-testid="`quota-window-${window.id}`"
-      :label="window.id === 'monthly' ? '1m' : t(window.id === '5h' ? 'channelStatus.quota.windows.5h' : 'channelStatus.quota.windows.week')"
+      :label="window.id === 'monthly' ? (platform === 'cline' ? '30d' : '1m') : t(window.id === '5h' ? 'channelStatus.quota.windows.5h' : 'channelStatus.quota.windows.week')"
       :utilization="window.utilization"
       :resets-at="window.resetsAt"
       :color="window.id === '5h' ? 'indigo' : window.id === 'weekly' ? 'purple' : 'emerald'"
@@ -76,6 +76,7 @@ import UsageProgressBar from '@/components/account/UsageProgressBar.vue'
 
 const props = defineProps<{
   accountId: number
+  platform?: string
   snapshot?: CNProviderQuotaSnapshot | null
 }>()
 

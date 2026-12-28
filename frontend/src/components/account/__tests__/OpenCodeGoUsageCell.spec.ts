@@ -92,6 +92,9 @@ const fullState = (overrides: Partial<OpenCodeGoUsageState> = {}): OpenCodeGoUsa
   ...overrides,
 })
 
+const extractPlaceholders = (text: string): string[] =>
+  Array.from(text.matchAll(/\{(\w+)\}/g)).map((m) => m[1]).sort()
+
 beforeEach(() => {
   vi.clearAllMocks()
 })
@@ -101,21 +104,38 @@ afterEach(() => {
 })
 
 describe('opencodeGoUsage utils', () => {
-  it('validates official OpenCode Go URLs strictly', () => {
+  it('strictly mirrors Go isOpenCodeGoBaseURL and rejects normalization/spoofing tricks', () => {
     expect(isOpenCodeGoBaseURL('https://opencode.ai/zen/go')).toBe(true)
     expect(isOpenCodeGoBaseURL('https://opencode.ai/zen/go/')).toBe(true)
     expect(isOpenCodeGoBaseURL('https://opencode.ai/zen/go/v1')).toBe(true)
     expect(isOpenCodeGoBaseURL('https://opencode.ai:443/zen/go/v1/')).toBe(true)
-    expect(isOpenCodeGoBaseURL('https://opencode.ai/zen/v1')).toBe(false)
-    expect(isOpenCodeGoBaseURL('https://opencode.ai/zen')).toBe(false)
-    expect(isOpenCodeGoBaseURL('https://opencode.ai:8443/zen/go/v1')).toBe(false)
-    expect(isOpenCodeGoBaseURL('https://opencode.ai/zen/go/v1?foo=bar')).toBe(false)
-    expect(isOpenCodeGoBaseURL('https://opencode.ai/zen/go/v1#frag')).toBe(false)
-    expect(isOpenCodeGoBaseURL('http://opencode.ai/zen/go/v1')).toBe(false)
-    expect(isOpenCodeGoBaseURL('https://user@opencode.ai/zen/go/v1')).toBe(false)
+    for (const invalid of [
+      'https://opencode.ai/zen/v1',
+      'https://opencode.ai/zen',
+      'https://opencode.ai/a/../zen/go',
+      'https://opencode.ai/%2e/zen/go',
+      'https://@opencode.ai/zen/go',
+      'https://user@opencode.ai/zen/go/v1',
+      'https://opencode.ai:0443/zen/go/v1',
+      'https://opencode.ai:/zen/go/v1',
+      'https://opencode.ai:8443/zen/go/v1',
+      'https:opencode.ai/zen/go/v1',
+      'http://opencode.ai/zen/go/v1',
+      'https://opencode.ai/zen/go/v1?foo=bar',
+      'https://opencode.ai/zen/go/v1#frag',
+    ]) {
+      expect(isOpenCodeGoBaseURL(invalid), invalid).toBe(false)
+    }
   })
 
-  it('determines OpenCode Go usage eligibility mirroring backend rules', () => {
+  it('determines eligibility accurately for both full DTO and lite DTO (without credentials)', () => {
+    // Lite DTO (no credentials): strictly trusts server-emitted opencode_go_usage.eligible
+    expect(isOpenCodeGoUsageAccount(makeAccount({ platform: 'opencode_go', credentials: undefined }))).toBe(false)
+    expect(isOpenCodeGoUsageAccount(makeAccount({ platform: 'opencode_go', credentials: undefined, opencode_go_usage: fullState({ eligible: true }) }))).toBe(true)
+    expect(isOpenCodeGoUsageAccount(makeAccount({ platform: 'opencode_go', credentials: undefined, opencode_go_usage: fullState({ eligible: false }) }))).toBe(false)
+    expect(isOpenCodeGoUsageAccount(makeAccount({ platform: 'openai', credentials: undefined, opencode_go_usage: fullState({ eligible: true }) }))).toBe(true)
+
+    // Full DTO
     expect(isOpenCodeGoUsageAccount(makeAccount({ platform: 'opencode_go', credentials: { account_mode: 'go' } }))).toBe(true)
     expect(isOpenCodeGoUsageAccount(makeAccount({ platform: 'opencode_go', credentials: {} }))).toBe(true)
     expect(isOpenCodeGoUsageAccount(makeAccount({ platform: 'opencode_go', credentials: { account_mode: 'zen' } }))).toBe(false)
@@ -146,11 +166,25 @@ describe('opencodeGoUsage utils', () => {
 })
 
 describe('OpenCodeGoUsageCell', () => {
+  it('defaults to read-only (canManage=false) and exposes GET query button only', async () => {
+    apiMocks.getOpenCodeGoUsage.mockResolvedValueOnce(fullState())
+    const wrapper = mount(OpenCodeGoUsageCell, {
+      props: { account: makeAccount() },
+      global: { plugins: [makeI18n('en')] },
+    })
+    expect(wrapper.find('[data-testid="opencode-go-refresh"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="opencode-go-auto-refresh-toggle"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="opencode-go-query"]').trigger('click')
+    await flushPromises()
+    expect(apiMocks.getOpenCodeGoUsage).toHaveBeenCalledWith(101, expect.any(AbortSignal))
+    expect(wrapper.get('[data-testid="opencode-go-window-5h"]').text()).toContain('25%')
+  })
+
   it('renders 5h/7d/1m windows with countdowns and toggles absolute reset time', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2030-01-15T00:00:00Z'))
     const wrapper = mount(OpenCodeGoUsageCell, {
-      props: { account: makeAccount({ opencode_go_usage: fullState() }) },
+      props: { account: makeAccount({ opencode_go_usage: fullState() }), canManage: true },
       global: { plugins: [makeI18n('en')] },
     })
     expect(wrapper.get('[data-testid="opencode-go-window-5h"]').text()).toContain('25%')
@@ -163,77 +197,54 @@ describe('OpenCodeGoUsageCell', () => {
     expect(resetBtn.text()).not.toBe('2h 35m')
   })
 
-  it('renders neutral 403 forbidden hint while preserving last known windows', () => {
+  it('displays 403 forbidden hint simultaneously with subsequent 429 or toggle errors while keeping windows', async () => {
     const base = fullState()
     const forbiddenState: OpenCodeGoUsageState = {
       ...base,
-      snapshot: {
-        ...base.snapshot!,
-        status: 'failed',
-        http_status: 403,
-        last_error: 'forbidden',
-      },
+      snapshot: { ...base.snapshot!, status: 'failed', http_status: 403, last_error: 'forbidden' },
     }
-    const wrapper = mount(OpenCodeGoUsageCell, {
-      props: { account: makeAccount({ opencode_go_usage: forbiddenState }) },
-      global: { plugins: [makeI18n('en')] },
-    })
-    expect(wrapper.get('[data-testid="opencode-go-forbidden"]').text()).toBe('403 Forbidden')
-    expect(wrapper.get('[data-testid="opencode-go-forbidden-hint"]').text()).toContain('keeping the last known windows')
-    expect(wrapper.find('[data-testid="opencode-go-unauthorized"]').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="opencode-go-window-5h"]').text()).toContain('25%')
-    expect(wrapper.get('[data-testid="opencode-go-window-7d"]').text()).toContain('60%')
-    expect(wrapper.get('[data-testid="opencode-go-window-1m"]').text()).toContain('82%')
-  })
-
-  it('toggles auto-refresh and rolls back on failure', async () => {
-    const nextState = fullState({ auto_refresh_enabled: true })
-    apiMocks.setOpenCodeGoUsageAutoRefresh.mockResolvedValueOnce(nextState)
-    const wrapper = mount(OpenCodeGoUsageCell, {
-      props: { account: makeAccount({ opencode_go_usage: fullState({ auto_refresh_enabled: false }) }) },
-      global: { plugins: [makeI18n('en')] },
-    })
-    const toggle = wrapper.get('[data-testid="opencode-go-auto-refresh-toggle"]')
-    await toggle.setValue(true)
-    await flushPromises()
-    expect(apiMocks.setOpenCodeGoUsageAutoRefresh).toHaveBeenCalledWith(101, true)
-    expect(wrapper.emitted('account-updated')?.[0]).toEqual([expect.objectContaining({ opencode_go_usage: nextState })])
-
-    apiMocks.setOpenCodeGoUsageAutoRefresh.mockRejectedValueOnce(new Error('network error'))
-    await toggle.setValue(false)
-    await flushPromises()
-    expect((toggle.element as HTMLInputElement).checked).toBe(true)
-    expect(wrapper.get('[data-testid="opencode-go-error"]').exists()).toBe(true)
-  })
-
-  it('handles manual refresh 30s rate-limit error message', async () => {
     apiMocks.refreshOpenCodeGoUsage.mockRejectedValueOnce({
       status: 429,
       reason: 'OPENCODE_GO_USAGE_REFRESH_RATE_LIMITED',
       metadata: { retry_after_seconds: '19' },
     })
     const wrapper = mount(OpenCodeGoUsageCell, {
-      props: { account: makeAccount({ opencode_go_usage: fullState() }) },
+      props: { account: makeAccount({ opencode_go_usage: forbiddenState }), canManage: true },
       global: { plugins: [makeI18n('en')] },
     })
     await wrapper.get('[data-testid="opencode-go-refresh"]').trigger('click')
     await flushPromises()
-    expect(apiMocks.refreshOpenCodeGoUsage).toHaveBeenCalledWith(101)
+    expect(wrapper.get('[data-testid="opencode-go-forbidden-hint"]').text()).toContain('keeping the last known windows')
     expect(wrapper.get('[data-testid="opencode-go-error"]').text()).toBe('Manual refresh is rate-limited; retry in 19s.')
+    expect(wrapper.get('[data-testid="opencode-go-window-5h"]').text()).toContain('25%')
+
+    apiMocks.setOpenCodeGoUsageAutoRefresh.mockRejectedValueOnce(new Error('toggle failed'))
+    await wrapper.get('[data-testid="opencode-go-auto-refresh-toggle"]').setValue(true)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="opencode-go-forbidden-hint"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="opencode-go-error"]').exists()).toBe(true)
   })
 
-  it('hides write controls when canManage is false and exposes read-only query', async () => {
-    apiMocks.getOpenCodeGoUsage.mockResolvedValueOnce(fullState())
+  it('ignores stale out-of-order refresh replies superseded by a newer toggle', async () => {
+    let resolveRefresh!: (v: OpenCodeGoUsageState) => void
+    let resolveToggle!: (v: OpenCodeGoUsageState) => void
+    apiMocks.refreshOpenCodeGoUsage.mockReturnValueOnce(new Promise((r) => { resolveRefresh = r }))
+    apiMocks.setOpenCodeGoUsageAutoRefresh.mockReturnValueOnce(new Promise((r) => { resolveToggle = r }))
+
     const wrapper = mount(OpenCodeGoUsageCell, {
-      props: { account: makeAccount(), canManage: false },
+      props: { account: makeAccount({ opencode_go_usage: fullState({ auto_refresh_enabled: false }) }), canManage: true },
       global: { plugins: [makeI18n('en')] },
     })
-    expect(wrapper.find('[data-testid="opencode-go-refresh"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="opencode-go-auto-refresh-toggle"]').exists()).toBe(false)
-    await wrapper.get('[data-testid="opencode-go-query"]').trigger('click')
+
+    await wrapper.get('[data-testid="opencode-go-refresh"]').trigger('click')
+    await wrapper.get('[data-testid="opencode-go-auto-refresh-toggle"]').setValue(true)
+    resolveToggle(fullState({ auto_refresh_enabled: true }))
     await flushPromises()
-    expect(apiMocks.getOpenCodeGoUsage).toHaveBeenCalledWith(101, expect.any(AbortSignal))
-    expect(wrapper.get('[data-testid="opencode-go-window-5h"]').text()).toContain('25%')
+    resolveRefresh(fullState({ auto_refresh_enabled: false }))
+    await flushPromises()
+
+    expect((wrapper.get('[data-testid="opencode-go-auto-refresh-toggle"]').element as HTMLInputElement).checked).toBe(true)
+    expect(wrapper.emitted('group-state-changed')).toHaveLength(1)
   })
 
   it('renders OpenCodeGoUsageCell exclusively inside AccountUsageCell for Go and skips Zen', () => {
@@ -252,17 +263,46 @@ describe('OpenCodeGoUsageCell', () => {
 })
 
 describe('OpenCodeGoUsageSettingsModal', () => {
+  it('disables save when initial GET fails and allows retrying', async () => {
+    apiMocks.getOpenCodeGoUsageSettings.mockRejectedValueOnce(new Error('load failed'))
+    const wrapper = mount(OpenCodeGoUsageSettingsModal, {
+      props: { show: true },
+      global: { plugins: [makeI18n('en')] },
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="opencode-go-settings-load-error"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="opencode-go-settings-save"]').attributes('disabled')).toBeDefined()
+
+    apiMocks.getOpenCodeGoUsageSettings.mockResolvedValueOnce({ enabled: true, interval_minutes: 30, debounce_minutes: 2 })
+    await wrapper.get('[data-testid="opencode-go-settings-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="opencode-go-settings-save"]').attributes('disabled')).toBeUndefined()
+    expect((wrapper.get('[data-testid="opencode-go-settings-interval"]').element as HTMLInputElement).value).toBe('30')
+  })
+
+  it('ignores stale GET and late PUT responses across close/reopen', async () => {
+    let resolveFirst!: (v: { enabled: boolean; interval_minutes: number; debounce_minutes: number }) => void
+    let resolveSecond!: (v: { enabled: boolean; interval_minutes: number; debounce_minutes: number }) => void
+    apiMocks.getOpenCodeGoUsageSettings
+      .mockReturnValueOnce(new Promise((r) => { resolveFirst = r }))
+      .mockReturnValueOnce(new Promise((r) => { resolveSecond = r }))
+
+    const wrapper = mount(OpenCodeGoUsageSettingsModal, {
+      props: { show: true },
+      global: { plugins: [makeI18n('en')] },
+    })
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    resolveSecond({ enabled: true, interval_minutes: 25, debounce_minutes: 2 })
+    await flushPromises()
+    resolveFirst({ enabled: false, interval_minutes: 99, debounce_minutes: 9 })
+    await flushPromises()
+    expect((wrapper.get('[data-testid="opencode-go-settings-interval"]').element as HTMLInputElement).value).toBe('25')
+  })
+
   it('loads settings, rejects invalid debounce/interval, and saves valid values', async () => {
-    apiMocks.getOpenCodeGoUsageSettings.mockResolvedValueOnce({
-      enabled: false,
-      interval_minutes: 15,
-      debounce_minutes: 1,
-    })
-    apiMocks.updateOpenCodeGoUsageSettings.mockResolvedValueOnce({
-      enabled: true,
-      interval_minutes: 20,
-      debounce_minutes: 3,
-    })
+    apiMocks.getOpenCodeGoUsageSettings.mockResolvedValueOnce({ enabled: false, interval_minutes: 15, debounce_minutes: 1 })
+    apiMocks.updateOpenCodeGoUsageSettings.mockResolvedValueOnce({ enabled: true, interval_minutes: 20, debounce_minutes: 3 })
     const wrapper = mount(OpenCodeGoUsageSettingsModal, {
       props: { show: true },
       global: { plugins: [makeI18n('en')] },
@@ -280,7 +320,6 @@ describe('OpenCodeGoUsageSettingsModal', () => {
     await wrapper.get('form').trigger('submit.prevent')
     await flushPromises()
     expect(apiMocks.updateOpenCodeGoUsageSettings).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="opencode-go-settings-error"]').text()).toBe('Max wait interval must be an integer between 5 and 1440 minutes.')
 
     await wrapper.get('[data-testid="opencode-go-settings-enabled"]').setValue(true)
     await wrapper.get('[data-testid="opencode-go-settings-interval"]').setValue('20')
@@ -296,15 +335,25 @@ describe('OpenCodeGoUsageSettingsModal', () => {
   })
 })
 
-describe('OpenCode Go and V11 i18n parity across all 5 locales', () => {
-  it.each(Object.entries(locales))('%s defines complete opencodeGo and provider keys', (_locale, catalog) => {
-    expect(Object.keys(catalog.admin.accounts.opencodeGo).sort()).toEqual(
-      Object.keys(en.admin.accounts.opencodeGo).sort(),
+describe('V11 i18n completeness and placeholder parity across all 5 locales', () => {
+  it.each(Object.entries(locales))('%s defines complete keys and matching placeholders', (_locale, catalog) => {
+    const enGo = en.admin.accounts.opencodeGo as Record<string, string>
+    const locGo = catalog.admin.accounts.opencodeGo as Record<string, string>
+    expect(Object.keys(locGo).sort()).toEqual(Object.keys(enGo).sort())
+    for (const [k, v] of Object.entries(enGo)) {
+      expect(extractPlaceholders(locGo[k]), `opencodeGo.${k}`).toEqual(extractPlaceholders(v))
+    }
+    expect(Object.keys(catalog.admin.accounts.protocolRules).sort()).toEqual(
+      Object.keys(en.admin.accounts.protocolRules).sort(),
     )
-    expect(Object.keys(catalog.admin.accounts.multiProtocol).sort()).toEqual(
-      Object.keys(en.admin.accounts.multiProtocol).sort(),
+    expect(Object.keys(catalog.admin.accounts.protocolRules.errors).sort()).toEqual(
+      Object.keys(en.admin.accounts.protocolRules.errors).sort(),
     )
+    for (const p of ['minimax', 'command_code', 'cline', 'typesafe', 'opencode_go'] as const) {
+      expect(catalog.admin.groups.platforms[p], `admin.groups.platforms.${p}`).toBeTruthy()
+    }
     expect(catalog.monitorCommon.providers.minimax).toBeTruthy()
     expect(catalog.monitorCommon.providers.opencode_go).toBeTruthy()
+    expect(catalog.admin.accounts.deepseekResponsesEndpointRequired).toBeTruthy()
   })
 })

@@ -83,10 +83,10 @@
     <p v-if="isForbidden" role="status" class="whitespace-normal text-[11px] text-amber-700 dark:text-amber-300" data-testid="opencode-go-forbidden-hint">
       {{ t('admin.accounts.opencodeGo.forbiddenHint') }}
     </p>
-    <p v-else-if="errorMessage" role="alert" class="whitespace-normal text-[11px] text-amber-700 dark:text-amber-300" data-testid="opencode-go-error">
+    <p v-if="errorMessage" role="alert" class="whitespace-normal text-[11px] text-red-600 dark:text-red-400" data-testid="opencode-go-error">
       {{ errorMessage }}
     </p>
-    <p v-else-if="!windows.length" class="text-[11px] text-gray-400" data-testid="opencode-go-empty">
+    <p v-else-if="!isForbidden && !windows.length" class="text-[11px] text-gray-400" data-testid="opencode-go-empty">
       {{ loading ? t('admin.accounts.opencodeGo.refreshing') : t('admin.accounts.opencodeGo.noData') }}
     </p>
 
@@ -123,11 +123,12 @@ const props = withDefaults(defineProps<{
   account: Account
   canManage?: boolean
 }>(), {
-  canManage: true,
+  canManage: false,
 })
 
 const emit = defineEmits<{
   'account-updated': [account: Account]
+  'group-state-changed': [account: Account]
 }>()
 
 const { t, locale } = useI18n()
@@ -199,9 +200,12 @@ const windows = computed(() => {
   return items
 })
 
-const applyState = (state: OpenCodeGoUsageState) => {
+const applyState = (state: OpenCodeGoUsageState, notifyGroup = false) => {
+  if (state.account_id !== props.account.id) return
   localState.value = state
-  emit('account-updated', { ...props.account, opencode_go_usage: state })
+  const updatedAccount: Account = { ...props.account, opencode_go_usage: state }
+  emit('account-updated', updatedAccount)
+  if (notifyGroup) emit('group-state-changed', updatedAccount)
 }
 
 const formatActionError = (err: unknown, fallbackKey: string): string => {
@@ -224,15 +228,16 @@ const handleQuery = async () => {
   const currentController = new AbortController()
   controller = currentController
   const seq = ++requestSequence
+  const targetAccountId = props.account.id
   loading.value = true
   errorMessage.value = ''
   try {
-    const state = await adminAPI.accounts.getOpenCodeGoUsage(props.account.id, currentController.signal)
-    if (seq === requestSequence && !currentController.signal.aborted) {
+    const state = await adminAPI.accounts.getOpenCodeGoUsage(targetAccountId, currentController.signal)
+    if (seq === requestSequence && !currentController.signal.aborted && targetAccountId === props.account.id) {
       applyState(state)
     }
   } catch (err) {
-    if (seq === requestSequence && !currentController.signal.aborted) {
+    if (seq === requestSequence && !currentController.signal.aborted && targetAccountId === props.account.id) {
       errorMessage.value = formatActionError(err, 'admin.accounts.opencodeGo.queryFailed')
     }
   } finally {
@@ -245,20 +250,25 @@ const handleQuery = async () => {
 
 const handleRefresh = async () => {
   if (refreshing.value || !props.canManage) return
+  controller?.abort()
+  controller = null
   const seq = ++requestSequence
+  const targetAccountId = props.account.id
   refreshing.value = true
   errorMessage.value = ''
   try {
-    const state = await adminAPI.accounts.refreshOpenCodeGoUsage(props.account.id)
-    if (seq === requestSequence) {
-      applyState(state)
+    const state = await adminAPI.accounts.refreshOpenCodeGoUsage(targetAccountId)
+    if (seq === requestSequence && targetAccountId === props.account.id) {
+      applyState(state, true)
     }
   } catch (err) {
-    if (seq === requestSequence) {
+    if (seq === requestSequence && targetAccountId === props.account.id) {
       errorMessage.value = formatActionError(err, 'admin.accounts.opencodeGo.refreshFailed')
     }
   } finally {
     if (seq === requestSequence) {
+      refreshing.value = false
+    } else if (targetAccountId === props.account.id) {
       refreshing.value = false
     }
   }
@@ -269,16 +279,26 @@ const handleToggleAutoRefresh = async (event: Event) => {
   const input = event.target as HTMLInputElement
   const previous = autoRefreshEnabled.value
   const next = input.checked
+  controller?.abort()
+  controller = null
+  const seq = ++requestSequence
+  const targetAccountId = props.account.id
   toggling.value = true
   errorMessage.value = ''
   try {
-    const state = await adminAPI.accounts.setOpenCodeGoUsageAutoRefresh(props.account.id, next)
-    applyState(state)
+    const state = await adminAPI.accounts.setOpenCodeGoUsageAutoRefresh(targetAccountId, next)
+    if (seq === requestSequence && targetAccountId === props.account.id) {
+      applyState(state, true)
+    }
   } catch (err) {
-    input.checked = previous
-    errorMessage.value = formatActionError(err, 'admin.accounts.opencodeGo.toggleFailed')
+    if (seq === requestSequence && targetAccountId === props.account.id) {
+      input.checked = previous
+      errorMessage.value = formatActionError(err, 'admin.accounts.opencodeGo.toggleFailed')
+    }
   } finally {
-    toggling.value = false
+    if (seq === requestSequence || targetAccountId === props.account.id) {
+      toggling.value = false
+    }
   }
 }
 </script>

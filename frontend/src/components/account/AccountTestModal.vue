@@ -356,17 +356,13 @@ const loadAvailableModels = async () => {
       : models
     // Default selection by platform
     if (availableModels.value.length > 0) {
-      if (props.account.platform === 'gemini' || props.account.platform === 'openai') {
-        // OpenAI 目录保持后端 API 原序（具体 Sol 在前），不额外排序，默认选中第一项。
+      if (
+        props.account.platform === 'gemini' ||
+        props.account.platform === 'openai' ||
+        ['opencode_go', 'minimax', 'command_code', 'cline', 'typesafe', 'kimi', 'zhipu', 'deepseek'].includes(props.account.platform)
+      ) {
+        // Backend returns provider-ordered candidates with the authoritative default model first.
         selectedModelId.value = availableModels.value[0].id
-      } else if (props.account.platform === 'minimax') {
-        selectedModelId.value = availableModels.value.find((m) => m.id === 'MiniMax-M2.7')?.id || availableModels.value[0].id
-      } else if (props.account.platform === 'opencode_go') {
-        selectedModelId.value = availableModels.value.find((m) => m.id === 'glm-5.3')?.id || availableModels.value[0].id
-      } else if (props.account.platform === 'command_code' || props.account.platform === 'cline') {
-        selectedModelId.value = availableModels.value.find((m) => m.id === 'deepseek/deepseek-v4-flash')?.id || availableModels.value[0].id
-      } else if (props.account.platform === 'typesafe') {
-        selectedModelId.value = availableModels.value.find((m) => m.id === 'jev-latest')?.id || availableModels.value[0].id
       } else {
         // Try to select Sonnet as default, otherwise use first model
         const sonnetModel = availableModels.value.find((m) => m.id.includes('sonnet'))

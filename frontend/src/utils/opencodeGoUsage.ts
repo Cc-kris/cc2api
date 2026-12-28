@@ -20,40 +20,37 @@ export const OPENCODE_GO_USAGE_INTERVAL_MAX = 1440
 export const OPENCODE_GO_USAGE_DEBOUNCE_MIN = 1
 export const OPENCODE_GO_USAGE_DEBOUNCE_MAX = 60
 
+const OPENCODE_GO_BASE_URL_RE = /^https:\/\/opencode\.ai(?::443)?\/zen\/go(?:\/v1)?\/?$/i
+
 /**
- * Strictly mirrors backend isOpenCodeGoBaseURL:
- * only https://opencode.ai(:443)?/zen/go(/v1)?/? with no query, hash, or userinfo.
- * Zen pay-as-you-go endpoints (/zen, /zen/v1) are rejected.
+ * Strictly mirrors backend isOpenCodeGoBaseURL without relying on URL normalization:
+ * rejects path traversal (/a/../zen/go), percent-encoding (/%2e/zen/go),
+ * userinfo (https://@opencode.ai/...), leading-zero or empty ports (:0443, :),
+ * missing slashes (https:opencode.ai/...), non-https, query strings, and fragments.
  */
 export function isOpenCodeGoBaseURL(raw: unknown): boolean {
   if (typeof raw !== 'string') return false
-  const trimmed = raw.trim()
-  if (!trimmed || /[?#\\]/.test(trimmed)) return false
-  try {
-    const parsed = new URL(trimmed)
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false
-    const host = parsed.hostname.toLowerCase()
-    if (host !== 'opencode.ai') return false
-    const authority = parsed.host.toLowerCase()
-    if (authority !== 'opencode.ai' && authority !== 'opencode.ai:443') return false
-    const path = parsed.pathname.replace(/\/$/, '').toLowerCase()
-    return path === '/zen/go/v1' || path === '/zen/go'
-  } catch {
-    return false
-  }
+  return OPENCODE_GO_BASE_URL_RE.test(raw.trim())
 }
 
 /**
- * Strictly mirrors backend IsOpenCodeGoUsageAccount:
+ * Strictly mirrors backend IsOpenCodeGoUsageAccount across both full and lite DTOs:
  * - Only API key accounts qualify.
- * - platform === 'opencode_go': eligible iff account_mode !== 'zen' (default is 'go').
- * - Mount whitelist platforms (openai/anthropic/kimi/zhipu/deepseek/minimax):
- *   eligible iff credentials.base_url points to official /zen/go or /zen/go/v1.
+ * - Lite DTO (credentials omitted / not an object): strictly trust server-emitted
+ *   account.opencode_go_usage?.eligible === true so Zen accounts are never misclassified as Go.
+ * - Full DTO (credentials object present):
+ *   - platform === 'opencode_go': eligible iff account_mode !== 'zen' (default is 'go').
+ *   - Mount whitelist platforms (openai/anthropic/kimi/zhipu/deepseek/minimax):
+ *     eligible iff credentials.base_url strictly matches official /zen/go or /zen/go/v1.
  */
 export function isOpenCodeGoUsageAccount(
   account: Pick<Account, 'platform' | 'type' | 'credentials' | 'opencode_go_usage'> | null | undefined,
 ): boolean {
   if (!account || account.type !== 'apikey') return false
+  const hasCredentials = account.credentials != null && typeof account.credentials === 'object'
+  if (!hasCredentials) {
+    return account.opencode_go_usage?.eligible === true
+  }
   if (account.platform === 'opencode_go') {
     const mode = typeof account.credentials?.account_mode === 'string'
       ? account.credentials.account_mode.trim()

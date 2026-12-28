@@ -368,11 +368,14 @@
             <OpenCodeGoUsageCell
               v-if="isOpenCodeGoUsageAccount(row)"
               :account="row"
+              :can-manage="Boolean(authStore.isAdmin)"
               @account-updated="handleAccountUpdated"
+              @group-state-changed="handleOpenCodeGoGroupStateChanged"
             />
             <CNProviderQuotaCell
               v-else-if="isCNProviderQuotaPlatform(row.platform) && !isOfficialOllamaCloudAccount(row)"
               :account-id="row.id"
+              :platform="row.platform"
               :snapshot="row.cn_provider_quota_snapshot"
             />
             <AccountUsageCell
@@ -381,6 +384,7 @@
               :today-stats="todayStatsByAccountId[String(row.id)] ?? null"
               :today-stats-loading="todayStatsLoading"
               :manual-refresh-token="usageManualRefreshToken"
+              :can-manage-open-code-go="Boolean(authStore.isAdmin)"
               :desktop-batch="isDesktopUsage || isOfficialOllamaCloudAccount(row) ? desktopUsageBatch : undefined"
               @account-updated="handleAccountUpdated"
             />
@@ -891,7 +895,8 @@ function accountQueryKey(page: number, pageSize: number, filters: NonNullable<Pa
 // removing the last membership clears the previous row's group IDs.
 const normalizeAccountListRow = (row: Account): Account => ({
   ...row,
-  group_ids: row.group_ids ?? row.groups?.map(group => group.id) ?? []
+  group_ids: row.group_ids ?? row.groups?.map(group => group.id) ?? [],
+  opencode_go_usage: row.opencode_go_usage,
 })
 
 const loadedAccountQuery = ref<string | null>(null)
@@ -1109,10 +1114,20 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
 const syncAccountRefs = (nextAccount: Account) => {
   for (const accountRef of [edAcc, reAuthAcc, tempUnschedAcc, deletingAcc, testingAcc, statsAcc, scheduleAcc]) {
     if (accountRef.value?.id === nextAccount.id) {
-      accountRef.value = { ...accountRef.value, ...nextAccount }
+      accountRef.value = {
+        ...accountRef.value,
+        ...nextAccount,
+        opencode_go_usage: nextAccount.opencode_go_usage,
+      }
     }
   }
-  if (menu.acc?.id === nextAccount.id) menu.acc = { ...menu.acc, ...nextAccount }
+  if (menu.acc?.id === nextAccount.id) {
+    menu.acc = {
+      ...menu.acc,
+      ...nextAccount,
+      opencode_go_usage: nextAccount.opencode_go_usage,
+    }
+  }
 }
 
 const mergeAccountsIncrementally = (nextRows: Account[]) => {
@@ -1899,6 +1914,9 @@ const accountMatchesCurrentFilters = (account: Account) => {
 const mergeRuntimeFields = (oldAccount: Account, updatedAccount: Account): Account => ({
   ...oldAccount,
   ...updatedAccount,
+  // Explicitly replace server-managed OpenCode Go usage state so Go -> Zen or
+  // unmounted cross-platform accounts never retain a stale snapshot.
+  opencode_go_usage: updatedAccount.opencode_go_usage,
   current_concurrency: updatedAccount.current_concurrency ?? oldAccount.current_concurrency,
   current_window_cost: updatedAccount.current_window_cost ?? oldAccount.current_window_cost,
   active_sessions: updatedAccount.active_sessions ?? oldAccount.active_sessions
@@ -1940,6 +1958,11 @@ const patchAccountInList = (updatedAccount: Account) => {
 const handleAccountUpdated = (updatedAccount: Account) => {
   patchAccountInList(updatedAccount)
   enterAutoRefreshSilentWindow()
+}
+const handleOpenCodeGoGroupStateChanged = (updatedAccount: Account) => {
+  patchAccountInList(updatedAccount)
+  autoRefreshETag.value = ''
+  void refreshAccountsIncrementally()
 }
 // A cell may flush a pending save while this view is being destroyed.
 let priorityUpdatesDisposed = false
