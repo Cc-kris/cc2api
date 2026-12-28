@@ -507,6 +507,123 @@ func TestMiniMaxOpenAICompatPassthroughRewritesThinkingEnabledOnlyForMiniMax(t *
 	})
 }
 
+type minimaxSequenceResponse struct {
+	statusCode int
+	body       string
+}
+
+type minimaxSequenceUpstream struct {
+	responses []minimaxSequenceResponse
+	bodies    [][]byte
+}
+
+func (u *minimaxSequenceUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return u.DoWithTLS(req, "", 0, 1, nil)
+}
+
+func (u *minimaxSequenceUpstream) DoWithTLS(req *http.Request, _ string, _ int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	var raw []byte
+	if req.Body != nil {
+		raw, _ = io.ReadAll(req.Body)
+	}
+	idx := len(u.bodies)
+	u.bodies = append(u.bodies, raw)
+	resp := minimaxSequenceResponse{statusCode: http.StatusInternalServerError, body: `{"error":{"message":"unexpected extra attempt"}}`}
+	if idx < len(u.responses) {
+		resp = u.responses[idx]
+	}
+	return &http.Response{
+		StatusCode: resp.statusCode,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(resp.body)),
+	}, nil
+}
+
+func TestMiniMaxOpenAIPassthroughCompactFallbackRewritesThinkingPerAttempt(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for _, tc := range []struct {
+		name               string
+		reqModel           string
+		fallbackModel      string
+		wantFirstThinking  string
+		wantSecondThinking string
+	}{
+		{
+			name:               "non-minimax to minimax fallback rewrites retry thinking to adaptive",
+			reqModel:           "gpt-5.4",
+			fallbackModel:      "MiniMax-M3",
+			wantFirstThinking:  "enabled",
+			wantSecondThinking: "adaptive",
+		},
+		{
+			name:               "minimax to non-minimax fallback preserves original enabled thinking",
+			reqModel:           "MiniMax-M3",
+			fallbackModel:      "gpt-5.4",
+			wantFirstThinking:  "adaptive",
+			wantSecondThinking: "enabled",
+		},
+		{
+			name:               "minimax to deepseek passback fallback preserves original enabled thinking",
+			reqModel:           "MiniMax-M3",
+			fallbackModel:      "deepseek-v4-pro",
+			wantFirstThinking:  "adaptive",
+			wantSecondThinking: "enabled",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &minimaxSequenceUpstream{
+				responses: []minimaxSequenceResponse{
+					{
+						statusCode: http.StatusBadRequest,
+						body:       `{"error":{"code":"model_not_found","message":"The model ` + tc.reqModel + ` does not exist"}}`,
+					},
+					{
+						statusCode: http.StatusOK,
+						body:       `{"id":"resp_mm_compact_fb","object":"response","status":"completed","model":"` + tc.fallbackModel + `","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}`,
+					},
+				},
+			}
+			cfg := &config.Config{}
+			cfg.Security.URLAllowlist.Enabled = false
+			svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
+			account := &Account{
+				ID:       64,
+				Platform: PlatformOpenAI,
+				Type:     AccountTypeAPIKey,
+				Credentials: map[string]any{
+					"api_key":  "openai-key",
+					"base_url": "https://api.openai.com/v1",
+					"compact_model_mapping": map[string]any{
+						tc.reqModel: tc.fallbackModel,
+					},
+				},
+				Extra: map[string]any{"openai_passthrough": true},
+			}
+
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+
+			reqBody := []byte(`{"model":"` + tc.reqModel + `","thinking":{"type":"enabled","budget_tokens":2048},"custom_tag":"preserve","input":[{"type":"compaction_trigger"}]}`)
+			res, err := svc.forwardOpenAIPassthrough(context.Background(), c, account, reqBody, tc.reqModel, nil, false, time.Now())
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			require.Len(t, upstream.bodies, 2)
+
+			require.Equal(t, tc.reqModel, gjson.GetBytes(upstream.bodies[0], "model").String())
+			require.Equal(t, tc.wantFirstThinking, gjson.GetBytes(upstream.bodies[0], "thinking.type").String())
+			require.Equal(t, int64(2048), gjson.GetBytes(upstream.bodies[0], "thinking.budget_tokens").Int())
+			require.Equal(t, "preserve", gjson.GetBytes(upstream.bodies[0], "custom_tag").String())
+
+			require.Equal(t, tc.fallbackModel, gjson.GetBytes(upstream.bodies[1], "model").String())
+			require.Equal(t, tc.wantSecondThinking, gjson.GetBytes(upstream.bodies[1], "thinking.type").String())
+			require.Equal(t, int64(2048), gjson.GetBytes(upstream.bodies[1], "thinking.budget_tokens").Int())
+			require.Equal(t, "preserve", gjson.GetBytes(upstream.bodies[1], "custom_tag").String())
+		})
+	}
+}
+
 type minimaxUsageLogCaptureRepo struct {
 	UsageLogRepository
 	created []*UsageLog

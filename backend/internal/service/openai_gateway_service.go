@@ -4413,12 +4413,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		return nil, policyErr
 	}
 	body = updatedBody
-	if ResolveThinkingProtocol(policyModel) == ThinkingProtocolPassbackRequired {
-		if rewritten, applied := NormalizeChineseLLMThinking(body, policyModel); applied {
-			body = rewritten
-			logger.LegacyPrintf("service.openai_gateway", "Account %d: rewrote thinking.type for %s (Anthropic-SDK default 'enabled' -> vendor-specific)", account.ID, policyModel)
-		}
-	}
 
 	apiKey := getAPIKeyFromContext(c)
 	imageGenerationAllowed := GroupAllowsImageGeneration(apiKeyGroup(apiKey))
@@ -4530,9 +4524,23 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		return true
 	}
 	for {
+		upstreamBody := body
+		attemptModel := strings.TrimSpace(gjson.GetBytes(upstreamBody, "model").String())
+		if attemptModel == "" {
+			attemptModel = strings.TrimSpace(upstreamPassthroughModel)
+		}
+		if attemptModel == "" {
+			attemptModel = reqModel
+		}
+		if ResolveThinkingProtocol(attemptModel) == ThinkingProtocolPassbackRequired {
+			if rewritten, applied := NormalizeChineseLLMThinking(upstreamBody, attemptModel); applied {
+				upstreamBody = rewritten
+				logger.LegacyPrintf("service.openai_gateway", "Account %d: rewrote thinking.type for %s (Anthropic-SDK default 'enabled' -> vendor-specific)", account.ID, attemptModel)
+			}
+		}
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
-		syncOpenAIResponsesInstructionsEcho(c, body)
-		upstreamReq, err := s.buildUpstreamRequestOpenAIPassthrough(upstreamCtx, c, account, body, token)
+		syncOpenAIResponsesInstructionsEcho(c, upstreamBody)
+		upstreamReq, err := s.buildUpstreamRequestOpenAIPassthrough(upstreamCtx, c, account, upstreamBody, token)
 		releaseUpstreamCtx()
 		if err != nil {
 			return nil, err
