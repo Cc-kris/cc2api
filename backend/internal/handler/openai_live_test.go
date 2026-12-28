@@ -147,6 +147,48 @@ func TestOpenAILiveHandlerReturns403WhenGroupDisallowsLive(t *testing.T) {
 		h.Live(c)
 		require.Equal(t, http.StatusNotFound, recorder.Code)
 	})
+
+	t.Run("GET sideband non-openai platform returns 404", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			path  string
+			group *service.Group
+		}{
+			{
+				name:  "v1 live sideband anthropic group",
+				path:  "/v1/live/call_123",
+				group: &service.Group{ID: groupID, Platform: service.PlatformAnthropic, AllowLive: true},
+			},
+			{
+				name:  "codex sideband grok group",
+				path:  "/backend-api/codex/call_123",
+				group: &service.Group{ID: groupID, Platform: service.PlatformGrok, AllowLive: false},
+			},
+			{
+				name:  "codex sideband nil group",
+				path:  "/backend-api/codex/call_123",
+				group: nil,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodGet, tc.path, nil)
+				c.Params = gin.Params{{Key: "call_id", Value: "call_123"}}
+				c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+					ID:      1,
+					UserID:  2,
+					GroupID: &groupID,
+					Group:   tc.group,
+				})
+				c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 2, Concurrency: 1})
+
+				h.LiveSideband(c)
+				require.Equal(t, http.StatusNotFound, recorder.Code)
+				require.Contains(t, recorder.Body.String(), "Live is not supported for this platform")
+			})
+		}
+	})
 }
 
 func TestLiveAttestationErrorIsExplicit(t *testing.T) {

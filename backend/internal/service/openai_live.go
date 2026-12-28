@@ -24,16 +24,22 @@ import (
 
 const (
 	defaultLiveMaxSessionDuration = time.Hour
-	liveLeaseRefreshInterval      = 20 * time.Second
 	liveRedisOperationTimeout     = 3 * time.Second
 	liveClosedRecordTTL           = 24 * time.Hour
 	liveObserverPollInterval      = 250 * time.Millisecond
 	liveObserverStoreRetryLimit   = 5
 	liveUpstreamBodyLimit         = 2 << 20
+	liveOrphanCloseMaxReadFrames  = 32
 )
 
-// liveObserverStoreRetryInterval 是 var 以便测试缩短 store 报错的重试等待。
-var liveObserverStoreRetryInterval = time.Second
+// 以下时间间隔定义为 var 以便单元测试缩短等待时间。
+var (
+	liveLeaseRefreshInterval       = 20 * time.Second
+	liveObserverStoreRetryInterval = time.Second
+	liveSaveRetryDelay             = 100 * time.Millisecond
+	liveOrphanCloseTimeout         = 3 * time.Second
+	liveMaxSessionDurationOverride time.Duration
+)
 
 var (
 	chatGPTLiveCallsURL        = "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"
@@ -96,6 +102,9 @@ func (s *OpenAIGatewayService) liveConcurrencyCache() (LiveConcurrencyCache, err
 }
 
 func (s *OpenAIGatewayService) liveMaxSessionDuration() time.Duration {
+	if liveMaxSessionDurationOverride > 0 {
+		return liveMaxSessionDurationOverride
+	}
 	if s != nil && s.cfg != nil && s.cfg.Gateway.Live.MaxSessionDurationSeconds > 0 {
 		return time.Duration(s.cfg.Gateway.Live.MaxSessionDurationSeconds) * time.Second
 	}
@@ -231,8 +240,9 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 			AttestationCiphertext: attestationCiphertext,
 		}
 		mappingTTL := s.liveMaxSessionDuration() + 5*time.Minute
-		if saveErr := store.SaveLiveCall(ctx, record, mappingTTL); saveErr != nil {
-			s.releaseLiveLease(account.ID, identity.UserID, identity.APIKeyID, leaseID)
+		if saveErr := s.saveLiveCallWithRetry(ctx, store, record, mappingTTL); saveErr != nil {
+			logLiveCreateStageFailure(ctx, account.ID, "save_call_mapping", saveErr)
+			s.handleUnsavedLiveCall(account, record, attestation)
 			return nil, fmt.Errorf("save live call mapping: %w", saveErr)
 		}
 		created.Account = account
@@ -419,6 +429,18 @@ func (s *OpenAIGatewayService) liveSidebandHeaders(
 	account *Account,
 	record *LiveCallRecord,
 ) (http.Header, error) {
+	attestation, err := s.decryptLiveAttestation(record)
+	if err != nil {
+		return nil, err
+	}
+	return s.liveSidebandHeadersWithAttestation(ctx, account, attestation)
+}
+
+func (s *OpenAIGatewayService) liveSidebandHeadersWithAttestation(
+	ctx context.Context,
+	account *Account,
+	attestation string,
+) (http.Header, error) {
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {
 		return nil, err
@@ -430,13 +452,131 @@ func (s *OpenAIGatewayService) liveSidebandHeaders(
 	if err := resolveAndSetOpenAIChatGPTAccountHeaders(ctx, s.accountRepo, headers, account); err != nil {
 		return nil, err
 	}
-	attestation, err := s.decryptLiveAttestation(record)
-	if err != nil {
-		return nil, err
-	}
 	headers.Set(liveAttestationHeader, attestation)
 	applyLiveUpstreamIdentityHeaders(headers)
 	return headers, nil
+}
+
+func (s *OpenAIGatewayService) saveLiveCallWithRetry(
+	ctx context.Context,
+	store LiveCallStore,
+	record *LiveCallRecord,
+	ttl time.Duration,
+) error {
+	saveErr := store.SaveLiveCall(ctx, record, ttl)
+	if saveErr == nil {
+		return nil
+	}
+	timer := time.NewTimer(liveSaveRetryDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return saveErr
+	case <-timer.C:
+		return store.SaveLiveCall(ctx, record, ttl)
+	}
+}
+
+// handleUnsavedLiveCall 处理「上游已创建 Live call 但 SaveLiveCall 仍失败」的孤儿会话：
+// 先尝试通过 sideband 控制连接显式关闭上游会话；仅当确认关闭成功或上游返回 404 时才立即
+// 释放租约并落账；否则保留并发租约并持续续租直至 record.ExpiresAt 再统一回收落账。
+func (s *OpenAIGatewayService) handleUnsavedLiveCall(account *Account, record *LiveCallRecord, attestation string) {
+	if record == nil {
+		return
+	}
+	if s.tryCloseUpstreamLiveCall(account, record, attestation) {
+		s.finalizeUnsavedLiveCall(record)
+		return
+	}
+	go s.retainUnsavedLiveCallUntilExpiry(account, record, attestation)
+}
+
+func (s *OpenAIGatewayService) tryCloseUpstreamLiveCall(
+	account *Account,
+	record *LiveCallRecord,
+	attestation string,
+) bool {
+	if account == nil || record == nil || strings.TrimSpace(record.CallID) == "" {
+		return false
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), liveOrphanCloseTimeout)
+	defer cancel()
+	headers, err := s.liveSidebandHeadersWithAttestation(closeCtx, account, attestation)
+	if err != nil {
+		return false
+	}
+	target := strings.TrimRight(chatGPTLiveSidebandBaseURL, "/") + "/" + url.PathEscape(record.CallID)
+	conn, status, _, dialErr := s.getOpenAIWSPassthroughDialer().Dial(closeCtx, target, headers, resolveAccountProxyURL(account))
+	if dialErr != nil {
+		if status == http.StatusNotFound {
+			return true
+		}
+		var wsDialErr *openAIWSDialError
+		return errors.As(dialErr, &wsDialErr) && wsDialErr.StatusCode == http.StatusNotFound
+	}
+	raw, ok := conn.(liveFrameConn)
+	if !ok {
+		_ = conn.Close()
+		return false
+	}
+	defer func() { _ = raw.Close() }()
+	if writeErr := raw.WriteFrame(closeCtx, coderws.MessageText, []byte(`{"type":"session.close"}`)); writeErr != nil {
+		return false
+	}
+	for i := 0; i < liveOrphanCloseMaxReadFrames; i++ {
+		msgType, payload, readErr := raw.ReadFrame(closeCtx)
+		if readErr != nil {
+			return errors.Is(liveSidebandReadError(readErr), ErrLiveCallNotFound)
+		}
+		if msgType == coderws.MessageText {
+			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+			if eventType == "session.closed" || eventType == "session.ended" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *OpenAIGatewayService) retainUnsavedLiveCallUntilExpiry(
+	account *Account,
+	record *LiveCallRecord,
+	attestation string,
+) {
+	if record == nil {
+		return
+	}
+	if wait := time.Until(record.ExpiresAt); wait > 0 {
+		refreshTicker := time.NewTicker(liveLeaseRefreshInterval)
+		defer refreshTicker.Stop()
+		maxTimer := time.NewTimer(wait)
+		defer maxTimer.Stop()
+	loop:
+		for {
+			select {
+			case <-maxTimer.C:
+				break loop
+			case <-refreshTicker.C:
+				s.refreshLiveLease(record)
+			}
+		}
+	}
+	_ = s.tryCloseUpstreamLiveCall(account, record, attestation)
+	s.finalizeUnsavedLiveCall(record)
+}
+
+func (s *OpenAIGatewayService) finalizeUnsavedLiveCall(record *LiveCallRecord) {
+	if record == nil {
+		return
+	}
+	// 若 SaveLiveCall 在超时边界前实际已写入 Redis，尽力将其标记关闭避免残留活跃映射。
+	if store, err := s.liveStore(); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), liveRedisOperationTimeout)
+		_, _ = store.MarkLiveCallClosed(ctx, record.CallHash, liveClosedRecordTTL)
+		cancel()
+	}
+	s.releaseLiveLease(record.AccountID, record.UserID, record.APIKeyID, record.LeaseID)
+	s.writeLiveUsageLog(record)
 }
 
 func (s *OpenAIGatewayService) dialLiveSideband(ctx context.Context, record *LiveCallRecord) (liveFrameConn, error) {
@@ -810,7 +950,11 @@ func (s *OpenAIGatewayService) finalizeLiveCall(record *LiveCallRecord) {
 		return
 	}
 	s.releaseLiveLease(record.AccountID, record.UserID, record.APIKeyID, record.LeaseID)
-	if s.usageLogRepo == nil {
+	s.writeLiveUsageLog(record)
+}
+
+func (s *OpenAIGatewayService) writeLiveUsageLog(record *LiveCallRecord) {
+	if record == nil || s.usageLogRepo == nil {
 		return
 	}
 	duration := int(time.Since(record.CreatedAt).Milliseconds())
@@ -831,8 +975,8 @@ func (s *OpenAIGatewayService) finalizeLiveCall(record *LiveCallRecord) {
 	// 若确认有意免费，删除本注释即可（零值行为由
 	// TestFinalizeLiveCallIsIdempotentAndWritesZeroUsage 锁定）。
 	//
-	// 这是该会话唯一一次落库机会（MarkLiveCallClosed 已标记 first），失败即永久
-	// 丢失，因此走带日志与同步兜底的 writeUsageLogBestEffort（issue #3656）。
+	// 这是该会话唯一一次落库机会（MarkLiveCallClosed 已标记 first 或孤儿单路径回收），
+	// 失败即永久丢失，因此走带日志与同步兜底的 writeUsageLogBestEffort（issue #3656）。
 	writeUsageLogBestEffort(context.Background(), s.usageLogRepo, &UsageLog{
 		UserID:           record.UserID,
 		APIKeyID:         record.APIKeyID,

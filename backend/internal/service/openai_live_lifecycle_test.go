@@ -82,10 +82,13 @@ func (c *liveTestFrameConn) Close() error {
 }
 
 type liveTestDialer struct {
-	conn    *liveTestFrameConn
-	url     string
-	headers http.Header
-	dialErr error
+	mu         sync.Mutex
+	conn       *liveTestFrameConn
+	url        string
+	headers    http.Header
+	dialErr    error
+	dialStatus int
+	dialCalls  int
 }
 
 func (d *liveTestDialer) Dial(
@@ -94,12 +97,21 @@ func (d *liveTestDialer) Dial(
 	headers http.Header,
 	_ string,
 ) (openAIWSClientConn, int, http.Header, error) {
+	d.mu.Lock()
 	d.url = wsURL
 	d.headers = headers.Clone()
-	if d.dialErr != nil {
-		return nil, http.StatusBadGateway, nil, d.dialErr
+	d.dialCalls++
+	dialErr := d.dialErr
+	dialStatus := d.dialStatus
+	conn := d.conn
+	d.mu.Unlock()
+	if dialErr != nil {
+		if dialStatus == 0 {
+			dialStatus = http.StatusBadGateway
+		}
+		return nil, dialStatus, nil, dialErr
 	}
-	return d.conn, http.StatusSwitchingProtocols, nil, nil
+	return conn, http.StatusSwitchingProtocols, nil, nil
 }
 
 type liveTestAccountRepo struct {
@@ -111,11 +123,21 @@ func (r *liveTestAccountRepo) GetByID(context.Context, int64) (*Account, error) 
 	return r.account, nil
 }
 
+func (r *liveTestAccountRepo) ListSchedulableByGroupIDAndPlatform(context.Context, int64, string) ([]Account, error) {
+	if r.account == nil {
+		return nil, nil
+	}
+	return []Account{*r.account}, nil
+}
+
 type liveTestStore struct {
 	GatewayCache
 	mu     sync.Mutex
 	record *LiveCallRecord
 	// 注入 store 故障（模拟 Redis 抖动），区别于 ErrLiveCallNotFound。
+	saveErr          error
+	saveErrors       []error
+	saveCalls        int
 	claimErr         error
 	getCallErr       error
 	getCallErrors    []error
@@ -123,9 +145,36 @@ type liveTestStore struct {
 	getControllerErr error
 }
 
+func (s *liveTestStore) GetSessionAccountID(context.Context, int64, string) (int64, error) {
+	return 0, errors.New("session not found")
+}
+
+func (s *liveTestStore) SetSessionAccountID(context.Context, int64, string, int64, time.Duration) error {
+	return nil
+}
+
+func (s *liveTestStore) RefreshSessionTTL(context.Context, int64, string, time.Duration) error {
+	return nil
+}
+
+func (s *liveTestStore) DeleteSessionAccountID(context.Context, int64, string) error {
+	return nil
+}
+
 func (s *liveTestStore) SaveLiveCall(_ context.Context, record *LiveCallRecord, _ time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.saveCalls++
+	if len(s.saveErrors) > 0 {
+		err := s.saveErrors[0]
+		s.saveErrors = s.saveErrors[1:]
+		if err != nil {
+			return err
+		}
+	}
+	if s.saveErr != nil {
+		return s.saveErr
+	}
 	copied := *record
 	s.record = &copied
 	return nil
@@ -208,8 +257,28 @@ func (s *liveTestStore) MarkLiveCallClosed(_ context.Context, callHash string, _
 
 type liveTestConcurrencyCache struct {
 	ConcurrencyCache
-	mu       sync.Mutex
-	releases int
+	mu        sync.Mutex
+	refreshes int
+	releases  int
+}
+
+func (c *liveTestConcurrencyCache) AcquireAccountSlot(context.Context, int64, int, string) (bool, error) {
+	return true, nil
+}
+
+func (c *liveTestConcurrencyCache) ReleaseAccountSlot(context.Context, int64, string) error {
+	return nil
+}
+
+func (c *liveTestConcurrencyCache) GetAccountsLoadBatch(
+	_ context.Context,
+	accounts []AccountWithConcurrency,
+) (map[int64]*AccountLoadInfo, error) {
+	out := make(map[int64]*AccountLoadInfo, len(accounts))
+	for _, acc := range accounts {
+		out[acc.ID] = &AccountLoadInfo{AccountID: acc.ID}
+	}
+	return out, nil
 }
 
 func (c *liveTestConcurrencyCache) AcquireLiveLease(
@@ -232,6 +301,9 @@ func (c *liveTestConcurrencyCache) RefreshLiveLease(
 	int64,
 	string,
 ) (bool, error) {
+	c.mu.Lock()
+	c.refreshes++
+	c.mu.Unlock()
 	return true, nil
 }
 
@@ -685,4 +757,248 @@ func TestFinalizeLiveCallUsageLogFallsBackToSyncCreate(t *testing.T) {
 	require.Equal(t, record.CallHash, usageRepo.logs[0].RequestID)
 	require.Zero(t, usageRepo.logs[0].TotalCost)
 	require.Zero(t, usageRepo.logs[0].ActualCost)
+}
+
+func newLiveCreateTestService(
+	store *liveTestStore,
+	concurrencyCache *liveTestConcurrencyCache,
+	usageRepo UsageLogRepository,
+	dialer *liveTestDialer,
+) *OpenAIGatewayService {
+	account := &Account{
+		ID:          7,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{
+			"access_token":       "test-access-token",
+			"chatgpt_account_id": "acct_test",
+		},
+	}
+	cfg := &config.Config{
+		JWT: config.JWTConfig{Secret: "live-create-test-secret"},
+	}
+	return &OpenAIGatewayService{
+		cfg:                       cfg,
+		accountRepo:               &liveTestAccountRepo{account: account},
+		cache:                     store,
+		concurrencyService:        NewConcurrencyService(concurrencyCache),
+		usageLogRepo:              usageRepo,
+		httpUpstream:              &liveHTTPUpstreamStub{},
+		openaiWSPassthroughDialer: dialer,
+		liveAttestation:           liveAttestationStub{header: `{"v":1,"s":0,"t":"v1.test"}`},
+		liveAttestationCipher:     newLiveAttestationCipher(cfg),
+	}
+}
+
+func TestCreateLiveCallSaveRetrySucceedsOnTransientFailure(t *testing.T) {
+	restoreRetry := liveSaveRetryDelay
+	liveSaveRetryDelay = time.Millisecond
+	t.Cleanup(func() { liveSaveRetryDelay = restoreRetry })
+
+	store := &liveTestStore{
+		saveErrors: []error{errors.New("redis: transient write failure"), nil},
+		// 让后台 observer 正常退出，避免测试残留 goroutine。
+		getCallErr: ErrLiveCallNotFound,
+	}
+	concurrencyCache := &liveTestConcurrencyCache{}
+	usageRepo := &liveTestUsageRepo{}
+	dialer := &liveTestDialer{dialErr: errors.New("not dialed")}
+	svc := newLiveCreateTestService(store, concurrencyCache, usageRepo, dialer)
+
+	groupID := int64(44)
+	created, err := svc.CreateLiveCall(
+		context.Background(),
+		&LiveCallRequest{
+			SDP:     "v=offer\r\n",
+			Session: json.RawMessage(`{"model":"gpt-live-test"}`),
+		},
+		LiveCallIdentity{
+			APIKeyID:        22,
+			UserID:          33,
+			GroupID:         &groupID,
+			InboundEndpoint: "/v1/live",
+		},
+		2,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, created)
+	require.Equal(t, "call_test", created.CallID)
+
+	store.mu.Lock()
+	require.Equal(t, 2, store.saveCalls, "SaveLiveCall 首次失败应短退避重试 1 次")
+	store.mu.Unlock()
+	concurrencyCache.mu.Lock()
+	require.Equal(t, 0, concurrencyCache.releases, "重试成功后不得释放租约")
+	concurrencyCache.mu.Unlock()
+}
+
+func TestCreateLiveCallSaveFailureConfirmedCloseReleasesLeaseAndWritesUsage(t *testing.T) {
+	restoreRetry := liveSaveRetryDelay
+	liveSaveRetryDelay = time.Millisecond
+	t.Cleanup(func() { liveSaveRetryDelay = restoreRetry })
+
+	t.Run("sideband session.close confirmed by session.closed", func(t *testing.T) {
+		store := &liveTestStore{saveErr: errors.New("redis: read-only replica")}
+		concurrencyCache := &liveTestConcurrencyCache{}
+		usageRepo := &liveTestUsageRepo{}
+		upstream := newLiveTestFrameConn()
+		upstream.reads <- liveTestFrame{
+			messageType: coderws.MessageText,
+			payload:     []byte(`{"type":"session.closed"}`),
+		}
+		dialer := &liveTestDialer{conn: upstream}
+		svc := newLiveCreateTestService(store, concurrencyCache, usageRepo, dialer)
+
+		groupID := int64(44)
+		created, err := svc.CreateLiveCall(
+			context.Background(),
+			&LiveCallRequest{
+				SDP:     "v=offer\r\n",
+				Session: json.RawMessage(`{"model":"gpt-live-test"}`),
+			},
+			LiveCallIdentity{
+				APIKeyID:        22,
+				UserID:          33,
+				GroupID:         &groupID,
+				InboundEndpoint: "/v1/live",
+			},
+			2,
+		)
+		require.Error(t, err)
+		require.Nil(t, created, "SaveLiveCall 失败绝不能返回 SDP 给客户端")
+
+		select {
+		case frame := <-upstream.writes:
+			require.Equal(t, coderws.MessageText, frame.messageType)
+			require.JSONEq(t, `{"type":"session.close"}`, string(frame.payload))
+		default:
+			t.Fatal("未向上游发送 session.close")
+		}
+
+		store.mu.Lock()
+		require.Equal(t, 2, store.saveCalls)
+		store.mu.Unlock()
+		concurrencyCache.mu.Lock()
+		require.Equal(t, 1, concurrencyCache.releases, "上游确认关闭后才释放租约")
+		concurrencyCache.mu.Unlock()
+		usageRepo.mu.Lock()
+		require.Len(t, usageRepo.logs, 1)
+		require.Equal(t, RequestTypeLive, usageRepo.logs[0].RequestType)
+		require.Zero(t, usageRepo.logs[0].TotalCost)
+		require.Zero(t, usageRepo.logs[0].ActualCost)
+		usageRepo.mu.Unlock()
+	})
+
+	t.Run("sideband dial 404 confirms upstream call gone", func(t *testing.T) {
+		store := &liveTestStore{saveErr: errors.New("redis: connection refused")}
+		concurrencyCache := &liveTestConcurrencyCache{}
+		usageRepo := &liveTestUsageRepo{}
+		dialer := &liveTestDialer{
+			dialErr:    errors.New("http 404"),
+			dialStatus: http.StatusNotFound,
+		}
+		svc := newLiveCreateTestService(store, concurrencyCache, usageRepo, dialer)
+
+		groupID := int64(44)
+		created, err := svc.CreateLiveCall(
+			context.Background(),
+			&LiveCallRequest{
+				SDP:     "v=offer\r\n",
+				Session: json.RawMessage(`{"model":"gpt-live-test"}`),
+			},
+			LiveCallIdentity{
+				APIKeyID:        22,
+				UserID:          33,
+				GroupID:         &groupID,
+				InboundEndpoint: "/v1/live",
+			},
+			2,
+		)
+		require.Error(t, err)
+		require.Nil(t, created)
+
+		concurrencyCache.mu.Lock()
+		require.Equal(t, 1, concurrencyCache.releases)
+		concurrencyCache.mu.Unlock()
+		usageRepo.mu.Lock()
+		require.Len(t, usageRepo.logs, 1)
+		require.Equal(t, RequestTypeLive, usageRepo.logs[0].RequestType)
+		usageRepo.mu.Unlock()
+	})
+}
+
+func TestCreateLiveCallSaveFailureUnconfirmedCloseRetainsLeaseUntilExpiry(t *testing.T) {
+	restoreRetry := liveSaveRetryDelay
+	restoreRefresh := liveLeaseRefreshInterval
+	restoreMaxDur := liveMaxSessionDurationOverride
+	liveSaveRetryDelay = time.Millisecond
+	liveLeaseRefreshInterval = 15 * time.Millisecond
+	liveMaxSessionDurationOverride = 80 * time.Millisecond
+	t.Cleanup(func() {
+		liveSaveRetryDelay = restoreRetry
+		liveLeaseRefreshInterval = restoreRefresh
+		liveMaxSessionDurationOverride = restoreMaxDur
+	})
+
+	store := &liveTestStore{saveErr: errors.New("redis: i/o timeout")}
+	concurrencyCache := &liveTestConcurrencyCache{}
+	usageRepo := &liveTestUsageRepo{}
+	dialer := &liveTestDialer{
+		dialErr:    errors.New("upstream 502"),
+		dialStatus: http.StatusBadGateway,
+	}
+	svc := newLiveCreateTestService(store, concurrencyCache, usageRepo, dialer)
+
+	groupID := int64(44)
+	created, err := svc.CreateLiveCall(
+		context.Background(),
+		&LiveCallRequest{
+			SDP:     "v=offer\r\n",
+			Session: json.RawMessage(`{"model":"gpt-live-test"}`),
+		},
+		LiveCallIdentity{
+			APIKeyID:        22,
+			UserID:          33,
+			GroupID:         &groupID,
+			InboundEndpoint: "/v1/live",
+		},
+		2,
+	)
+	require.Error(t, err)
+	require.Nil(t, created, "SaveLiveCall 持续失败绝不能返回 SDP")
+
+	// 上游关闭未能确认时，返回错误瞬间严禁提前释放租约或落账。
+	concurrencyCache.mu.Lock()
+	require.Equal(t, 0, concurrencyCache.releases, "未确认上游关闭时严禁立即释放租约")
+	concurrencyCache.mu.Unlock()
+	usageRepo.mu.Lock()
+	require.Empty(t, usageRepo.logs)
+	usageRepo.mu.Unlock()
+
+	// 等待到期后应自动续租并在 ExpiresAt 安全释放租约、唯一一次落账。
+	require.Eventually(t, func() bool {
+		concurrencyCache.mu.Lock()
+		releases := concurrencyCache.releases
+		concurrencyCache.mu.Unlock()
+		usageRepo.mu.Lock()
+		logs := len(usageRepo.logs)
+		usageRepo.mu.Unlock()
+		return releases == 1 && logs == 1
+	}, 2*time.Second, 10*time.Millisecond, "到期后应释放租约并完成兜底落账")
+
+	// 再等待一段时间确认无重复释放或重复落账。
+	time.Sleep(40 * time.Millisecond)
+	concurrencyCache.mu.Lock()
+	require.GreaterOrEqual(t, concurrencyCache.refreshes, 1, "保留期间应持续续租防止提前过期")
+	require.Equal(t, 1, concurrencyCache.releases)
+	concurrencyCache.mu.Unlock()
+	usageRepo.mu.Lock()
+	require.Len(t, usageRepo.logs, 1)
+	require.Equal(t, RequestTypeLive, usageRepo.logs[0].RequestType)
+	require.Zero(t, usageRepo.logs[0].TotalCost)
+	require.Zero(t, usageRepo.logs[0].ActualCost)
+	usageRepo.mu.Unlock()
 }

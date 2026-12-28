@@ -67,6 +67,56 @@ func TestRegisterGatewayRoutesMountsAllLiveEndpointsAndCodexSideband(t *testing.
 	}
 }
 
+func TestRegisterGatewayRoutesNonOpenAIGroupLiveAndSidebandReturn404(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	groupID := int64(100)
+	auth := middleware.APIKeyAuthMiddleware(func(c *gin.Context) {
+		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+			ID:      1,
+			UserID:  2,
+			GroupID: &groupID,
+			Group: &service.Group{
+				ID:        groupID,
+				Platform:  service.PlatformAnthropic,
+				AllowLive: false,
+			},
+		})
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 2, Concurrency: 1})
+		c.Next()
+	})
+	h := &handler.Handlers{
+		Gateway:       &handler.GatewayHandler{},
+		OpenAIGateway: &handler.OpenAIGatewayHandler{},
+		AsyncImage:    handler.NewAsyncImageHandler(nil, nil),
+		SeedaceVideo:  &handler.SeedaceVideoHandler{},
+	}
+	RegisterGatewayRoutes(r, h, auth, nil, nil, nil, nil, &config.Config{
+		Gateway: config.GatewayConfig{MaxBodySize: config.DefaultMaxRequestBodySize},
+	})
+
+	routesToCheck := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/v1/live", `{"sdp":"v=0\r\n","session":{"model":"gpt-live"}}`},
+		{http.MethodGet, "/v1/live/call_abc", ""},
+		{http.MethodPost, "/backend-api/codex/realtime/calls", `{"sdp":"v=0\r\n","session":{"model":"gpt-live"}}`},
+		{http.MethodGet, "/backend-api/codex/call_abc", ""},
+	}
+	for _, tc := range routesToCheck {
+		req := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		require.Equal(t, http.StatusNotFound, w.Code, "%s %s should return 404 for non-OpenAI group", tc.method, tc.path)
+		require.Contains(t, w.Body.String(), "Live is not supported for this platform")
+	}
+}
+
 func TestAdminGroupLiveCapabilityRoutePrecedesDynamicID(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
