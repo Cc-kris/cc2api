@@ -31,7 +31,14 @@ describe('geminiExplicitCache', () => {
     ['https://generativelanguage.googleapis.com?foo=bar', false],
     ['https://generativelanguage.googleapis.com/%ZZ', false],
     ['http://generativelanguage.googleapis.com', false],
-    ['https://relay.example.com', false]
+    ['https://relay.example.com', false],
+    ['https://@generativelanguage.googleapis.com', true],
+    ['https://user:pass@generativelanguage.googleapis.com', true],
+    ['https://user%40name@generativelanguage.googleapis.com', true],
+    ['https://user@name@generativelanguage.googleapis.com', false],
+    ['https://user name@generativelanguage.googleapis.com', false],
+    ['https://user%ZZ@generativelanguage.googleapis.com', false],
+    ['https://user[1]@generativelanguage.googleapis.com', false]
   ])('matches Go url.Parse parity for official base URL %s -> %s', (input, expected) => {
     expect(isOfficialGeminiApiBaseUrl(input)).toBe(expected)
     expect(isGeminiThirdPartyApiKeyBaseUrl(input)).toBe(!expected)

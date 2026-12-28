@@ -7,6 +7,8 @@ export const GEMINI_EXPLICIT_CACHE_UPSTREAM_MAX_TTL_KEY = 'explicit_cache_upstre
 export const GEMINI_EXPLICIT_CACHE_MAX_TTL_SECONDS = 9223372036
 
 const RAW_URL_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)([^?#]*)(?:\?([^#]*))?(?:#.*)?$/
+// RFC 3986 userinfo (strict): unescaped '@' and non-hex '%' escapes are rejected.
+const VALID_USERINFO_RE = /^(?:[A-Za-z0-9\-._~:!$&'()*+,;=]|%[0-9A-Fa-f]{2})*$/
 const ASCII_DIGITS_RE = /^\d+$/
 
 /**
@@ -29,6 +31,10 @@ export function isOfficialGeminiApiBaseUrl(raw?: string | null): boolean {
   if (rawQuery !== undefined && rawQuery !== '') return false
 
   const atIdx = authority.lastIndexOf('@')
+  if (atIdx >= 0) {
+    const userinfo = authority.slice(0, atIdx)
+    if (!VALID_USERINFO_RE.test(userinfo)) return false
+  }
   const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority
   if (!hostPort || hostPort.startsWith('[')) return false
 
