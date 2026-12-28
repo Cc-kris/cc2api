@@ -1,5 +1,7 @@
 package service
 
+import "strings"
+
 // 多协议 API Key 供应商使用的上游协议标识（与 account.go 中的 OpenAIAPIProtocol* 同源）。
 const (
 	APIProtocolAdaptive        = OpenAIAPIProtocolAdaptive
@@ -19,6 +21,8 @@ const (
 	DefaultDeepSeekBaseURL    = "https://api.deepseek.com"
 	// MiniMax 按量付费与 Coding/Token Plan 共用推理域名，靠 API Key 区分套餐。
 	DefaultMiniMaxBaseURL = "https://api.minimaxi.com/v1"
+	// DefaultMiniMaxTestModel 是 MiniMax 管理端连接测试与渠道监控默认探测模型。
+	DefaultMiniMaxTestModel = "MiniMax-M2.7"
 	// Command Code Provider API：Chat Completions / Responses / models 共用 /provider/v1 基址。
 	DefaultCommandCodeBaseURL = "https://api.commandcode.ai/provider/v1"
 	// Cline API：只提供 Chat Completions（{base}/chat/completions）与模型列表。
@@ -28,7 +32,7 @@ const (
 	DefaultKimiCodingAnthropicBaseURL = "https://api.kimi.com/coding"
 	DefaultZhipuAnthropicBaseURL      = "https://open.bigmodel.cn/api/anthropic"
 	DefaultDeepSeekAnthropicBaseURL   = "https://api.deepseek.com/anthropic"
-	DefaultMiniMaxAnthropicBaseURL = "https://api.minimaxi.com/anthropic"
+	DefaultMiniMaxAnthropicBaseURL    = "https://api.minimaxi.com/anthropic"
 	// Command Code 的 Anthropic 端点为 /provider/v1/messages（Claude 系模型只在此端点提供）。
 	DefaultCommandCodeAnthropicBaseURL = "https://api.commandcode.ai/provider"
 )
@@ -78,6 +82,24 @@ type ProviderProfile struct {
 	ModelCatalog bool
 }
 
+// DefaultMiniMaxModelIDs 返回 MiniMax 内置常见官方模型 ID（默认测试模型居首）。
+func DefaultMiniMaxModelIDs() []string {
+	return []string{
+		DefaultMiniMaxTestModel,
+		"MiniMax-M2.7-highspeed",
+		"MiniMax-M3",
+		"MiniMax-M2.5",
+		"MiniMax-M2.1",
+		"MiniMax-M2",
+	}
+}
+
+// ProviderDefaultTestModel 返回账号连接测试未指定模型时的默认模型；非多协议供应商或
+// 未设置时为空。
+func (a *Account) ProviderDefaultTestModel() string {
+	return a.providerDefaultTestModel()
+}
+
 // providerDefaultTestModel 返回账号连接测试未指定模型时的默认模型；非多协议供应商或
 // 未设置时为空。
 func (a *Account) providerDefaultTestModel() string {
@@ -91,6 +113,50 @@ func (a *Account) providerDefaultTestModel() string {
 		return DefaultClinePassTestModel
 	}
 	return profile.DefaultTestModel
+}
+
+// DefaultAvailableModelsForAccount 返回新多协议平台（OpenCode / Cline / Command Code / MiniMax）
+// 在未配置 model_mapping 时提供给管理端测试弹窗的默认模型 ID 列表（首项为该账号真实默认测试模型，
+// 去重且顺序确定）。非上述平台返回 nil, false，由调用方维持既有逻辑。
+func DefaultAvailableModelsForAccount(account *Account) ([]string, bool) {
+	if account == nil {
+		return nil, false
+	}
+	defaultModel := account.ProviderDefaultTestModel()
+	switch account.Platform {
+	case PlatformOpenCodeGo:
+		return prependUniqueModelID(defaultModel, DefaultOpenCodeGoModelIDs()), true
+	case PlatformCline:
+		return prependUniqueModelID(defaultModel, []string{DefaultClineTestModel, DefaultClinePassTestModel}), true
+	case PlatformCommandCode:
+		return prependUniqueModelID(defaultModel, cachedCatalogModelIDsForAccount(account)), true
+	case PlatformMiniMax:
+		return prependUniqueModelID(defaultModel, DefaultMiniMaxModelIDs()), true
+	default:
+		return nil, false
+	}
+}
+
+func prependUniqueModelID(first string, rest []string) []string {
+	out := make([]string, 0, len(rest)+1)
+	seen := make(map[string]struct{}, len(rest)+1)
+	add := func(id string) {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			return
+		}
+		key := strings.ToLower(trimmed)
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, trimmed)
+	}
+	add(first)
+	for _, id := range rest {
+		add(id)
+	}
+	return out
 }
 
 // Endpoints 返回指定接入模式的端点；未知模式（含带首尾空白的非规范值）回落 DefaultMode，
@@ -178,9 +244,10 @@ var providerProfiles = map[string]*ProviderProfile{
 		},
 	},
 	PlatformMiniMax: {
-		Platform:    PlatformMiniMax,
-		DefaultMode: AccountModePayG,
-		Routing:     ProviderRoutingByInbound,
+		Platform:         PlatformMiniMax,
+		DefaultMode:      AccountModePayG,
+		Routing:          ProviderRoutingByInbound,
+		DefaultTestModel: DefaultMiniMaxTestModel,
 		Modes: map[string]ProviderEndpoints{
 			// 按量付费与 Coding/Token Plan 共用推理域名，靠 API Key 区分套餐。
 			AccountModePayG: {

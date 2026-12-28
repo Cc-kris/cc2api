@@ -3,7 +3,10 @@
 package service
 
 import (
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -320,4 +323,110 @@ func TestProviderProfile_DomesticHeaderOverrideEligibilityPreserved(t *testing.T
 		require.True(t, account.RoutesProtocolByInbound(), platform)
 		require.False(t, account.routesByModel(), platform)
 	}
+}
+
+func TestProviderDefaultTestModelAndDefaultAvailableModels(t *testing.T) {
+	t.Run("opencode_go_default_model_first_without_duplicates", func(t *testing.T) {
+		for _, mode := range []string{AccountModeGo, AccountModeZen} {
+			account := &Account{
+				ID:          101,
+				Platform:    PlatformOpenCodeGo,
+				Type:        AccountTypeAPIKey,
+				Credentials: map[string]any{"api_key": "sk-oc", "account_mode": mode},
+			}
+			require.Equal(t, DefaultOpenCodeGoTestModel, account.ProviderDefaultTestModel())
+
+			models, ok := DefaultAvailableModelsForAccount(account)
+			require.True(t, ok)
+			require.Equal(t, DefaultOpenCodeGoTestModel, models[0])
+			require.Len(t, models, len(DefaultOpenCodeGoModelIDs()))
+			seen := make(map[string]struct{}, len(models))
+			for _, id := range models {
+				_, dup := seen[strings.ToLower(id)]
+				require.False(t, dup, "duplicate model id %q", id)
+				seen[strings.ToLower(id)] = struct{}{}
+				require.NotContains(t, strings.ToLower(id), "claude-")
+			}
+		}
+	})
+
+	t.Run("cline_conditional_default_and_fallback_candidate", func(t *testing.T) {
+		payg := clineTestAccount(102)
+		require.Equal(t, DefaultClineTestModel, payg.ProviderDefaultTestModel())
+		paygModels, ok := DefaultAvailableModelsForAccount(payg)
+		require.True(t, ok)
+		require.Equal(t, []string{DefaultClineTestModel, DefaultClinePassTestModel}, paygModels)
+
+		subscribed := withClinePassSnapshot(clineTestAccount(103), nil)
+		require.Equal(t, DefaultClinePassTestModel, subscribed.ProviderDefaultTestModel())
+		passModels, ok := DefaultAvailableModelsForAccount(subscribed)
+		require.True(t, ok)
+		require.Equal(t, []string{DefaultClinePassTestModel, DefaultClineTestModel}, passModels)
+
+		cooling := withClinePassSnapshot(clineTestAccount(104), nil)
+		now := time.Now()
+		setAccountModelRateLimitSnapshot(cooling, clinePassRateLimitKey, now.Add(time.Hour), clinePassLimitReason, now)
+		require.Equal(t, DefaultClineTestModel, cooling.ProviderDefaultTestModel())
+		coolingModels, ok := DefaultAvailableModelsForAccount(cooling)
+		require.True(t, ok)
+		require.Equal(t, []string{DefaultClineTestModel, DefaultClinePassTestModel}, coolingModels)
+	})
+
+	t.Run("command_code_cold_and_warm_catalog", func(t *testing.T) {
+		cold := commandCodeTestAccount(105)
+		require.Equal(t, DefaultCommandCodeTestModel, cold.ProviderDefaultTestModel())
+		coldModels, ok := DefaultAvailableModelsForAccount(cold)
+		require.True(t, ok)
+		require.Equal(t, []string{DefaultCommandCodeTestModel}, coldModels)
+
+		base := fmt.Sprintf("https://cc-models-%d.example/provider/v1", time.Now().UnixNano())
+		warm := commandCodeTestAccount(106)
+		warm.Credentials["api_base_urls"] = map[string]any{APIProtocolChatCompletions: base}
+		key := modelProtocolCatalogKey(warm, buildOpenAIModelsURL(base))
+		upstreamModelProtocols.store(key, map[string][]string{
+			"gpt-5.5":                   {APIProtocolResponses},
+			"claude-sonnet-4-6":         {APIProtocolAnthropic},
+			DefaultCommandCodeTestModel: {APIProtocolChatCompletions},
+		}, nil, time.Now())
+		t.Cleanup(func() {
+			upstreamModelProtocols.mu.Lock()
+			delete(upstreamModelProtocols.entries, key)
+			upstreamModelProtocols.mu.Unlock()
+		})
+
+		warmModels, ok := DefaultAvailableModelsForAccount(warm)
+		require.True(t, ok)
+		require.Equal(t, []string{DefaultCommandCodeTestModel, "claude-sonnet-4-6", "gpt-5.5"}, warmModels)
+	})
+
+	t.Run("minimax_default_test_model_and_catalog", func(t *testing.T) {
+		for _, mode := range []string{AccountModePayG, AccountModeCoding} {
+			account := &Account{
+				ID:          107,
+				Platform:    PlatformMiniMax,
+				Type:        AccountTypeAPIKey,
+				Credentials: map[string]any{"api_key": "mm-key", "account_mode": mode},
+			}
+			require.Equal(t, DefaultMiniMaxTestModel, account.ProviderDefaultTestModel())
+			models, ok := DefaultAvailableModelsForAccount(account)
+			require.True(t, ok)
+			require.Equal(t, DefaultMiniMaxModelIDs(), models)
+			require.Equal(t, DefaultMiniMaxTestModel, models[0])
+		}
+	})
+
+	t.Run("other_platforms_keep_existing_handling", func(t *testing.T) {
+		models, ok := DefaultAvailableModelsForAccount(nil)
+		require.False(t, ok)
+		require.Nil(t, models)
+
+		for _, platform := range []string{
+			PlatformOpenAI, PlatformAnthropic, PlatformGemini,
+			PlatformAntigravity, PlatformGrok, PlatformTypeSafe,
+		} {
+			models, ok := DefaultAvailableModelsForAccount(&Account{Platform: platform, Type: AccountTypeAPIKey})
+			require.False(t, ok, platform)
+			require.Nil(t, models, platform)
+		}
+	})
 }
