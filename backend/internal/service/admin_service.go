@@ -263,7 +263,7 @@ type CreateGroupInput struct {
 	AudioTTSPricePerMillionChars *float64
 	AudioSTTPricePerHour         *float64
 	ClaudeCodeOnly               bool   // 仅允许 Claude Code 客户端
-	FallbackGroupID      *int64 // 降级分组 ID
+	FallbackGroupID              *int64 // 降级分组 ID
 	// 无效请求兜底分组 ID（仅 anthropic 平台使用）
 	FallbackGroupIDOnInvalidRequest *int64
 	// 模型路由配置（仅 anthropic 平台使用）
@@ -355,12 +355,15 @@ type UpdateGroupInput struct {
 	VideoPrice720P       *float64
 	VideoPrice1080P      *float64
 	VideoModelPrices     map[string]map[string]float64
-	// Grok Voice 显式定价；nil 表示不修改，负数表示清除回代码默认价，0 表示免费
-	AudioRealtimePricePerMin     *float64
-	AudioTTSPricePerMillionChars *float64
-	AudioSTTPricePerHour         *float64
-	ClaudeCodeOnly               *bool  // 仅允许 Claude Code 客户端
-	FallbackGroupID      *int64 // 降级分组 ID
+	// Grok Voice 显式定价（三态）；Provided=false 且指针为 nil 表示不修改，Provided=true 且指针为 nil 表示清除回代码默认价，0 表示免费
+	AudioRealtimePricePerMin             *float64
+	AudioRealtimePricePerMinProvided     bool
+	AudioTTSPricePerMillionChars         *float64
+	AudioTTSPricePerMillionCharsProvided bool
+	AudioSTTPricePerHour                 *float64
+	AudioSTTPricePerHourProvided         bool
+	ClaudeCodeOnly                       *bool  // 仅允许 Claude Code 客户端
+	FallbackGroupID                      *int64 // 降级分组 ID
 	// 无效请求兜底分组 ID（仅 anthropic 平台使用）
 	FallbackGroupIDOnInvalidRequest *int64
 	// 模型路由配置（仅 anthropic 平台使用）
@@ -2408,6 +2411,15 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	if err := ValidateWebSearchPricePerCall(input.WebSearchPricePerCall); err != nil {
 		return nil, err
 	}
+	if err := ValidateGroupAudioPrice("audio_realtime_price_per_min", input.AudioRealtimePricePerMin); err != nil {
+		return nil, err
+	}
+	if err := ValidateGroupAudioPrice("audio_tts_price_per_million_chars", input.AudioTTSPricePerMillionChars); err != nil {
+		return nil, err
+	}
+	if err := ValidateGroupAudioPrice("audio_stt_price_per_hour", input.AudioSTTPricePerHour); err != nil {
+		return nil, err
+	}
 	videoModelPrices, err := NormalizeVideoModelPrices(input.VideoModelPrices)
 	if err != nil {
 		return nil, err
@@ -2461,9 +2473,9 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	videoPrice480P := normalizePrice(input.VideoPrice480P)
 	videoPrice720P := normalizePrice(input.VideoPrice720P)
 	videoPrice1080P := normalizePrice(input.VideoPrice1080P)
-	audioRealtimePricePerMin := normalizePrice(input.AudioRealtimePricePerMin)
-	audioTTSPricePerMillionChars := normalizePrice(input.AudioTTSPricePerMillionChars)
-	audioSTTPricePerHour := normalizePrice(input.AudioSTTPricePerHour)
+	audioRealtimePricePerMin := cloneAudioPrice(input.AudioRealtimePricePerMin)
+	audioTTSPricePerMillionChars := cloneAudioPrice(input.AudioTTSPricePerMillionChars)
+	audioSTTPricePerHour := cloneAudioPrice(input.AudioSTTPricePerHour)
 	imageRateMultiplier := 1.0
 	if input.ImageRateMultiplier != nil {
 		if *input.ImageRateMultiplier < 0 {
@@ -2758,6 +2770,15 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if err := ValidateWebSearchPricePerCall(input.WebSearchPricePerCall); err != nil {
 		return nil, err
 	}
+	if err := ValidateGroupAudioPrice("audio_realtime_price_per_min", input.AudioRealtimePricePerMin); err != nil {
+		return nil, err
+	}
+	if err := ValidateGroupAudioPrice("audio_tts_price_per_million_chars", input.AudioTTSPricePerMillionChars); err != nil {
+		return nil, err
+	}
+	if err := ValidateGroupAudioPrice("audio_stt_price_per_hour", input.AudioSTTPricePerHour); err != nil {
+		return nil, err
+	}
 	videoModelPrices, err := NormalizeVideoModelPrices(input.VideoModelPrices)
 	if err != nil {
 		return nil, err
@@ -2910,14 +2931,14 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.VideoModelPrices != nil {
 		group.VideoModelPrices = videoModelPrices
 	}
-	if input.AudioRealtimePricePerMin != nil {
-		group.AudioRealtimePricePerMin = normalizePrice(input.AudioRealtimePricePerMin)
+	if input.AudioRealtimePricePerMinProvided || input.AudioRealtimePricePerMin != nil {
+		group.AudioRealtimePricePerMin = cloneAudioPrice(input.AudioRealtimePricePerMin)
 	}
-	if input.AudioTTSPricePerMillionChars != nil {
-		group.AudioTTSPricePerMillionChars = normalizePrice(input.AudioTTSPricePerMillionChars)
+	if input.AudioTTSPricePerMillionCharsProvided || input.AudioTTSPricePerMillionChars != nil {
+		group.AudioTTSPricePerMillionChars = cloneAudioPrice(input.AudioTTSPricePerMillionChars)
 	}
-	if input.AudioSTTPricePerHour != nil {
-		group.AudioSTTPricePerHour = normalizePrice(input.AudioSTTPricePerHour)
+	if input.AudioSTTPricePerHourProvided || input.AudioSTTPricePerHour != nil {
+		group.AudioSTTPricePerHour = cloneAudioPrice(input.AudioSTTPricePerHour)
 	}
 
 	// Claude Code 客户端限制

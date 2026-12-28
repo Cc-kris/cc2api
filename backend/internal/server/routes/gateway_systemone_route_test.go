@@ -43,7 +43,7 @@ func TestSystemOneRouteAppliesTextBodyLimit(t *testing.T) {
 
 	router := gin.New()
 	RegisterGatewayRoutes(router, &handler.Handlers{
-		Gateway:       handler.ProvideGatewayHandler(&service.GatewayService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cfg, settings, nil),
+		Gateway:       handler.ProvideGatewayHandler(&service.GatewayService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cfg, settings, nil, nil),
 		OpenAIGateway: &handler.OpenAIGatewayHandler{},
 	}, auth, nil, nil, nil, settings, cfg)
 

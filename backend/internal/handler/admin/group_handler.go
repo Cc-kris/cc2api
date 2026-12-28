@@ -303,6 +303,53 @@ func (f *optionalWebSearchPrice) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+type optionalAudioPrice struct {
+	set   bool
+	value *float64
+}
+
+func (f *optionalAudioPrice) unmarshalJSON(field string, raw []byte) error {
+	f.set = true
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		f.value = nil
+		return nil
+	}
+	var dec decimal.Decimal
+	if len(raw) > 128 || dec.UnmarshalJSON(raw) != nil {
+		return fmt.Errorf("%s must be a nonnegative number or null", field)
+	}
+	if err := service.ValidateGroupAudioPriceDecimal(field, &dec); err != nil {
+		return err
+	}
+	val := dec.InexactFloat64()
+	if val == 0 {
+		val = 0
+	}
+	if err := service.ValidateGroupAudioPrice(field, &val); err != nil {
+		return err
+	}
+	f.value = &val
+	return nil
+}
+
+type optionalAudioRealtimePrice struct{ optionalAudioPrice }
+
+func (f *optionalAudioRealtimePrice) UnmarshalJSON(raw []byte) error {
+	return f.unmarshalJSON("audio_realtime_price_per_min", raw)
+}
+
+type optionalAudioTTSPrice struct{ optionalAudioPrice }
+
+func (f *optionalAudioTTSPrice) UnmarshalJSON(raw []byte) error {
+	return f.unmarshalJSON("audio_tts_price_per_million_chars", raw)
+}
+
+type optionalAudioSTTPrice struct{ optionalAudioPrice }
+
+func (f *optionalAudioSTTPrice) UnmarshalJSON(raw []byte) error {
+	return f.unmarshalJSON("audio_stt_price_per_hour", raw)
+}
+
 type CreateGroupRequest struct {
 	I18n                  service.GroupI18n      `json:"i18n"`
 	WebSearchPricePerCall optionalWebSearchPrice `json:"web_search_price_per_call"`
@@ -317,32 +364,32 @@ type CreateGroupRequest struct {
 	WeeklyLimitUSD        optionalLimitField     `json:"weekly_limit_usd"`
 	MonthlyLimitUSD       optionalLimitField     `json:"monthly_limit_usd"`
 	// 图片生成计费配置（antigravity 和 gemini 平台使用，负数表示清除配置）
-	AllowImageGeneration            bool                 `json:"allow_image_generation"`
-	ImageCountBilling               bool                 `json:"image_count_billing"`
-	PeakRateEnabled                 bool                 `json:"peak_rate_enabled"`
-	PeakStart                       string               `json:"peak_start"`
-	PeakEnd                         string               `json:"peak_end"`
-	PeakRateMultiplier              *float64             `json:"peak_rate_multiplier"`
-	ProfitControlEnabled            bool                 `json:"profit_control_enabled"`
-	ProfitMinMargin                 *float64             `json:"profit_min_margin"`
-	ProfitSafetyBuffer              *float64             `json:"profit_safety_buffer"`
-	ImageRateIndependent            bool                 `json:"image_rate_independent"`
-	ImageRateMultiplier             *float64             `json:"image_rate_multiplier"`
-	ImagePrice1K                    *float64             `json:"image_price_1k"`
-	ImagePrice2K                    *float64             `json:"image_price_2k"`
-	ImagePrice4K                    *float64             `json:"image_price_4k"`
-	VideoRateIndependent            bool                 `json:"video_rate_independent"`
-	VideoRateMultiplier             *float64             `json:"video_rate_multiplier"`
-	VideoPrice480P                  *float64             `json:"video_price_480p"`
-	VideoPrice720P                  *float64             `json:"video_price_720p"`
-	VideoPrice1080P                 *float64             `json:"video_price_1080p"`
-	VideoModelPrices                videoModelPriceField `json:"video_model_prices"`
-	AudioRealtimePricePerMin        *float64             `json:"audio_realtime_price_per_min"`
-	AudioTtsPricePerMillionChars    *float64             `json:"audio_tts_price_per_million_chars"`
-	AudioSttPricePerHour            *float64             `json:"audio_stt_price_per_hour"`
-	ClaudeCodeOnly                  bool                 `json:"claude_code_only"`
-	FallbackGroupID                 *int64               `json:"fallback_group_id"`
-	FallbackGroupIDOnInvalidRequest *int64               `json:"fallback_group_id_on_invalid_request"`
+	AllowImageGeneration            bool                       `json:"allow_image_generation"`
+	ImageCountBilling               bool                       `json:"image_count_billing"`
+	PeakRateEnabled                 bool                       `json:"peak_rate_enabled"`
+	PeakStart                       string                     `json:"peak_start"`
+	PeakEnd                         string                     `json:"peak_end"`
+	PeakRateMultiplier              *float64                   `json:"peak_rate_multiplier"`
+	ProfitControlEnabled            bool                       `json:"profit_control_enabled"`
+	ProfitMinMargin                 *float64                   `json:"profit_min_margin"`
+	ProfitSafetyBuffer              *float64                   `json:"profit_safety_buffer"`
+	ImageRateIndependent            bool                       `json:"image_rate_independent"`
+	ImageRateMultiplier             *float64                   `json:"image_rate_multiplier"`
+	ImagePrice1K                    *float64                   `json:"image_price_1k"`
+	ImagePrice2K                    *float64                   `json:"image_price_2k"`
+	ImagePrice4K                    *float64                   `json:"image_price_4k"`
+	VideoRateIndependent            bool                       `json:"video_rate_independent"`
+	VideoRateMultiplier             *float64                   `json:"video_rate_multiplier"`
+	VideoPrice480P                  *float64                   `json:"video_price_480p"`
+	VideoPrice720P                  *float64                   `json:"video_price_720p"`
+	VideoPrice1080P                 *float64                   `json:"video_price_1080p"`
+	VideoModelPrices                videoModelPriceField       `json:"video_model_prices"`
+	AudioRealtimePricePerMin        optionalAudioRealtimePrice `json:"audio_realtime_price_per_min"`
+	AudioTtsPricePerMillionChars    optionalAudioTTSPrice      `json:"audio_tts_price_per_million_chars"`
+	AudioSttPricePerHour            optionalAudioSTTPrice      `json:"audio_stt_price_per_hour"`
+	ClaudeCodeOnly                  bool                       `json:"claude_code_only"`
+	FallbackGroupID                 *int64                     `json:"fallback_group_id"`
+	FallbackGroupIDOnInvalidRequest *int64                     `json:"fallback_group_id_on_invalid_request"`
 	// 模型路由配置（仅 anthropic 平台使用）
 	ModelRouting        map[string][]int64 `json:"model_routing"`
 	ModelRoutingEnabled bool               `json:"model_routing_enabled"`
@@ -397,32 +444,32 @@ type UpdateGroupRequest struct {
 	WeeklyLimitUSD   optionalLimitField `json:"weekly_limit_usd"`
 	MonthlyLimitUSD  optionalLimitField `json:"monthly_limit_usd"`
 	// 图片生成计费配置（antigravity 和 gemini 平台使用，负数表示清除配置）
-	AllowImageGeneration            *bool                `json:"allow_image_generation"`
-	ImageCountBilling               *bool                `json:"image_count_billing"`
-	PeakRateEnabled                 *bool                `json:"peak_rate_enabled"`
-	PeakStart                       *string              `json:"peak_start"`
-	PeakEnd                         *string              `json:"peak_end"`
-	PeakRateMultiplier              *float64             `json:"peak_rate_multiplier"`
-	ProfitControlEnabled            *bool                `json:"profit_control_enabled"`
-	ProfitMinMargin                 *float64             `json:"profit_min_margin"`
-	ProfitSafetyBuffer              *float64             `json:"profit_safety_buffer"`
-	ImageRateIndependent            *bool                `json:"image_rate_independent"`
-	ImageRateMultiplier             *float64             `json:"image_rate_multiplier"`
-	ImagePrice1K                    *float64             `json:"image_price_1k"`
-	ImagePrice2K                    *float64             `json:"image_price_2k"`
-	ImagePrice4K                    *float64             `json:"image_price_4k"`
-	VideoRateIndependent            *bool                `json:"video_rate_independent"`
-	VideoRateMultiplier             *float64             `json:"video_rate_multiplier"`
-	VideoPrice480P                  *float64             `json:"video_price_480p"`
-	VideoPrice720P                  *float64             `json:"video_price_720p"`
-	VideoPrice1080P                 *float64             `json:"video_price_1080p"`
-	VideoModelPrices                videoModelPriceField `json:"video_model_prices"`
-	AudioRealtimePricePerMin        *float64             `json:"audio_realtime_price_per_min"`
-	AudioTtsPricePerMillionChars    *float64             `json:"audio_tts_price_per_million_chars"`
-	AudioSttPricePerHour            *float64             `json:"audio_stt_price_per_hour"`
-	ClaudeCodeOnly                  *bool                `json:"claude_code_only"`
-	FallbackGroupID                 *int64               `json:"fallback_group_id"`
-	FallbackGroupIDOnInvalidRequest *int64               `json:"fallback_group_id_on_invalid_request"`
+	AllowImageGeneration            *bool                      `json:"allow_image_generation"`
+	ImageCountBilling               *bool                      `json:"image_count_billing"`
+	PeakRateEnabled                 *bool                      `json:"peak_rate_enabled"`
+	PeakStart                       *string                    `json:"peak_start"`
+	PeakEnd                         *string                    `json:"peak_end"`
+	PeakRateMultiplier              *float64                   `json:"peak_rate_multiplier"`
+	ProfitControlEnabled            *bool                      `json:"profit_control_enabled"`
+	ProfitMinMargin                 *float64                   `json:"profit_min_margin"`
+	ProfitSafetyBuffer              *float64                   `json:"profit_safety_buffer"`
+	ImageRateIndependent            *bool                      `json:"image_rate_independent"`
+	ImageRateMultiplier             *float64                   `json:"image_rate_multiplier"`
+	ImagePrice1K                    *float64                   `json:"image_price_1k"`
+	ImagePrice2K                    *float64                   `json:"image_price_2k"`
+	ImagePrice4K                    *float64                   `json:"image_price_4k"`
+	VideoRateIndependent            *bool                      `json:"video_rate_independent"`
+	VideoRateMultiplier             *float64                   `json:"video_rate_multiplier"`
+	VideoPrice480P                  *float64                   `json:"video_price_480p"`
+	VideoPrice720P                  *float64                   `json:"video_price_720p"`
+	VideoPrice1080P                 *float64                   `json:"video_price_1080p"`
+	VideoModelPrices                videoModelPriceField       `json:"video_model_prices"`
+	AudioRealtimePricePerMin        optionalAudioRealtimePrice `json:"audio_realtime_price_per_min"`
+	AudioTtsPricePerMillionChars    optionalAudioTTSPrice      `json:"audio_tts_price_per_million_chars"`
+	AudioSttPricePerHour            optionalAudioSTTPrice      `json:"audio_stt_price_per_hour"`
+	ClaudeCodeOnly                  *bool                      `json:"claude_code_only"`
+	FallbackGroupID                 *int64                     `json:"fallback_group_id"`
+	FallbackGroupIDOnInvalidRequest *int64                     `json:"fallback_group_id_on_invalid_request"`
 	// 模型路由配置（仅 anthropic 平台使用）
 	ModelRouting        map[string][]int64 `json:"model_routing"`
 	ModelRoutingEnabled *bool              `json:"model_routing_enabled"`
@@ -612,9 +659,9 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		VideoPrice720P:                  req.VideoPrice720P,
 		VideoPrice1080P:                 req.VideoPrice1080P,
 		VideoModelPrices:                req.VideoModelPrices,
-		AudioRealtimePricePerMin:        req.AudioRealtimePricePerMin,
-		AudioTTSPricePerMillionChars:    req.AudioTtsPricePerMillionChars,
-		AudioSTTPricePerHour:            req.AudioSttPricePerHour,
+		AudioRealtimePricePerMin:        req.AudioRealtimePricePerMin.value,
+		AudioTTSPricePerMillionChars:    req.AudioTtsPricePerMillionChars.value,
+		AudioSTTPricePerHour:            req.AudioSttPricePerHour.value,
 		ClaudeCodeOnly:                  req.ClaudeCodeOnly,
 		FallbackGroupID:                 req.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: req.FallbackGroupIDOnInvalidRequest,
@@ -695,73 +742,76 @@ func (h *GroupHandler) Update(c *gin.Context) {
 	}
 
 	group, err := h.adminService.UpdateGroup(c.Request.Context(), groupID, &service.UpdateGroupInput{
-		I18n:                            req.I18n,
-		Name:                            req.Name,
-		Description:                     req.Description,
-		Platform:                        req.Platform,
-		RateMultiplier:                  req.RateMultiplier,
-		IsExclusive:                     req.IsExclusive,
-		Status:                          req.Status,
-		SubscriptionType:                req.SubscriptionType,
-		DailyLimitUSD:                   req.DailyLimitUSD.ToServiceInput(),
-		DailyLimitUSDProvided:           req.DailyLimitUSD.IsSet(),
-		WeeklyLimitUSD:                  req.WeeklyLimitUSD.ToServiceInput(),
-		WeeklyLimitUSDProvided:          req.WeeklyLimitUSD.IsSet(),
-		MonthlyLimitUSD:                 req.MonthlyLimitUSD.ToServiceInput(),
-		MonthlyLimitUSDProvided:         req.MonthlyLimitUSD.IsSet(),
-		AllowImageGeneration:            req.AllowImageGeneration,
-		ImageCountBilling:               req.ImageCountBilling,
-		PeakRateEnabled:                 req.PeakRateEnabled,
-		PeakStart:                       req.PeakStart,
-		PeakEnd:                         req.PeakEnd,
-		PeakRateMultiplier:              req.PeakRateMultiplier,
-		ProfitControlEnabled:            req.ProfitControlEnabled,
-		ProfitMinMargin:                 req.ProfitMinMargin,
-		ProfitSafetyBuffer:              req.ProfitSafetyBuffer,
-		ImageRateIndependent:            req.ImageRateIndependent,
-		ImageRateMultiplier:             req.ImageRateMultiplier,
-		ImagePrice1K:                    req.ImagePrice1K,
-		ImagePrice2K:                    req.ImagePrice2K,
-		ImagePrice4K:                    req.ImagePrice4K,
-		VideoRateIndependent:            req.VideoRateIndependent,
-		VideoRateMultiplier:             req.VideoRateMultiplier,
-		SearchPricePer1K:                req.SearchPricePer1K.value,
-		SearchPriceProvided:             req.SearchPricePer1K.set,
-		WebSearchPricePerCall:           req.WebSearchPricePerCall.value,
-		WebSearchPriceProvided:          req.WebSearchPricePerCall.set,
-		VideoPrice480P:                  req.VideoPrice480P,
-		VideoPrice720P:                  req.VideoPrice720P,
-		VideoPrice1080P:                 req.VideoPrice1080P,
-		VideoModelPrices:                req.VideoModelPrices,
-		AudioRealtimePricePerMin:        req.AudioRealtimePricePerMin,
-		AudioTTSPricePerMillionChars:    req.AudioTtsPricePerMillionChars,
-		AudioSTTPricePerHour:            req.AudioSttPricePerHour,
-		ClaudeCodeOnly:                  req.ClaudeCodeOnly,
-		FallbackGroupID:                 req.FallbackGroupID,
-		FallbackGroupIDOnInvalidRequest: req.FallbackGroupIDOnInvalidRequest,
-		ModelRouting:                    req.ModelRouting,
-		ModelRoutingEnabled:             req.ModelRoutingEnabled,
-		MCPXMLInject:                    req.MCPXMLInject,
-		SupportedModelScopes:            req.SupportedModelScopes,
-		AllowMessagesDispatch:           req.AllowMessagesDispatch,
-		AllowLive:                       req.AllowLive,
-		RequireOAuthOnly:                req.RequireOAuthOnly,
-		RequirePrivacySet:               req.RequirePrivacySet,
-		DefaultMappedModel:              req.DefaultMappedModel,
-		MessagesDispatchModelConfig:     req.MessagesDispatchModelConfig,
-		ModelsListConfig:                req.ModelsListConfig,
-		ModelAllowlist:                  req.ModelAllowlist,
-		CodexModelsManifestConfig:       req.CodexModelsManifestConfig,
-		RPMLimit:                        req.RPMLimit,
-		LongContextPricingEnabled:       req.LongContextPricingEnabled,
-		ModelPricing:                    req.ModelPricing,
-		FailoverOnAnyError:              req.FailoverOnAnyError,
-		ForceOpenAIFast:                 req.ForceOpenAIFast,
-		FreeOpenAIFast:                  req.FreeOpenAIFast,
-		MaxReasoningEffort:              req.MaxReasoningEffort,
-		ReasoningEffortMappings:         req.ReasoningEffortMappings,
-		MaxReasoningEffortOverLimit:     req.MaxReasoningEffortOverLimit,
-		CopyAccountsFromGroupIDs:        req.CopyAccountsFromGroupIDs,
+		I18n:                                 req.I18n,
+		Name:                                 req.Name,
+		Description:                          req.Description,
+		Platform:                             req.Platform,
+		RateMultiplier:                       req.RateMultiplier,
+		IsExclusive:                          req.IsExclusive,
+		Status:                               req.Status,
+		SubscriptionType:                     req.SubscriptionType,
+		DailyLimitUSD:                        req.DailyLimitUSD.ToServiceInput(),
+		DailyLimitUSDProvided:                req.DailyLimitUSD.IsSet(),
+		WeeklyLimitUSD:                       req.WeeklyLimitUSD.ToServiceInput(),
+		WeeklyLimitUSDProvided:               req.WeeklyLimitUSD.IsSet(),
+		MonthlyLimitUSD:                      req.MonthlyLimitUSD.ToServiceInput(),
+		MonthlyLimitUSDProvided:              req.MonthlyLimitUSD.IsSet(),
+		AllowImageGeneration:                 req.AllowImageGeneration,
+		ImageCountBilling:                    req.ImageCountBilling,
+		PeakRateEnabled:                      req.PeakRateEnabled,
+		PeakStart:                            req.PeakStart,
+		PeakEnd:                              req.PeakEnd,
+		PeakRateMultiplier:                   req.PeakRateMultiplier,
+		ProfitControlEnabled:                 req.ProfitControlEnabled,
+		ProfitMinMargin:                      req.ProfitMinMargin,
+		ProfitSafetyBuffer:                   req.ProfitSafetyBuffer,
+		ImageRateIndependent:                 req.ImageRateIndependent,
+		ImageRateMultiplier:                  req.ImageRateMultiplier,
+		ImagePrice1K:                         req.ImagePrice1K,
+		ImagePrice2K:                         req.ImagePrice2K,
+		ImagePrice4K:                         req.ImagePrice4K,
+		VideoRateIndependent:                 req.VideoRateIndependent,
+		VideoRateMultiplier:                  req.VideoRateMultiplier,
+		SearchPricePer1K:                     req.SearchPricePer1K.value,
+		SearchPriceProvided:                  req.SearchPricePer1K.set,
+		WebSearchPricePerCall:                req.WebSearchPricePerCall.value,
+		WebSearchPriceProvided:               req.WebSearchPricePerCall.set,
+		VideoPrice480P:                       req.VideoPrice480P,
+		VideoPrice720P:                       req.VideoPrice720P,
+		VideoPrice1080P:                      req.VideoPrice1080P,
+		VideoModelPrices:                     req.VideoModelPrices,
+		AudioRealtimePricePerMin:             req.AudioRealtimePricePerMin.value,
+		AudioRealtimePricePerMinProvided:     req.AudioRealtimePricePerMin.set,
+		AudioTTSPricePerMillionChars:         req.AudioTtsPricePerMillionChars.value,
+		AudioTTSPricePerMillionCharsProvided: req.AudioTtsPricePerMillionChars.set,
+		AudioSTTPricePerHour:                 req.AudioSttPricePerHour.value,
+		AudioSTTPricePerHourProvided:         req.AudioSttPricePerHour.set,
+		ClaudeCodeOnly:                       req.ClaudeCodeOnly,
+		FallbackGroupID:                      req.FallbackGroupID,
+		FallbackGroupIDOnInvalidRequest:      req.FallbackGroupIDOnInvalidRequest,
+		ModelRouting:                         req.ModelRouting,
+		ModelRoutingEnabled:                  req.ModelRoutingEnabled,
+		MCPXMLInject:                         req.MCPXMLInject,
+		SupportedModelScopes:                 req.SupportedModelScopes,
+		AllowMessagesDispatch:                req.AllowMessagesDispatch,
+		AllowLive:                            req.AllowLive,
+		RequireOAuthOnly:                     req.RequireOAuthOnly,
+		RequirePrivacySet:                    req.RequirePrivacySet,
+		DefaultMappedModel:                   req.DefaultMappedModel,
+		MessagesDispatchModelConfig:          req.MessagesDispatchModelConfig,
+		ModelsListConfig:                     req.ModelsListConfig,
+		ModelAllowlist:                       req.ModelAllowlist,
+		CodexModelsManifestConfig:            req.CodexModelsManifestConfig,
+		RPMLimit:                             req.RPMLimit,
+		LongContextPricingEnabled:            req.LongContextPricingEnabled,
+		ModelPricing:                         req.ModelPricing,
+		FailoverOnAnyError:                   req.FailoverOnAnyError,
+		ForceOpenAIFast:                      req.ForceOpenAIFast,
+		FreeOpenAIFast:                       req.FreeOpenAIFast,
+		MaxReasoningEffort:                   req.MaxReasoningEffort,
+		ReasoningEffortMappings:              req.ReasoningEffortMappings,
+		MaxReasoningEffortOverLimit:          req.MaxReasoningEffortOverLimit,
+		CopyAccountsFromGroupIDs:             req.CopyAccountsFromGroupIDs,
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)
