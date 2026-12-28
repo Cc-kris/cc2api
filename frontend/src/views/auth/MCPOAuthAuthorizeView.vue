@@ -138,15 +138,16 @@ function readCurrentSubject(): SubjectIdentity | null {
   if (storeUserId === undefined || storeUserId === null || !storeToken || !storageToken || storeToken !== storageToken) {
     return null
   }
-  if (rawStorageUser !== null) {
-    try {
-      const parsed = JSON.parse(rawStorageUser) as { id?: unknown } | null
-      if (!parsed || parsed.id !== storeUserId) {
-        return null
-      }
-    } catch {
+  if (rawStorageUser === null) {
+    return null
+  }
+  try {
+    const parsed = JSON.parse(rawStorageUser) as { id?: unknown } | null
+    if (!parsed || parsed.id !== storeUserId) {
       return null
     }
+  } catch {
+    return null
   }
   return {
     subjectUserId: storeUserId,

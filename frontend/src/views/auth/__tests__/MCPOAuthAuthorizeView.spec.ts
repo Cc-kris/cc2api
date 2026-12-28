@@ -60,6 +60,7 @@ beforeEach(() => {
   vi.resetAllMocks()
   localStorage.clear()
   localStorage.setItem('auth_token', 'token-user-1')
+  localStorage.setItem('auth_user', JSON.stringify({ id: 1, email: 'user@example.com' }))
   reactiveAuth.isAdmin = false
   reactiveAuth.token = 'token-user-1'
   reactiveAuth.user = { id: 1, email: 'user@example.com' }
@@ -225,6 +226,15 @@ describe('MCP OAuth consent', () => {
     reactiveAuth.user = { id: 1, email: 'user1@example.com' }
     reactiveAuth.token = 'token-user-1'
     localStorage.setItem('auth_token', 'token-user-2')
+    const wrapper = render()
+    await flushPromises()
+    expect(previewAuthorization).not.toHaveBeenCalled()
+    expect(wrapper.get('[role="alert"]').text()).toBe('mcp.sessionChanged')
+    expect(wrapper.find('form').exists()).toBe(false)
+  })
+
+  it('rejects consent before preview when persisted auth_user is missing', async () => {
+    localStorage.removeItem('auth_user')
     const wrapper = render()
     await flushPromises()
     expect(previewAuthorization).not.toHaveBeenCalled()
