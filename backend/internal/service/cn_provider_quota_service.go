@@ -84,7 +84,7 @@ func (s *CNProviderQuotaSnapshot) display(now time.Time) *CNProviderQuotaDisplay
 
 // CNProviderQuotaDisplay returns cached quota without refreshing the provider.
 func (a *Account) CNProviderQuotaDisplay() *CNProviderQuotaDisplay {
-	if a == nil || !isDomesticOpenAICompatiblePlatform(a.Platform) || IsOllamaCloudUsageAccount(a) {
+	if a == nil || !isDomesticOpenAICompatiblePlatform(a.Platform) || IsOllamaCloudUsageAccount(a) || IsOpenCodeGoUsageAccount(a) {
 		return nil
 	}
 	raw := a.Extra[CNQuotaSnapshotExtraKey]
@@ -203,7 +203,7 @@ func (s *CNProviderQuotaService) cachedSnapshot(account *Account, now time.Time,
 }
 
 func (s *CNProviderQuotaService) getSnapshot(ctx context.Context, account *Account, lookup cnQuotaLookup) (*CNProviderQuotaSnapshot, error) {
-	if account == nil || !account.IsCNProvider() || (IsOllamaCloudUsageAccount(account) && OllamaCloudUsageKeyGroup(account) != "") {
+	if account == nil || (!account.IsCNProvider() && !account.IsOpenCodeGoPlan()) || (IsOllamaCloudUsageAccount(account) && OllamaCloudUsageKeyGroup(account) != "") {
 		return &CNProviderQuotaSnapshot{State: "unknown"}, nil
 	}
 	id := account.ID
@@ -377,6 +377,8 @@ func (f *HTTPCNProviderQuotaFetcher) FetchQuota(ctx context.Context, account *Ac
 		switch provider {
 		case PlatformKimi:
 			quotaURL = kimiQuotaURL(account.codingPlanBaseURL())
+		case PlatformOpenCodeGo:
+			quotaURL = openCodeGoQuotaURL(account.codingPlanBaseURL())
 		case PlatformZhipu:
 			quotaURL = zhipuQuotaURL(account.codingPlanBaseURL())
 			zhipuOrg = strings.TrimSpace(account.GetCredential("zhipu_organization"))

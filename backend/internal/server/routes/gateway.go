@@ -180,7 +180,7 @@ func RegisterGatewayRoutes(
 			case service.PlatformGrok:
 				h.OpenAIGateway.GrokCountTokens(c)
 				return
-			case service.PlatformOpenAI:
+			case service.PlatformOpenAI, service.PlatformOpenCodeGo:
 				h.OpenAIGateway.CountTokens(c)
 				return
 			}

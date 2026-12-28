@@ -598,15 +598,24 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	ctx := c.Request.Context()
 	mode = normalizeAccountTestMode(mode)
 
-	// Default to openai.DefaultTestModel for OpenAI testing
-	testModelID := modelID
+	// Default to provider-specific default test model (e.g. glm-5.3 for OpenCode),
+	// falling back to openai.DefaultTestModel.
+	testModelID := strings.TrimSpace(modelID)
+	if testModelID == "" {
+		testModelID = account.providerDefaultTestModel()
+	}
 	if testModelID == "" {
 		testModelID = openai.DefaultTestModel
 	}
 
 	// Align test routing with gateway behavior: OpenAI accounts apply normal
-	// account model mapping, and compact mode applies compact-only mapping on top.
+	// account model mapping before protocol probe resolution, and compact mode
+	// applies compact-only mapping on top.
 	testModelID = account.GetMappedModel(testModelID)
+	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(testModelID) {
+		msg := fmt.Sprintf("model %q is not supported on OpenCode standard gateway (gemini models require Google SDK endpoint, jev models require System One endpoint)", testModelID)
+		return s.sendErrorAndEnd(c, msg)
+	}
 	if mode == AccountTestModeCompact {
 		return s.testOpenAICompactConnection(c, account, testModelID)
 	}
@@ -656,21 +665,28 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		}
 
 		probeProtocol := account.GetOpenAIAPIProtocol()
-		if probeProtocol == OpenAIAPIProtocolResponses && account.Platform != PlatformDeepSeek &&
-			!account.UsesNativeResponsesForDomesticProvider() {
-			// Domestic accounts without native Responses support use the
-			// configured Chat endpoint, matching the gateway bridge.
-			probeProtocol = OpenAIAPIProtocolChat
-		}
-		if probeProtocol == OpenAIAPIProtocolAdaptive {
-			if account.UsesNativeResponsesForDomesticProvider() {
-				probeProtocol = OpenAIAPIProtocolResponses
-			} else if !account.IsOpenAICompatible() && openai_compat.ShouldUseResponsesAPI(account.Extra) {
-				probeProtocol = OpenAIAPIProtocolResponses
-			} else if account.Platform == PlatformOpenAI && openai_compat.ShouldUseResponsesAPI(account.Extra) {
-				probeProtocol = OpenAIAPIProtocolResponses
-			} else {
+		if account.routesByModel() {
+			probeProtocol = account.resolveModelRoutedProtocol(testModelID)
+			if s.openaiGatewayService != nil {
+				probeProtocol = s.openaiGatewayService.resolveUpstreamProtocolFor(ctx, account, "", testModelID)
+			}
+		} else {
+			if probeProtocol == OpenAIAPIProtocolResponses && account.Platform != PlatformDeepSeek &&
+				!account.UsesNativeResponsesForDomesticProvider() {
+				// Domestic accounts without native Responses support use the
+				// configured Chat endpoint, matching the gateway bridge.
 				probeProtocol = OpenAIAPIProtocolChat
+			}
+			if probeProtocol == OpenAIAPIProtocolAdaptive {
+				if account.UsesNativeResponsesForDomesticProvider() {
+					probeProtocol = OpenAIAPIProtocolResponses
+				} else if !account.IsOpenAICompatible() && openai_compat.ShouldUseResponsesAPI(account.Extra) {
+					probeProtocol = OpenAIAPIProtocolResponses
+				} else if account.Platform == PlatformOpenAI && openai_compat.ShouldUseResponsesAPI(account.Extra) {
+					probeProtocol = OpenAIAPIProtocolResponses
+				} else {
+					probeProtocol = OpenAIAPIProtocolChat
+				}
 			}
 		}
 		baseURL := account.GetOpenAIBaseURLForProtocol(probeProtocol)
@@ -743,8 +759,11 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		// 与真实转发同一套 Codex 身份（V02-T15，上游 account_test_service.go:932-942）。
 		applyAccountTestCodexIdentity(req.Header, credentialAccount)
 	}
+	// 官方 OpenCode / Command Code 上游收敛为规范客户端 UA，与真实转发路径一致。
+	applyOpenCodeUpstreamUserAgent(credentialAccount, apiURL, req.Header)
 	// 账号级请求头覆写（仅 enabled 的 eligible api-key 账号生效；OAuth 路径 no-op）
 	credentialAccount.ApplyHeaderOverrides(req.Header)
+	applyOpenCodeSessionHeader(c, credentialAccount, apiURL, req.Header, payloadBytes)
 
 	// Get proxy URL
 	proxyURL := ""
@@ -791,6 +810,18 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	return s.processOpenAIStream(c, resp.Body)
 }
 
+func (s *AccountTestService) testOpenCodeGoAccountConnection(c *gin.Context, account *Account, modelID string, prompt string) error {
+	testModelID := strings.TrimSpace(modelID)
+	if testModelID == "" {
+		testModelID = DefaultOpenCodeGoTestModel
+	}
+	testModelID = account.GetMappedModel(testModelID)
+	if IsOpenCodeUnsupportedModel(testModelID) {
+		return fmt.Errorf("model %q is not supported on OpenCode standard gateway (gemini models require Google SDK endpoint, jev models require System One endpoint)", testModelID)
+	}
+	return s.testOpenAIAccountConnection(c, account, modelID, prompt, AccountTestModeDefault)
+}
+
 func (s *AccountTestService) testGrokAccountConnection(c *gin.Context, account *Account, modelID string) error {
 	return s.testGrokAccountMode(c, account, modelID, "", AccountTestModeDefault, AccountTestOptions{})
 }
@@ -828,8 +859,11 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+authToken)
+	// 官方 OpenCode / Command Code 上游收敛为规范客户端 UA，与真实转发路径一致。
+	applyOpenCodeUpstreamUserAgent(account, apiURL, req.Header)
 	// 账号级请求头覆写（仅 enabled 的 eligible api-key 账号生效；OAuth 路径 no-op）
 	account.ApplyHeaderOverrides(req.Header)
+	applyOpenCodeSessionHeader(c, account, apiURL, req.Header, payloadBytes)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -886,8 +920,11 @@ func (s *AccountTestService) testOpenAIAnthropicMessagesConnection(c *gin.Contex
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("anthropic-version", "2023-06-01")
 	req.Header.Set("x-api-key", authToken)
+	// 官方 OpenCode / Command Code 上游收敛为规范客户端 UA，与真实转发路径一致。
+	applyOpenCodeUpstreamUserAgent(account, apiURL, req.Header)
 	// 账号级请求头覆写（仅 enabled 的 eligible api-key 账号生效；OAuth 路径 no-op）
 	account.ApplyHeaderOverrides(req.Header)
+	applyOpenCodeSessionHeader(c, account, apiURL, req.Header, payloadBytes)
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()

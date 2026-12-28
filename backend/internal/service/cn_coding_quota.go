@@ -74,6 +74,9 @@ func parseCNCodingTiers(provider string, body []byte) []CNQuotaTier {
 	if provider == PlatformZhipu {
 		return parseZhipuTokenTiers(gjson.GetBytes(body, "data"))
 	}
+	if provider == PlatformOpenCodeGo {
+		return parseOpenCodeGoUsageTiers(body)
+	}
 	if provider != PlatformKimi {
 		return nil
 	}
@@ -165,6 +168,40 @@ func parseZhipuTokenTiers(data gjson.Result) []CNQuotaTier {
 		if tier, set := windows[window]; set {
 			tiers = append(tiers, tier)
 		}
+	}
+	return tiers
+}
+
+func parseOpenCodeGoUsageTiers(body []byte) []CNQuotaTier {
+	usage := gjson.GetBytes(body, "usage")
+	if !usage.Exists() {
+		return nil
+	}
+	var tiers []CNQuotaTier
+	for _, item := range []struct {
+		key    string
+		window string
+	}{
+		{key: "rolling", window: "5h"},
+		{key: "weekly", window: "weekly"},
+		{key: "monthly", window: "monthly"},
+	} {
+		node := usage.Get(item.key)
+		if !node.Exists() {
+			continue
+		}
+		used, ok := cnCodingNumber(node.Get("percent"))
+		if !ok {
+			continue
+		}
+		if used < 0 {
+			used = 0
+		}
+		tiers = append(tiers, CNQuotaTier{
+			Window:      item.window,
+			UsedPercent: used,
+			ResetAt:     cnCodingReset(node.Get("resetsAt")),
+		})
 	}
 	return tiers
 }

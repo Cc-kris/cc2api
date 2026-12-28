@@ -474,18 +474,20 @@ func (s *AccountUsageService) readUsage(ctx context.Context, account *Account, o
 		return NewOllamaUsageService(s.usageLogRepo).localEstimate(ctx, accountID, now)
 	}
 
-	if isDomesticOpenAICompatiblePlatform(account.Platform) {
+	if isDomesticOpenAICompatiblePlatform(account.Platform) || account.IsOpenCodeGo() {
 		if !opts.monitor && s.cnQuotaService == nil && s.cnBalanceService == nil {
 			return &UsageInfo{Source: "unknown", ErrorCode: "quota_unconfigured", Error: "domestic provider quota resolver is not configured"}, nil
 		}
 		var snapshot *CNProviderQuotaSnapshot
 		var err error
 		if opts.monitor {
-			if account.GetAccountMode() == AccountModeCoding {
+			if account.GetAccountMode() == AccountModeCoding || account.IsOpenCodeGoPlan() {
 				if s.cnQuotaService == nil {
 					return nil, fmt.Errorf("domestic coding quota resolver is not configured")
 				}
 				snapshot, err = s.cnQuotaService.QueryUsageForAccount(ctx, account)
+			} else if account.IsOpenCodeGo() {
+				return nil, ErrChannelMonitorAccountNotSupportable
 			} else {
 				if s.cnBalanceService == nil {
 					return nil, fmt.Errorf("domestic balance resolver is not configured")
@@ -497,6 +499,14 @@ func (s *AccountUsageService) readUsage(ctx context.Context, account *Account, o
 				// A balance is not a usage window. Only its health is projected.
 				return &UsageInfo{Source: snapshot.State, UpdatedAt: &snapshot.FetchedAt, cnBalance: snapshot}, nil
 			}
+		} else if account.IsOpenCodeGo() {
+			if !account.IsOpenCodeGoPlan() {
+				return &UsageInfo{Source: "unknown", ErrorCode: "quota_unconfigured"}, nil
+			}
+			if s.cnQuotaService == nil {
+				return &UsageInfo{Source: "unknown", ErrorCode: "quota_unconfigured", Error: "opencode go quota resolver is not configured"}, nil
+			}
+			snapshot, err = s.cnQuotaService.GetSnapshot(ctx, account, forceProbe)
 		} else if s.cnBalanceService != nil {
 			_, snapshot, err = s.cnBalanceService.GetBalance(ctx, account, forceProbe)
 		} else {

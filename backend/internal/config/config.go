@@ -2025,6 +2025,7 @@ func setDefaults() {
 		"api.z.ai",
 		"api.deepseek.com",
 		"api.minimaxi.com",
+		"opencode.ai",
 		"generativelanguage.googleapis.com",
 		"cloudcode-pa.googleapis.com",
 		"*.openai.azure.com",

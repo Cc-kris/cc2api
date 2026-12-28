@@ -231,16 +231,16 @@ func TestProviderProfile_BaseURLGetterPrecedenceConsistency(t *testing.T) {
 }
 
 func TestProviderProfile_ProfilesMatchInitialThreePlatforms(t *testing.T) {
-	// V11-R01 首批仅登记 kimi / zhipu / deepseek 三家。
-	require.Len(t, providerProfiles, 3)
+	// 已登记 kimi / zhipu / deepseek / opencode_go 四家多协议供应商。
+	require.Len(t, providerProfiles, 4)
 
 	for _, platform := range []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
 		PlatformSeedace, PlatformOllama,
-		PlatformKimi, PlatformZhipu, PlatformDeepSeek,
-		PlatformComposite, "", "minimax", "opencode_go", "cline", "command_code",
+		PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformOpenCodeGo,
+		PlatformComposite, "", "minimax", "cline", "command_code",
 	} {
-		want := platform == PlatformKimi || platform == PlatformZhipu || platform == PlatformDeepSeek
+		want := platform == PlatformKimi || platform == PlatformZhipu || platform == PlatformDeepSeek || platform == PlatformOpenCodeGo
 		require.Equal(t, want, IsMultiProtocolAPIKeyProvider(platform), platform)
 		require.Equal(t, want, LookupProviderProfile(platform) != nil, platform)
 	}
@@ -249,7 +249,11 @@ func TestProviderProfile_ProfilesMatchInitialThreePlatforms(t *testing.T) {
 		require.Equal(t, platform, profile.Platform)
 		_, ok := profile.Modes[profile.DefaultMode]
 		require.True(t, ok, "%s default mode %q must be registered", platform, profile.DefaultMode)
-		require.Equal(t, ProviderRoutingByInbound, profile.Routing, platform)
+		wantRouting := ProviderRoutingByInbound
+		if platform == PlatformOpenCodeGo {
+			wantRouting = ProviderRoutingByModel
+		}
+		require.Equal(t, wantRouting, profile.Routing, platform)
 	}
 }
 

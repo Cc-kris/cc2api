@@ -374,8 +374,10 @@ func modelProtocolCatalogKey(account *Account, rawURL string) string {
 }
 
 // applyMultiProtocolCatalogUserAgent 为有官方 UA 约定的多协议目录端点写入默认 UA。
-// 后续平台（如 OpenCode / Command Code）接入时在此扩展；调用方会在之后应用账号请求头覆写。
-func applyMultiProtocolCatalogUserAgent(_ *Account, _ string, _ http.Header) {}
+// 调用方会在之后应用账号请求头覆写。
+func applyMultiProtocolCatalogUserAgent(account *Account, targetURL string, headers http.Header) {
+	applyOpenCodeUpstreamUserAgent(account, targetURL, headers)
+}
 
 // modelProtocolCatalogHeaders 构造目录请求头，账号请求头覆写始终优先于默认头。
 // 在请求时构造，后台刷新不再读取账号对象。

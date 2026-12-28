@@ -169,8 +169,9 @@ func (s *OpenAIGatewayService) sendNativeAnthropicUpstreamRequest(
 	if err != nil {
 		return nil, fmt.Errorf("invalid anthropic base_url: %w", err)
 	}
+	targetURL := buildOpenAIEndpointURL(validatedURL, "/v1/messages")
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
-	req, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, buildOpenAIEndpointURL(validatedURL, "/v1/messages"), bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(payload))
 	releaseUpstreamCtx()
 	if err != nil {
 		return nil, fmt.Errorf("build Anthropic Messages request: %w", err)
@@ -182,7 +183,9 @@ func (s *OpenAIGatewayService) sendNativeAnthropicUpstreamRequest(
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
 	}
+	applyOpenCodeUpstreamUserAgent(account, targetURL, req.Header)
 	account.ApplyHeaderOverrides(req.Header)
+	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, payload)
 	proxyURL := ""
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()

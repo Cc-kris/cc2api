@@ -13,21 +13,24 @@ var (
 	legacyDisplayOrder = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
 		PlatformSeedace, PlatformOllama, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformOpenCodeGo,
 	}
 	// legacyQuotaPlatforms 对应 service/domain_constants.go 改造前的 AllowedQuotaPlatforms。
 	legacyQuotaPlatforms = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
 		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformOpenCodeGo,
 	}
 	// legacyGroupPlatforms 对应 handler/admin/group_handler.go 改造前的 oneof 列表。
 	legacyGroupPlatforms = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
 		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformOpenCodeGo,
 	}
 	// legacyOpenAIGateway 对应 server/routes/gateway.go 改造前的 isOpenAICompatiblePlatform。
 	legacyOpenAIGateway = []string{
 		PlatformOpenAI, PlatformGrok,
-		PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformOpenCodeGo,
 	}
 )
 
@@ -50,11 +53,11 @@ func TestPlatformListMatchesLegacyLists(t *testing.T) {
 }
 
 func TestPlatformCatalogSeedaceAndOllama(t *testing.T) {
-	require.Len(t, ConcretePlatformIDs(), 10)
+	require.Len(t, ConcretePlatformIDs(), 11)
 	require.Contains(t, ConcretePlatformIDs(), PlatformSeedace)
 	require.Contains(t, ConcretePlatformIDs(), PlatformOllama)
 
-	require.Len(t, QuotaPlatformIDs(), 9)
+	require.Len(t, QuotaPlatformIDs(), 10)
 
 	require.True(t, IsGroupPlatform(PlatformSeedace))
 	require.False(t, IsGroupPlatform(PlatformOllama))

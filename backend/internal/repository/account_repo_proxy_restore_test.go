@@ -112,6 +112,8 @@ func TestRestoreProxyStatementGuardsProbeClear(t *testing.T) {
 
 	require.Contains(t, sqlText, "a.type = $7::text AND a.proxy_id IS DISTINCT FROM $1::bigint",
 		"the clear is gated on the account type and on the binding actually moving")
-	require.Regexp(t, regexp.MustCompile(`CASE\s+WHEN a\.type = \$7::text AND a\.proxy_id IS DISTINCT FROM \$1::bigint\s+THEN COALESCE\(a\.extra, '\{\}'::jsonb\) - \$8::text\s+ELSE a\.extra END`), sqlText,
-		"the probe key is subtracted only inside the guarded CASE branch")
+	require.Regexp(t, regexp.MustCompile(`CASE\s+WHEN a\.type = \$7::text AND a\.proxy_id IS DISTINCT FROM \$1::bigint\s+THEN COALESCE\(a\.extra, '\{\}'::jsonb\) - \$8::text - 'opencode_go_usage_snapshot'\s+ELSE a\.extra END`), sqlText,
+		"both billing probe and opencode_go_usage_snapshot keys are subtracted only inside the guarded CASE branch")
+	require.NotContains(t, sqlText, "opencode_go_usage_auto_refresh",
+		"restoring proxy must preserve opencode_go_usage_auto_refresh")
 }

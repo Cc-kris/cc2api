@@ -137,7 +137,7 @@ func TestRoutesByModelOnlyForAggregators(t *testing.T) {
 
 	for platform, profile := range providerProfiles {
 		account := &Account{Platform: platform}
-		want := platform == testCatalogAggregatorPlatform
+		want := platform == testCatalogAggregatorPlatform || platform == PlatformOpenCodeGo
 		require.Equal(t, want, account.routesByModel(), platform)
 		require.Equal(t, want, profile.Routing == ProviderRoutingByModel, platform)
 		require.Equal(t, !want, account.RoutesProtocolByInbound(), platform)

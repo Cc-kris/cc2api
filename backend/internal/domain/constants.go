@@ -31,6 +31,9 @@ const (
 	PlatformKimi        = "kimi"
 	PlatformZhipu       = "zhipu"
 	PlatformDeepSeek    = "deepseek"
+	// PlatformOpenCodeGo 是 OpenCode 平台（账号类型 Zen 按量 / Go 订阅）。
+	// 值保持 opencode_go 以兼容已落库的账号、分组、配额与 Composite 路由。
+	PlatformOpenCodeGo = "opencode_go"
 	// PlatformComposite 仅为后续组合分组能力保留，不登记为具体平台。
 	PlatformComposite = "composite"
 )

@@ -1374,6 +1374,8 @@ func (a *Account) IsSeedaceURLRelayEnabled() bool {
 const (
 	AccountModePayG   = "payg"
 	AccountModeCoding = "coding"
+	AccountModeGo     = "go"
+	AccountModeZen    = "zen"
 )
 
 func (a *Account) GetAccountMode() string {
@@ -1413,7 +1415,13 @@ func (a *Account) codingPlanBaseURL() string {
 // GetCodingPlanProvider only recognizes official endpoints. Relay keys must
 // never be sent to a vendor simply because the URL contains its name.
 func (a *Account) GetCodingPlanProvider() string {
-	if a == nil || !a.IsCNProvider() || a.Type != AccountTypeAPIKey || a.GetAccountMode() != AccountModeCoding {
+	if a == nil || a.Type != AccountTypeAPIKey {
+		return ""
+	}
+	if a.IsOpenCodeGoPlan() {
+		return PlatformOpenCodeGo
+	}
+	if !a.IsCNProvider() || a.GetAccountMode() != AccountModeCoding {
 		return ""
 	}
 	base := a.codingPlanBaseURL()

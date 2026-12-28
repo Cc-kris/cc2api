@@ -16,12 +16,17 @@ import (
 //   - 其它平台沿用分组开关。
 //
 // 本分支不登记 composite 平台（无法创建 composite 分组），故不处理目标平台解析。
-func allowOpenAICompatibleMessagesDispatch(_ *gin.Context, apiKey *service.APIKey) bool {
+func allowOpenAICompatibleMessagesDispatch(c *gin.Context, apiKey *service.APIKey) bool {
 	if apiKey == nil || apiKey.Group == nil {
 		return true
 	}
 	platform := apiKey.Group.Platform
-	if platform == service.PlatformGrok || domain.IsCNProviderPlatform(platform) {
+	if platform == service.PlatformComposite && c != nil && c.Request != nil {
+		if target, ok := service.ResolvedTargetPlatformFromContext(c.Request.Context()); ok {
+			platform = target
+		}
+	}
+	if platform == service.PlatformGrok || platform == service.PlatformOpenCodeGo || domain.IsCNProviderPlatform(platform) {
 		return true
 	}
 	return apiKey.Group.AllowMessagesDispatch

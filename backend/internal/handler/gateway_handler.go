@@ -1191,6 +1191,8 @@ func (h *GatewayHandler) writeModelCatalog(c *gin.Context, modelID string) {
 		writeCatalogModels(c, models, modelID, func(m openai.Model) string { return m.ID })
 	case service.PlatformGemini:
 		writeCatalogModels(c, geminicli.DefaultModels, modelID, func(m geminicli.Model) string { return m.ID })
+	case service.PlatformOpenCodeGo:
+		writeCatalogModels(c, claudeModelsFromIDs(service.DefaultOpenCodeGoModelIDs()), modelID, func(m claude.Model) string { return m.ID })
 	default:
 		writeCatalogModels(c, claude.DefaultModels, modelID, func(m claude.Model) string { return m.ID })
 	}

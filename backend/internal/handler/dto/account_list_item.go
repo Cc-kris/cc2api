@@ -18,8 +18,9 @@ type AccountListItem struct {
 	Notes                           *string        `json:"notes"`
 	Platform                        string         `json:"platform"`
 	Type                            string         `json:"type"`
-	OllamaCloudUsageEligible        bool           `json:"ollama_cloud_usage_eligible"`
-	OllamaCloudSessionConfigured    bool           `json:"ollama_cloud_session_configured"`
+	OllamaCloudUsageEligible        bool                          `json:"ollama_cloud_usage_eligible"`
+	OllamaCloudSessionConfigured    bool                          `json:"ollama_cloud_session_configured"`
+	OpenCodeGoUsage                 *service.OpenCodeGoUsageState `json:"opencode_go_usage,omitempty"`
 	Extra                           map[string]any `json:"extra"`
 	ProxyID                         *int64         `json:"proxy_id"`
 	Concurrency                     int            `json:"concurrency"`
@@ -101,6 +102,7 @@ func AccountListItemFromService(a *service.Account) *AccountListItem {
 		OllamaCloudUsageEligible:        full.OllamaCloudUsageEligible,
 		CNProviderQuotaSnapshot:         full.CNProviderQuotaSnapshot,
 		OllamaCloudSessionConfigured:    full.OllamaCloudSessionConfigured,
+		OpenCodeGoUsage:                 full.OpenCodeGoUsage,
 		Extra:                           full.Extra,
 		ProxyID:                         full.ProxyID,
 		Concurrency:                     full.Concurrency,

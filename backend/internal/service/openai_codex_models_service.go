@@ -217,7 +217,7 @@ func compositeCodexManifestModelIDs(routes []CompositeModelRoute) []string {
 			continue
 		}
 		switch decision.TargetPlatform {
-		case PlatformOpenAI, PlatformGrok, PlatformDeepSeek:
+		case PlatformOpenAI, PlatformGrok, PlatformDeepSeek, PlatformOpenCodeGo:
 			modelIDs = append(modelIDs, modelID)
 		}
 	}
@@ -1248,7 +1248,7 @@ func groupCodexModelSupportsImageInput(
 			return false
 		}
 	}
-	if platform != PlatformOpenAI && platform != PlatformGrok && platform != PlatformDeepSeek {
+	if platform != PlatformOpenAI && platform != PlatformGrok && platform != PlatformDeepSeek && platform != PlatformOpenCodeGo {
 		return false
 	}
 
@@ -1319,6 +1319,9 @@ func groupCodexModelSupportsSearchTool(
 // search capability cannot drift from the actual forwarding path.
 func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {
 	if account == nil || account.Type != AccountTypeAPIKey {
+		return false
+	}
+	if account.routesByModel() {
 		return false
 	}
 	if account.IsCNProvider() {
@@ -1409,7 +1412,7 @@ func accountCodexModelSupportsImageInput(account *Account, upstreamModel string)
 		return false
 	}
 	switch account.Platform {
-	case PlatformOpenAI, PlatformDeepSeek:
+	case PlatformOpenAI, PlatformDeepSeek, PlatformOpenCodeGo:
 		if metadata, ok := account.GetUpstreamModelMetadata(upstreamModel); ok {
 			if modalities := normalizeCodexInputModalities(metadata.InputModalities); len(modalities) > 0 {
 				// Official GPT-6 Astra metadata briefly shipped with a stale

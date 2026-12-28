@@ -63,6 +63,11 @@ func (g *Group) ResolveMessagesDispatchModel(requestedModel string) string {
 	if requestedModel == "" {
 		return ""
 	}
+	// 国产供应商 / OpenCode 等多协议分组：调度级模型映射不适用（下方的 gpt-5.x
+	// 默认值是 openai 专属，发给这些上游必错）。模型改写完全交给账号级 model_mapping。
+	if IsMultiProtocolAPIKeyProvider(g.Platform) {
+		return ""
+	}
 
 	cfg := normalizeOpenAIMessagesDispatchModelConfig(g.MessagesDispatchModelConfig)
 	if mappedModel := strings.TrimSpace(cfg.ExactModelMappings[requestedModel]); mappedModel != "" {
@@ -94,8 +99,8 @@ func sanitizeGroupMessagesDispatchFields(g *Group) {
 	if g == nil {
 		return
 	}
-	if isDomesticOpenAICompatiblePlatform(g.Platform) {
-		// 这三个平台只支持 API Key；不保存看似生效、实际无可选账号的过滤条件。
+	if isDomesticOpenAICompatiblePlatform(g.Platform) || g.Platform == PlatformOpenCodeGo {
+		// 多协议 API Key 平台只支持 API Key；不保存看似生效、实际无可选账号的过滤条件。
 		g.RequireOAuthOnly = false
 		g.RequirePrivacySet = false
 	}
@@ -108,5 +113,5 @@ func sanitizeGroupMessagesDispatchFields(g *Group) {
 }
 
 func supportsMessagesDispatchPlatform(platform string) bool {
-	return platform == PlatformOpenAI || isDomesticOpenAICompatiblePlatform(platform)
+	return platform == PlatformOpenAI || isDomesticOpenAICompatiblePlatform(platform) || platform == PlatformOpenCodeGo
 }

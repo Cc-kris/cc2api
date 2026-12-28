@@ -127,6 +127,9 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 	}
 
 	s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
+	if s != nil {
+		scheduleOpenCodeGoUsageActivity(s.deferredService, account)
+	}
 	if classifyOpenAITransportError(err).Persistent {
 		s.tempUnscheduleOpenAITransportError(ctx, account, safeErr)
 	}

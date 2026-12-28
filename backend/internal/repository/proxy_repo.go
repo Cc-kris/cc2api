@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/ent/account"
 	"github.com/Wei-Shaw/sub2api/ent/proxy"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
@@ -92,6 +93,28 @@ func (r *proxyRepository) ListByIDs(ctx context.Context, ids []int64) ([]service
 }
 
 func (r *proxyRepository) Update(ctx context.Context, proxyIn *service.Proxy) error {
+	existing, err := r.client.Proxy.Get(ctx, proxyIn.ID)
+	if err != nil {
+		if dbent.IsNotFound(err) {
+			return service.ErrProxyNotFound
+		}
+		return err
+	}
+	existingUser := ""
+	if existing.Username != nil {
+		existingUser = *existing.Username
+	}
+	existingPass := ""
+	if existing.Password != nil {
+		existingPass = *existing.Password
+	}
+	connectionChanged := existing.Protocol != proxyIn.Protocol ||
+		existing.Host != proxyIn.Host ||
+		existing.Port != proxyIn.Port ||
+		existingUser != proxyIn.Username ||
+		existingPass != proxyIn.Password ||
+		existing.Status != proxyIn.Status
+
 	builder := r.client.Proxy.UpdateOneID(proxyIn.ID).
 		SetName(proxyIn.Name).
 		SetProtocol(proxyIn.Protocol).
@@ -112,12 +135,48 @@ func (r *proxyRepository) Update(ctx context.Context, proxyIn *service.Proxy) er
 	updated, err := builder.Save(ctx)
 	if err == nil {
 		applyProxyEntityToService(proxyIn, updated)
+		if connectionChanged {
+			if invErr := r.invalidateBoundOpenCodeGoUsageSnapshots(ctx, proxyIn.ID); invErr != nil {
+				return invErr
+			}
+		}
 		return nil
 	}
 	if dbent.IsNotFound(err) {
 		return service.ErrProxyNotFound
 	}
 	return err
+}
+
+func (r *proxyRepository) invalidateBoundOpenCodeGoUsageSnapshots(ctx context.Context, proxyID int64) error {
+	boundAccounts, err := r.client.Account.Query().
+		Where(
+			account.ProxyIDEQ(proxyID),
+			account.TypeEQ(service.AccountTypeAPIKey),
+		).
+		All(ctx)
+	if err != nil {
+		return err
+	}
+	for _, acc := range boundAccounts {
+		if acc == nil || acc.Extra == nil {
+			continue
+		}
+		if _, ok := acc.Extra[service.OpenCodeGoUsageSnapshotExtraKey]; !ok {
+			continue
+		}
+		nextExtra := make(map[string]any, len(acc.Extra))
+		for k, v := range acc.Extra {
+			if k == service.OpenCodeGoUsageSnapshotExtraKey {
+				continue
+			}
+			nextExtra[k] = v
+		}
+		if _, err := r.client.Account.UpdateOneID(acc.ID).SetExtra(nextExtra).Save(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // UpdateExpiryConfig is the only writer of expires_at, fallback_mode,
