@@ -639,3 +639,194 @@ describe('PaymentView V10 checkout features', () => {
     expect(createOrder).not.toHaveBeenCalled()
   })
 })
+
+describe('PaymentView quick amounts and custom amount switch', () => {
+  beforeEach(() => {
+    routeState.path = '/purchase'
+    routeState.query = {}
+    routerReplace.mockReset().mockResolvedValue(undefined)
+    routerPush.mockReset().mockResolvedValue(undefined)
+    createOrder.mockReset()
+    refreshUser.mockReset()
+    fetchActiveSubscriptions.mockReset().mockResolvedValue(undefined)
+    showError.mockReset()
+    showInfo.mockReset()
+    showWarning.mockReset()
+    getCheckoutInfo.mockReset()
+    window.localStorage.clear()
+  })
+
+  it('falls back to default quick amounts and disables custom amount when fields are omitted', async () => {
+    getCheckoutInfo.mockResolvedValue({
+      data: checkoutInfoFixture().data,
+    })
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    const amountInput = wrapper.findComponent({ name: 'AmountInput' })
+    expect(amountInput.props('amounts')).toEqual([10, 50, 100, 500])
+    expect(amountInput.props('allowCustom')).toBe(false)
+  })
+
+  it('preserves explicit empty quick_amounts when custom_amount_enabled is true', async () => {
+    getCheckoutInfo.mockResolvedValue({
+      data: {
+        ...checkoutInfoFixture().data,
+        quick_amounts: [],
+        custom_amount_enabled: true,
+      },
+    })
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    const amountInput = wrapper.findComponent({ name: 'AmountInput' })
+    expect(amountInput.props('amounts')).toEqual([])
+    expect(amountInput.props('allowCustom')).toBe(true)
+
+    const vm = wrapper.vm as unknown as { amount: number | null; canSubmit: boolean }
+    vm.amount = 33.5
+    await flushPromises()
+    expect(vm.canSubmit).toBe(true)
+  })
+
+  it('blocks non-quick amounts and permits cent-exact quick amounts when custom amount is disabled', async () => {
+    getCheckoutInfo.mockResolvedValue({
+      data: {
+        ...checkoutInfoFixture().data,
+        quick_amounts: [19.99, 50],
+        custom_amount_enabled: false,
+      },
+    })
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as {
+      amount: number | null
+      canSubmit: boolean
+      handleSubmitRecharge: () => Promise<void>
+    }
+
+    vm.amount = 20
+    await flushPromises()
+    expect(vm.canSubmit).toBe(false)
+    expect(wrapper.text()).toContain('payment.errors.CUSTOM_AMOUNT_DISABLED')
+    await vm.handleSubmitRecharge()
+    expect(createOrder).not.toHaveBeenCalled()
+
+    vm.amount = 19.99
+    await flushPromises()
+    expect(vm.canSubmit).toBe(true)
+  })
+
+  it('clears incompatible selected amount when switching payment method with custom amount disabled', async () => {
+    getCheckoutInfo.mockResolvedValue({
+      data: {
+        ...checkoutInfoFixture().data,
+        methods: {
+          alipay: {
+            daily_limit: 0,
+            single_min: 1,
+            single_max: 100,
+            fee_rate: 0,
+            available: true,
+          },
+          wxpay: {
+            daily_limit: 0,
+            single_min: 200,
+            single_max: 1000,
+            fee_rate: 0,
+            available: true,
+          },
+        },
+        quick_amounts: [10, 50, 500],
+        custom_amount_enabled: false,
+      },
+    })
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as {
+      selectedMethod: string
+      amount: number | null
+      canSubmit: boolean
+    }
+    expect(vm.selectedMethod).toBe('alipay')
+    vm.amount = 10
+    await flushPromises()
+    expect(vm.canSubmit).toBe(true)
+
+    vm.selectedMethod = 'wxpay'
+    await flushPromises()
+    expect(vm.amount).toBeNull()
+    expect(vm.canSubmit).toBe(false)
+  })
+
+  it('shows friendly i18n error toast when backend returns CUSTOM_AMOUNT_DISABLED', async () => {
+    getCheckoutInfo.mockResolvedValue({
+      data: {
+        ...checkoutInfoFixture().data,
+        quick_amounts: [10, 50],
+        custom_amount_enabled: false,
+      },
+    })
+    createOrder.mockRejectedValueOnce({ reason: 'CUSTOM_AMOUNT_DISABLED' })
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as {
+      amount: number | null
+      handleSubmitRecharge: () => Promise<void>
+    }
+    vm.amount = 10
+    await flushPromises()
+    await vm.handleSubmitRecharge()
+    await flushPromises()
+
+    expect(showError).toHaveBeenCalledWith('payment.errors.CUSTOM_AMOUNT_DISABLED')
+  })
+})

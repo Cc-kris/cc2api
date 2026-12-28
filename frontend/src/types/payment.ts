@@ -36,6 +36,8 @@ export interface PaymentConfig {
   payment_enabled: boolean
   min_amount: number
   max_amount: number
+  quick_amounts?: number[]
+  custom_amount_enabled?: boolean
   daily_limit: number
   max_pending_orders: number
   order_timeout_minutes: number
@@ -72,6 +74,8 @@ export interface CheckoutInfoResponse {
   methods: Record<string, MethodLimit>
   global_min: number
   global_max: number
+  quick_amounts?: number[]
+  custom_amount_enabled?: boolean
   plans: SubscriptionPlan[]
   balance_disabled: boolean
   subscription_enabled?: boolean

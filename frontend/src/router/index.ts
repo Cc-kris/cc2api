@@ -15,6 +15,7 @@ import { getSetupStatus } from '@/api/setup'
 import { canAccessAdminPath, resolveAdminHomePath } from '@/utils/adminAccess'
 import { FINANCE_MODULE_ENABLED } from '@/utils/featureFlags'
 import { resolveCompletedSetupRedirectPath } from './setupRedirect'
+import { resolveHomeRedirectPath } from './homeRedirect'
 import { resolveLoginRedirect } from './loginRedirect'
 import { resolveRouteDocumentTitle } from './title'
 
@@ -37,7 +38,16 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/home',
     name: 'Home',
-    component: () => import('@/views/HomeView.vue'),
+    redirect: () => {
+      const authStore = useAuthStore()
+      const appStore = useAppStore()
+      return resolveHomeRedirectPath(
+        authStore.isAuthenticated,
+        authStore.isAdmin,
+        appStore.backendModeEnabled,
+        authStore.user?.role
+      )
+    },
     meta: {
       requiresAuth: false,
       title: 'Home'
@@ -183,7 +193,16 @@ const routes: RouteRecordRaw[] = [
   // ==================== User Routes ====================
   {
     path: '/',
-    redirect: '/home'
+    redirect: () => {
+      const authStore = useAuthStore()
+      const appStore = useAppStore()
+      return resolveHomeRedirectPath(
+        authStore.isAuthenticated,
+        authStore.isAdmin,
+        appStore.backendModeEnabled,
+        authStore.user?.role
+      )
+    }
   },
   {
     path: '/dashboard',
@@ -875,6 +894,18 @@ router.beforeEach(async (to, _from, next) => {
   // Check if route requires authentication
   const requiresAuth = to.meta.requiresAuth !== false // Default to true
   const requiresAdmin = to.meta.requiresAdmin === true
+
+  if (to.path === '/' || to.path === '/home') {
+    next(
+      resolveHomeRedirectPath(
+        authStore.isAuthenticated,
+        authStore.isAdmin,
+        appStore.backendModeEnabled,
+        authStore.user?.role
+      )
+    )
+    return
+  }
 
   if (to.path === '/setup') {
     try {

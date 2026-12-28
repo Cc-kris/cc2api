@@ -59,9 +59,10 @@
             <div class="card p-6">
               <AmountInput
                 v-model="amount"
-                :amounts="[10, 50, 100, 500]"
-                :min="globalMinAmount"
-                :max="globalMaxAmount"
+                :amounts="configuredQuickAmounts"
+                :allow-custom="allowCustomAmount"
+                :min="amountInputMin"
+                :max="amountInputMax"
                 :currency="selectedCurrency"
                 :multiplier="balanceRechargeMultiplier"
                 :bonus-tiers="checkout.recharge_bonus_tiers"
@@ -575,11 +576,25 @@ function onPaymentSettled() {
   removeRecoverySnapshot()
 }
 
+const DEFAULT_QUICK_AMOUNTS = [10, 50, 100, 500]
+
+function isValidQuickAmountNumber(value: number): boolean {
+  return Number.isFinite(value) && value > 0 && Math.abs(value * 100 - Math.round(value * 100)) < 1e-6
+}
+
+function matchesQuickAmount(value: number, list: number[]): boolean {
+  if (!isValidQuickAmountNumber(value)) return false
+  const targetCents = Math.round(value * 100)
+  return list.some((item) => isValidQuickAmountNumber(item) && Math.round(item * 100) === targetCents)
+}
+
 // All checkout data from single API call
 const checkout = ref<CheckoutInfoResponse>({
   methods: {},
   global_min: 0,
   global_max: 0,
+  quick_amounts: [...DEFAULT_QUICK_AMOUNTS],
+  custom_amount_enabled: false,
   plans: [],
   balance_disabled: false,
   subscription_enabled: true,
@@ -672,6 +687,27 @@ const globalMaxAmount = computed(() => {
 // Selected method's limits (for validation and error messages)
 const selectedLimit = computed(() => visibleMethods.value[selectedMethod.value])
 const selectedCurrency = computed(() => normalizePaymentCurrency(selectedLimit.value?.currency))
+const configuredQuickAmounts = computed(() => {
+  const raw = checkout.value.quick_amounts
+  if (raw === undefined || raw === null) {
+    return DEFAULT_QUICK_AMOUNTS
+  }
+  return Array.isArray(raw) ? raw : DEFAULT_QUICK_AMOUNTS
+})
+const allowCustomAmount = computed(() => checkout.value.custom_amount_enabled === true)
+const amountInputMin = computed(() =>
+  selectedLimit.value ? selectedLimit.value.single_min : globalMinAmount.value
+)
+const amountInputMax = computed(() =>
+  selectedLimit.value ? selectedLimit.value.single_max : globalMaxAmount.value
+)
+const availableQuickAmounts = computed(() =>
+  configuredQuickAmounts.value.filter((amt) =>
+    isValidQuickAmountNumber(amt)
+    && (amountInputMin.value <= 0 || amt >= amountInputMin.value)
+    && (amountInputMax.value <= 0 || amt <= amountInputMax.value)
+  )
+)
 const localeCode = computed(() => {
   const raw = i18n.locale as unknown
   if (typeof raw === 'string') return raw
@@ -721,6 +757,9 @@ const totalAmount = computed(() =>
 
 const amountError = computed(() => {
   if (validAmount.value <= 0) return ''
+  if (!allowCustomAmount.value && !matchesQuickAmount(validAmount.value, configuredQuickAmounts.value)) {
+    return t('payment.errors.CUSTOM_AMOUNT_DISABLED')
+  }
   // No method can handle this amount (driven by payBase in discount mode)
   if (!enabledMethods.value.some((m) => amountFitsMethod(effectivePayBase.value, m))) {
     return t('payment.amountNoMethod')
@@ -734,10 +773,15 @@ const amountError = computed(() => {
   return ''
 })
 
+const isAmountAllowedByQuickList = computed(() =>
+  allowCustomAmount.value || matchesQuickAmount(validAmount.value, availableQuickAmounts.value)
+)
+
 const canSubmit = computed(() =>
   checkoutReady.value
     && !isBalanceDisabled.value
     && validAmount.value > 0
+    && isAmountAllowedByQuickList.value
     && enabledMethods.value.length > 0
     && amountFitsMethod(effectivePayBase.value, selectedMethod.value)
     && selectedLimit.value?.available !== false
@@ -813,11 +857,24 @@ const canSubmitSubscription = computed(() =>
     && selectedLimit.value?.available !== false
 )
 
-// Auto-switch to first available method when current selection can't handle the effective pay base
-watch(() => [effectivePayBase.value, selectedMethod.value] as const, ([amt, method]) => {
+// Auto-switch to first available method when current selection can't handle the effective pay base.
+// When custom amounts are disabled and the user switches payment methods, clear incompatible selections.
+watch(() => [effectivePayBase.value, selectedMethod.value] as const, ([amt, method], prev) => {
   if (amt <= 0 || amountFitsMethod(amt, method)) return
+  const methodChanged = prev != null && method !== prev[1]
+  if (!allowCustomAmount.value && methodChanged && amount.value != null) {
+    amount.value = null
+    return
+  }
   const available = enabledMethods.value.find((m) => amountFitsMethod(amt, m))
   if (available) selectedMethod.value = available
+})
+
+watch(availableQuickAmounts, (allowed) => {
+  if (!checkoutReady.value || allowCustomAmount.value || amount.value == null) return
+  if (!matchesQuickAmount(amount.value, allowed)) {
+    amount.value = null
+  }
 })
 
 // Payment button class: follows exact built-in payment method color
@@ -1231,6 +1288,10 @@ async function loadCheckoutInfo() {
       ...res.data,
       methods: res.data?.methods || {},
       plans: res.data?.plans || [],
+      quick_amounts: Array.isArray(res.data?.quick_amounts)
+        ? res.data.quick_amounts
+        : [...DEFAULT_QUICK_AMOUNTS],
+      custom_amount_enabled: res.data?.custom_amount_enabled === true,
     }
     checkoutReady.value = true
     if (enabledMethods.value.length) {

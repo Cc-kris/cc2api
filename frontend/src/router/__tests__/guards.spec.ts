@@ -1,6 +1,10 @@
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { resolveCompletedSetupRedirectPath } from '@/router/setupRedirect'
+import { resolveHomeRedirectPath } from '@/router/homeRedirect'
 
 // Mock 导航加载状态
 vi.mock('@/composables/useNavigationLoading', () => {
@@ -54,6 +58,7 @@ interface MockAuthState {
   isSimpleMode: boolean
   backendModeEnabled: boolean
   hasPendingAuthSession: boolean
+  role?: string
   setupNeedsSetup?: boolean
 }
 
@@ -67,6 +72,15 @@ function simulateGuard(
 ): string | null {
   const requiresAuth = toMeta.requiresAuth !== false
   const requiresAdmin = toMeta.requiresAdmin === true
+
+  if (toPath === '/' || toPath === '/home') {
+    return resolveHomeRedirectPath(
+      authState.isAuthenticated,
+      authState.isAdmin,
+      authState.backendModeEnabled,
+      authState.role
+    )
+  }
 
   if (toPath === '/setup' && authState.setupNeedsSetup === false) {
     return resolveCompletedSetupRedirectPath(authState.isAuthenticated, authState.isAdmin)
@@ -184,9 +198,14 @@ describe('路由守卫逻辑', () => {
       expect(redirect).toBeNull()
     })
 
-    it('访问 /home 公开页面允许通过', () => {
+    it('访问 /home 重定向到 /login', () => {
       const redirect = simulateGuard('/home', { requiresAuth: false }, authState)
-      expect(redirect).toBeNull()
+      expect(redirect).toBe('/login')
+    })
+
+    it('访问 / 重定向到 /login', () => {
+      const redirect = simulateGuard('/', { requiresAuth: false }, authState)
+      expect(redirect).toBe('/login')
     })
   })
 
@@ -199,7 +218,13 @@ describe('路由守卫逻辑', () => {
       isSimpleMode: false,
       backendModeEnabled: false,
       hasPendingAuthSession: false,
+      role: 'user',
     }
+
+    it('访问 / 和 /home 重定向到 /dashboard', () => {
+      expect(simulateGuard('/', {}, authState)).toBe('/dashboard')
+      expect(simulateGuard('/home', { requiresAuth: false }, authState)).toBe('/dashboard')
+    })
 
     it('访问 /login 重定向到 /dashboard', () => {
       const redirect = simulateGuard('/login', { requiresAuth: false }, authState)
@@ -237,6 +262,11 @@ describe('路由守卫逻辑', () => {
       backendModeEnabled: false,
       hasPendingAuthSession: false,
     }
+
+    it('访问 / 和 /home 重定向到 /admin/dashboard', () => {
+      expect(simulateGuard('/', {}, authState)).toBe('/admin/dashboard')
+      expect(simulateGuard('/home', { requiresAuth: false }, authState)).toBe('/admin/dashboard')
+    })
 
     it('访问 /login 重定向到 /admin/dashboard', () => {
       const redirect = simulateGuard('/login', { requiresAuth: false }, authState)
@@ -505,6 +535,33 @@ describe('路由守卫逻辑', () => {
       expect(redirect).toBeNull()
     })
 
+    it('non-admin authenticated: / and /home redirect to /login without loop', () => {
+      const authState: MockAuthState = {
+        isAuthenticated: true,
+        isAdmin: false,
+        isSimpleMode: false,
+        backendModeEnabled: true,
+        hasPendingAuthSession: false,
+        role: 'user',
+      }
+      expect(simulateGuard('/', {}, authState)).toBe('/login')
+      expect(simulateGuard('/home', { requiresAuth: false }, authState)).toBe('/login')
+      expect(simulateGuard('/login', { requiresAuth: false }, authState)).toBeNull()
+    })
+
+    it('admin authenticated: / and /home redirect to /admin/dashboard', () => {
+      const authState: MockAuthState = {
+        isAuthenticated: true,
+        isAdmin: true,
+        isSimpleMode: false,
+        backendModeEnabled: true,
+        hasPendingAuthSession: false,
+        role: 'admin',
+      }
+      expect(simulateGuard('/', {}, authState)).toBe('/admin/dashboard')
+      expect(simulateGuard('/home', { requiresAuth: false }, authState)).toBe('/admin/dashboard')
+    })
+
     it('unauthenticated: /register is allowed when a pending auth session exists', () => {
       const authState: MockAuthState = {
         isAuthenticated: false,
@@ -527,6 +584,26 @@ describe('路由守卫逻辑', () => {
       }
       const redirect = simulateGuard('/email-verify', { requiresAuth: false }, authState)
       expect(redirect).toBe('/login')
+    })
+  })
+
+  describe('隐藏首页路由契约', () => {
+    it('resolveHomeRedirectPath 按角色与后台模式正确分流', () => {
+      expect(resolveHomeRedirectPath(false, false, false, undefined)).toBe('/login')
+      expect(resolveHomeRedirectPath(false, false, true, undefined)).toBe('/login')
+      expect(resolveHomeRedirectPath(true, false, true, 'user')).toBe('/login')
+      expect(resolveHomeRedirectPath(true, false, false, 'user')).toBe('/dashboard')
+      expect(resolveHomeRedirectPath(true, false, false, 'ops')).toBe('/admin/ops/overview')
+      expect(resolveHomeRedirectPath(true, true, false, 'admin')).toBe('/admin/dashboard')
+      expect(resolveHomeRedirectPath(true, true, true, 'admin')).toBe('/admin/dashboard')
+    })
+
+    it('router/index.ts 不再挂载 HomeView.vue，且 / 与 /home 均走重定向', () => {
+      const routerPath = resolve(dirname(fileURLToPath(import.meta.url)), '../index.ts')
+      const source = readFileSync(routerPath, 'utf8')
+      expect(source).not.toContain('HomeView.vue')
+      expect(source).toContain('resolveHomeRedirectPath')
+      expect(source).toContain("if (to.path === '/' || to.path === '/home')")
     })
   })
 })

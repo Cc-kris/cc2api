@@ -2336,7 +2336,7 @@ describe("admin SettingsView platform quota matrix", () => {
     expect(showSuccess).toHaveBeenCalled();
   });
 
-  it("renders a sticky bottom save bar outside the backup tab and wires V10 toggles", async () => {
+  it("renders a sticky bottom save bar outside the backup tab, hides compact_home_enabled UI, and preserves its value", async () => {
     getSettings.mockResolvedValueOnce({
       ...baseSettingsResponse,
       compact_home_enabled: true,
@@ -2363,17 +2363,15 @@ describe("admin SettingsView platform quota matrix", () => {
     expect(saveBar.classes()).toContain("sticky");
     expect(saveBar.classes()).toContain("bottom-4");
 
-    const compactHomeToggle = wrapper.find<HTMLInputElement>('[data-testid="toggle-compact-home"]');
+    expect(wrapper.find('[data-testid="toggle-compact-home"]').exists()).toBe(false);
     const errorReqToggle = wrapper.find<HTMLInputElement>('[data-testid="toggle-allow-user-view-error-requests"]');
     const ipGeoToggle = wrapper.find<HTMLInputElement>('[data-testid="toggle-usage-ip-geo-enabled"]');
     const hideOpenCheckbox = wrapper.find<HTMLInputElement>('[data-testid="custom-menu-hide-open-button-0"]');
 
-    expect(compactHomeToggle.element.checked).toBe(true);
     expect(errorReqToggle.element.checked).toBe(true);
     expect(ipGeoToggle.element.checked).toBe(true);
     expect(hideOpenCheckbox.element.checked).toBe(true);
 
-    await compactHomeToggle.setValue(false);
     await errorReqToggle.setValue(false);
     await ipGeoToggle.setValue(true);
     await hideOpenCheckbox.setValue(false);
@@ -2382,7 +2380,7 @@ describe("admin SettingsView platform quota matrix", () => {
 
     expect(updateSettings).toHaveBeenCalledWith(
       expect.objectContaining({
-        compact_home_enabled: false,
+        compact_home_enabled: true,
         allow_user_view_error_requests: false,
         usage_ip_geo_enabled: true,
         custom_menu_items: [
@@ -2400,7 +2398,7 @@ describe("admin SettingsView platform quota matrix", () => {
     const wrapper = mountView();
     await flushPromises();
 
-    expect(wrapper.find<HTMLInputElement>('[data-testid="toggle-compact-home"]').element.checked).toBe(false);
+    expect(wrapper.find('[data-testid="toggle-compact-home"]').exists()).toBe(false);
     expect(wrapper.find<HTMLInputElement>('[data-testid="toggle-allow-user-view-error-requests"]').element.checked).toBe(false);
     expect(wrapper.find<HTMLInputElement>('[data-testid="toggle-usage-ip-geo-enabled"]').element.checked).toBe(false);
 
@@ -2410,5 +2408,135 @@ describe("admin SettingsView platform quota matrix", () => {
 
     const saveBar = wrapper.find('[data-testid="settings-sticky-save-bar"]');
     expect(saveBar.attributes("style")).toContain("display: none");
+  });
+
+  it("defaults payment quick amounts to [10,50,100,500] and custom amount to false, supporting add/dedup/sort/remove/reset", async () => {
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse });
+    const wrapper = mountView();
+    await flushPromises();
+
+    await wrapper.find("#settings-tab-payment").trigger("click");
+    await flushPromises();
+
+    const customToggle = wrapper.find<HTMLInputElement>('[data-testid="toggle-payment-custom-amount-enabled"]');
+    expect(customToggle.element.checked).toBe(false);
+    expect(wrapper.findAll('[data-testid^="quick-amount-chip-"]').map((el) => el.text().trim())).toEqual([
+      "10",
+      "50",
+      "100",
+      "500",
+    ]);
+
+    const input = wrapper.find<HTMLInputElement>('[data-testid="quick-amount-input"]');
+    const addBtn = wrapper.find('[data-testid="quick-amount-add-btn"]');
+
+    // Invalid inputs rejected
+    await input.setValue("12.345");
+    await addBtn.trigger("click");
+    expect(wrapper.find('[data-testid="quick-amount-error"]').text()).toBe(
+      "admin.settings.payment.quickAmountInvalid",
+    );
+    await input.setValue("0");
+    await addBtn.trigger("click");
+    expect(wrapper.find('[data-testid="quick-amount-error"]').exists()).toBe(true);
+
+    // Valid unsorted + duplicate values get deduped and sorted ascending
+    await input.setValue("25.5");
+    await addBtn.trigger("click");
+    await input.setValue("50.00");
+    await addBtn.trigger("click");
+    expect(wrapper.findAll('[data-testid^="quick-amount-chip-"]').map((el) => el.text().trim())).toEqual([
+      "10",
+      "25.5",
+      "50",
+      "100",
+      "500",
+    ]);
+
+    // Remove item & submit
+    await wrapper.find('[data-testid="quick-amount-remove-0"]').trigger("click");
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payment_quick_amounts: [25.5, 50, 100, 500],
+        payment_custom_amount_enabled: false,
+      }),
+    );
+
+    // Reset default restores [10, 50, 100, 500]
+    await wrapper.find('[data-testid="quick-amount-reset-btn"]').trigger("click");
+    expect(wrapper.findAll('[data-testid^="quick-amount-chip-"]').map((el) => el.text().trim())).toEqual([
+      "10",
+      "50",
+      "100",
+      "500",
+    ]);
+  });
+
+  it("preserves explicit empty quick_amounts when custom amount is enabled and blocks saving empty list when disabled", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      payment_quick_amounts: [],
+      payment_custom_amount_enabled: true,
+    });
+    const wrapper = mountView();
+    await flushPromises();
+
+    await wrapper.find("#settings-tab-payment").trigger("click");
+    await flushPromises();
+
+    const customToggle = wrapper.find<HTMLInputElement>('[data-testid="toggle-payment-custom-amount-enabled"]');
+    expect(customToggle.element.checked).toBe(true);
+    expect(wrapper.find('[data-testid="quick-amounts-empty"]').exists()).toBe(true);
+
+    // Disable custom amount while quick amounts list is empty -> save must be blocked
+    await customToggle.setValue(false);
+    await flushPromises();
+    expect(wrapper.find('[data-testid="quick-amount-error"]').text()).toBe(
+      "admin.settings.payment.quickAmountRequiredWhenCustomDisabled",
+    );
+
+    updateSettings.mockClear();
+    showError.mockClear();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith(
+      "admin.settings.payment.quickAmountRequiredWhenCustomDisabled",
+    );
+
+    // Re-enable custom amount -> empty array is allowed and submitted as []
+    await customToggle.setValue(true);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payment_quick_amounts: [],
+        payment_custom_amount_enabled: true,
+      }),
+    );
+  });
+
+  it("prevents removing the last quick amount while custom amount is disabled", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      payment_quick_amounts: [50],
+      payment_custom_amount_enabled: false,
+    });
+    const wrapper = mountView();
+    await flushPromises();
+
+    await wrapper.find("#settings-tab-payment").trigger("click");
+    await flushPromises();
+
+    await wrapper.find('[data-testid="quick-amount-remove-0"]').trigger("click");
+    expect(wrapper.findAll('[data-testid^="quick-amount-chip-"]').map((el) => el.text().trim())).toEqual(["50"]);
+    expect(wrapper.find('[data-testid="quick-amount-error"]').text()).toBe(
+      "admin.settings.payment.quickAmountRequiredWhenCustomDisabled",
+    );
   });
 });

@@ -6015,24 +6015,6 @@
                 </div>
                 <Toggle v-model="form.hide_ccs_import_button" />
               </div>
-
-              <!-- Compact Home Enabled -->
-              <div
-                class="flex items-center justify-between border-t border-gray-100 pt-4 dark:border-dark-700"
-              >
-                <div>
-                  <label class="font-medium text-gray-900 dark:text-white">{{
-                    t("admin.settings.site.compactHomeEnabled")
-                  }}</label>
-                  <p class="text-sm text-gray-500 dark:text-gray-400">
-                    {{ t("admin.settings.site.compactHomeEnabledHint") }}
-                  </p>
-                </div>
-                <Toggle
-                  v-model="form.compact_home_enabled"
-                  data-testid="toggle-compact-home"
-                />
-              </div>
             </div>
           </div>
 
@@ -7904,6 +7886,119 @@
                     </div>
                   </div>
                 </div>
+                <!-- Quick Amounts & Custom Amount Toggle -->
+                <div
+                  class="space-y-4 rounded-lg border border-gray-200 p-4 dark:border-dark-600"
+                  data-testid="payment-quick-amounts-section"
+                >
+                  <div class="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h4 class="text-sm font-semibold text-gray-900 dark:text-white">
+                        {{ t("admin.settings.payment.quickAmountsTitle") }}
+                      </h4>
+                      <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                        {{ t("admin.settings.payment.quickAmountsDesc") }}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-sm"
+                      data-testid="quick-amount-reset-btn"
+                      @click="resetQuickAmounts"
+                    >
+                      {{ t("admin.settings.payment.resetQuickAmounts") }}
+                    </button>
+                  </div>
+
+                  <div
+                    class="flex items-center justify-between gap-4 border-t border-gray-100 pt-3 dark:border-dark-700"
+                  >
+                    <div>
+                      <label class="text-sm font-medium text-gray-900 dark:text-white">
+                        {{ t("admin.settings.payment.customAmountEnabled") }}
+                      </label>
+                      <p class="text-xs text-gray-500 dark:text-gray-400">
+                        {{ t("admin.settings.payment.customAmountEnabledHint") }}
+                      </p>
+                    </div>
+                    <Toggle
+                      v-model="form.payment_custom_amount_enabled"
+                      data-testid="toggle-payment-custom-amount-enabled"
+                    />
+                  </div>
+
+                  <div class="space-y-2 border-t border-gray-100 pt-3 dark:border-dark-700">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-xs font-medium text-gray-700 dark:text-gray-300">
+                        {{ t("admin.settings.payment.quickAmountsList") }}
+                      </span>
+                      <span class="text-[11px] text-gray-400 tabular-nums">
+                        {{ form.payment_quick_amounts.length }} / {{ MAX_QUICK_AMOUNTS }}
+                      </span>
+                    </div>
+
+                    <div
+                      v-if="form.payment_quick_amounts.length > 0"
+                      class="flex flex-wrap gap-2"
+                    >
+                      <span
+                        v-for="(amt, idx) in form.payment_quick_amounts"
+                        :key="amt"
+                        class="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1 text-sm font-medium text-gray-800 tabular-nums dark:border-dark-600 dark:bg-dark-800 dark:text-gray-200"
+                        :data-testid="`quick-amount-chip-${idx}`"
+                      >
+                        <span>{{ amt }}</span>
+                        <button
+                          type="button"
+                          class="rounded p-0.5 text-gray-400 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20 dark:hover:text-red-400"
+                          :aria-label="`${t('common.delete')} ${amt}`"
+                          :data-testid="`quick-amount-remove-${idx}`"
+                          @click="removeQuickAmount(idx)"
+                        >
+                          <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                          </svg>
+                        </button>
+                      </span>
+                    </div>
+                    <p
+                      v-else
+                      class="rounded-lg bg-gray-50 px-3 py-2 text-xs text-gray-500 dark:bg-dark-800 dark:text-gray-400"
+                      data-testid="quick-amounts-empty"
+                    >
+                      {{ t("admin.settings.payment.quickAmountsEmpty") }}
+                    </p>
+
+                    <div class="flex flex-wrap items-center gap-2 pt-1">
+                      <input
+                        v-model="quickAmountDraft"
+                        type="text"
+                        inputmode="decimal"
+                        autocomplete="off"
+                        class="input w-44 text-sm tabular-nums"
+                        data-testid="quick-amount-input"
+                        :placeholder="t('admin.settings.payment.quickAmountPlaceholder')"
+                        @keydown.enter.prevent="addQuickAmount"
+                      />
+                      <button
+                        type="button"
+                        class="btn btn-secondary btn-sm"
+                        data-testid="quick-amount-add-btn"
+                        @click="addQuickAmount"
+                      >
+                        {{ t("admin.settings.payment.addQuickAmount") }}
+                      </button>
+                    </div>
+
+                    <p
+                      v-if="quickAmountDisplayedError"
+                      class="text-xs font-medium text-red-600 dark:text-red-400"
+                      data-testid="quick-amount-error"
+                    >
+                      {{ quickAmountDisplayedError }}
+                    </p>
+                  </div>
+                </div>
                 <!-- Recharge Bonus / Discount Tier Editor -->
                 <RechargeBonusTierEditor
                   v-model:mode="form.payment_recharge_bonus_mode"
@@ -8989,6 +9084,8 @@ type SettingsForm = Omit<
   affiliate_admin_recharge_enabled: boolean;
   payment_subscription_cny_conversion_enabled: boolean;
   payment_alipay_mobile_precreate_deep_link: boolean;
+  payment_quick_amounts: number[];
+  payment_custom_amount_enabled: boolean;
   payment_recharge_bonus_mode: RechargeBonusMode;
   payment_recharge_bonus_tiers: RechargeBonusTier[];
   payment_recharge_bonus_notice: string;
@@ -8998,6 +9095,86 @@ type SettingsForm = Omit<
 // template bindings to platform entries that do not exist yet.
 function platformQuotaRows(map: DefaultPlatformQuotasMap | undefined): string[] {
   return listQuotaPlatformIds().filter((platform) => !!map?.[platform]);
+}
+
+const DEFAULT_QUICK_AMOUNTS = [10, 50, 100, 500];
+const MAX_QUICK_AMOUNTS = 20;
+const quickAmountDraft = ref("");
+const quickAmountInputError = ref("");
+
+function isValidQuickAmountNumber(value: number): boolean {
+  return Number.isFinite(value) && value > 0 && Math.abs(value * 100 - Math.round(value * 100)) < 1e-6;
+}
+
+function normalizeQuickAmountsList(raw: readonly number[]): number[] {
+  const seen = new Set<string>();
+  const out: number[] = [];
+  for (const item of raw) {
+    const num = Number(item);
+    if (!isValidQuickAmountNumber(num)) continue;
+    const rounded = Math.round(num * 100) / 100;
+    const key = rounded.toFixed(2);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(rounded);
+  }
+  return out.sort((a, b) => a - b);
+}
+
+const quickAmountDisplayedError = computed(() => {
+  if (quickAmountInputError.value) return quickAmountInputError.value;
+  if (!form.payment_custom_amount_enabled && form.payment_quick_amounts.length === 0) {
+    return t("admin.settings.payment.quickAmountRequiredWhenCustomDisabled");
+  }
+  return "";
+});
+
+function addQuickAmount() {
+  quickAmountInputError.value = "";
+  const trimmed = quickAmountDraft.value.trim();
+  if (!/^\d+(?:\.\d{1,2})?$/.test(trimmed)) {
+    quickAmountInputError.value = t("admin.settings.payment.quickAmountInvalid");
+    return;
+  }
+  const parsed = Number(trimmed);
+  if (!isValidQuickAmountNumber(parsed)) {
+    quickAmountInputError.value = t("admin.settings.payment.quickAmountInvalid");
+    return;
+  }
+  const rounded = Math.round(parsed * 100) / 100;
+  const key = rounded.toFixed(2);
+  const exists = form.payment_quick_amounts.some((item) => item.toFixed(2) === key);
+  if (!exists && form.payment_quick_amounts.length >= MAX_QUICK_AMOUNTS) {
+    quickAmountInputError.value = t("admin.settings.payment.quickAmountTooMany", {
+      max: MAX_QUICK_AMOUNTS,
+    });
+    return;
+  }
+  form.payment_quick_amounts = normalizeQuickAmountsList([
+    ...form.payment_quick_amounts,
+    rounded,
+  ]);
+  quickAmountDraft.value = "";
+}
+
+function removeQuickAmount(index: number) {
+  quickAmountInputError.value = "";
+  if (
+    !form.payment_custom_amount_enabled &&
+    form.payment_quick_amounts.length <= 1
+  ) {
+    quickAmountInputError.value = t(
+      "admin.settings.payment.quickAmountRequiredWhenCustomDisabled",
+    );
+    return;
+  }
+  form.payment_quick_amounts = form.payment_quick_amounts.filter((_, idx) => idx !== index);
+}
+
+function resetQuickAmounts() {
+  form.payment_quick_amounts = [...DEFAULT_QUICK_AMOUNTS];
+  quickAmountDraft.value = "";
+  quickAmountInputError.value = "";
 }
 
 const rechargeBonusValidationError = ref("");
@@ -9055,6 +9232,8 @@ const form = reactive<SettingsForm>({
   cyber_policy_user_allowlist: "",
   payment_min_amount: 1,
   payment_max_amount: 10000,
+  payment_quick_amounts: [...DEFAULT_QUICK_AMOUNTS],
+  payment_custom_amount_enabled: false,
   payment_daily_limit: 50000,
   payment_max_pending_orders: 3,
   payment_order_timeout_minutes: 30,
@@ -10236,6 +10415,13 @@ async function loadSettings(): Promise<boolean> {
         }))
       : [];
     form.payment_recharge_bonus_notice = settings.payment_recharge_bonus_notice || "";
+    form.payment_quick_amounts = Array.isArray(settings.payment_quick_amounts)
+      ? normalizeQuickAmountsList(settings.payment_quick_amounts)
+      : [...DEFAULT_QUICK_AMOUNTS];
+    form.payment_custom_amount_enabled =
+      settings.payment_custom_amount_enabled === true;
+    quickAmountDraft.value = "";
+    quickAmountInputError.value = "";
     confirmedOpenAIRemoteCompactionV2Enabled.value =
       settings.openai_remote_compaction_v2_enabled !== false;
     confirmedGroupUsageRollupEnabled.value =
@@ -10716,6 +10902,23 @@ async function saveSettings() {
       appStore.showError(rechargeBonusValidationError.value);
       return;
     }
+    const normalizedQuickAmounts = normalizeQuickAmountsList(form.payment_quick_amounts);
+    if (normalizedQuickAmounts.length > MAX_QUICK_AMOUNTS) {
+      const msg = t("admin.settings.payment.quickAmountTooMany", {
+        max: MAX_QUICK_AMOUNTS,
+      });
+      quickAmountInputError.value = msg;
+      appStore.showError(msg);
+      return;
+    }
+    if (!form.payment_custom_amount_enabled && normalizedQuickAmounts.length === 0) {
+      const msg = t("admin.settings.payment.quickAmountRequiredWhenCustomDisabled");
+      quickAmountInputError.value = msg;
+      appStore.showError(msg);
+      return;
+    }
+    form.payment_quick_amounts = normalizedQuickAmounts;
+    quickAmountInputError.value = "";
     const rechargeMultVal = Number(form.payment_balance_recharge_multiplier) || 1;
     if (
       !Number.isFinite(rechargeMultVal) ||
@@ -10971,6 +11174,8 @@ async function saveSettings() {
       cyber_policy_user_allowlist: form.cyber_policy_user_allowlist,
       payment_min_amount: Number(form.payment_min_amount) || 0,
       payment_max_amount: Number(form.payment_max_amount) || 0,
+      payment_quick_amounts: normalizedQuickAmounts,
+      payment_custom_amount_enabled: Boolean(form.payment_custom_amount_enabled),
       payment_daily_limit: Number(form.payment_daily_limit) || 0,
       payment_max_pending_orders: Number(form.payment_max_pending_orders) || 0,
       payment_order_timeout_minutes:

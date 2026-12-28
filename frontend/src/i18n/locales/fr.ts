@@ -1484,6 +1484,20 @@ export default {
         "compactHomeEnabled": "Activer la page d'accueil compacte",
         "compactHomeEnabledHint": "Lorsque cette option est activée et que le contenu d'accueil est vide, affiche une page minimaliste avec l'identité du site, la documentation, le thème et le lien de connexion/tableau de bord."
       },
+      "payment": {
+        "quickAmountsTitle": "Montants de recharge rapides",
+        "quickAmountsDesc": "Configurez les boutons de montant prédéfinis et la saisie d'un montant personnalisé pour la recharge du solde.",
+        "quickAmountsList": "Montants rapides",
+        "quickAmountsEmpty": "Aucun montant rapide configuré.",
+        "quickAmountPlaceholder": "Saisir un montant (ex. 100)",
+        "addQuickAmount": "Ajouter",
+        "resetQuickAmounts": "Réinitialiser",
+        "quickAmountInvalid": "Le montant rapide doit être un nombre positif avec au plus 2 décimales.",
+        "quickAmountTooMany": "Au maximum {max} montants rapides sont autorisés.",
+        "quickAmountRequiredWhenCustomDisabled": "Au moins un montant rapide est requis lorsque les montants personnalisés sont désactivés.",
+        "customAmountEnabled": "Autoriser le montant personnalisé",
+        "customAmountEnabledHint": "Si activé, les utilisateurs peuvent saisir tout montant valide. Si désactivé, seuls les montants rapides configurés peuvent être sélectionnés."
+      },
       "customMenu": {
         "hideOpenButton": "Masquer le bouton « Ouvrir dans un nouvel onglet »",
         "hideOpenButtonHint": "Masque le bouton flottant de lien externe en mode iframe."
@@ -1877,6 +1891,7 @@ export default {
     "rechargeRatePreview": "Taux actuel: 1 {currency} = {usd} USD",
     "subscriptionCnyConversion": "Conversion CNY (1 CNY = {rate} USD)",
     "allDisabled": "La recharge et l'abonnement sont actuellement désactivés",
+    "noAvailableQuickAmounts": "Aucun montant rapide n'est disponible pour le mode de paiement sélectionné.",
     "customAmountPlaceholder": "Saisir un montant personnalisé",
     "customAmountMinPlaceholder": "Saisir un montant (min {min})",
     "customAmountRangePlaceholder": "Saisir un montant ({min} - {max})",
@@ -1916,6 +1931,7 @@ export default {
       "PAYMENT_DISABLED": "Le système de paiement est désactivé.",
       "USER_INACTIVE": "Votre compte est désactivé.",
       "BALANCE_PAYMENT_DISABLED": "La recharge d'équilibre a été désactivée.",
+      "CUSTOM_AMOUNT_DISABLED": "Le montant de recharge personnalisé est désactivé. Veuillez sélectionner un montant rapide configuré.",
       "INVALID_AMOUNT": "Montant non valide.",
       "INVALID_INPUT": "Demande non valable.",
       "PLAN_NOT_AVAILABLE": "Plan non trouvé ou plus disponible.",

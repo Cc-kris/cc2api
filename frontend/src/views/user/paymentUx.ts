@@ -56,6 +56,12 @@ export function describePaymentScenarioError(
       : String(error || ''))
   const normalizedMessage = message.toLowerCase()
 
+  if (code === 'CUSTOM_AMOUNT_DISABLED') {
+    return {
+      messageKey: 'payment.errors.CUSTOM_AMOUNT_DISABLED',
+    }
+  }
+
   if (method === 'wxpay') {
     if (code === 'WECHAT_H5_NOT_AUTHORIZED') {
       return {

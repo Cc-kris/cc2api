@@ -1484,6 +1484,20 @@ export default {
         "compactHomeEnabled": "Включить компактную главную страницу",
         "compactHomeEnabledHint": "При включении и пустом содержимом главной страницы отображается минимальная страница с логотипом, документацией, темой и ссылкой входа/панели."
       },
+      "payment": {
+        "quickAmountsTitle": "Быстрые суммы пополнения",
+        "quickAmountsDesc": "Настройте кнопки фиксированных сумм пополнения баланса и разрешение на ввод произвольной суммы.",
+        "quickAmountsList": "Список быстрых сумм",
+        "quickAmountsEmpty": "Быстрые суммы не настроены.",
+        "quickAmountPlaceholder": "Введите сумму (например, 100)",
+        "addQuickAmount": "Добавить",
+        "resetQuickAmounts": "Сбросить",
+        "quickAmountInvalid": "Быстрая сумма должна быть положительным числом с точностью до 2 знаков после запятой.",
+        "quickAmountTooMany": "Допускается не более {max} быстрых сумм.",
+        "quickAmountRequiredWhenCustomDisabled": "Если произвольная сумма отключена, требуется хотя бы одна быстрая сумма.",
+        "customAmountEnabled": "Разрешить произвольную сумму",
+        "customAmountEnabledHint": "При включении пользователи могут вводить любую допустимую сумму. При отключении доступны только настроенные быстрые суммы."
+      },
       "customMenu": {
         "hideOpenButton": "Скрыть кнопку «Открыть в новой вкладке»",
         "hideOpenButtonHint": "Скрывает плавающую кнопку внешней ссылки в режиме iframe."
@@ -1877,6 +1891,7 @@ export default {
     "rechargeRatePreview": "Текущая ставка: 1 {currency} = {usd} USD",
     "subscriptionCnyConversion": "Конвертация CNY (1 CNY = {rate} USD)",
     "allDisabled": "Пополнение и подписка сейчас отключены",
+    "noAvailableQuickAmounts": "Для выбранного способа оплаты нет доступных быстрых сумм.",
     "customAmountPlaceholder": "Введите свою сумму",
     "customAmountMinPlaceholder": "Введите сумму (мин. {min})",
     "customAmountRangePlaceholder": "Введите сумму ({min} - {max})",
@@ -1916,6 +1931,7 @@ export default {
       "PAYMENT_DISABLED": "Платежная система отключена.",
       "USER_INACTIVE": "Ваш аккаунт отключен.",
       "BALANCE_PAYMENT_DISABLED": "Перезарядка баланса отключена.",
+      "CUSTOM_AMOUNT_DISABLED": "Произвольная сумма пополнения отключена. Выберите одну из настроенных быстрых сумм.",
       "INVALID_AMOUNT": "Недействительная сумма.",
       "INVALID_INPUT": "Недействительная просьба.",
       "PLAN_NOT_AVAILABLE": "План не найден или больше не доступен.",
