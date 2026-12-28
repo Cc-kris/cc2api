@@ -636,6 +636,12 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeMessages(ctx context.Con
 	if err != nil {
 		return nil, fmt.Errorf("marshal anthropic request: %w", err)
 	}
+	if ResolveThinkingProtocol(upstreamModel) == ThinkingProtocolPassbackRequired {
+		if rewritten, applied := NormalizeChineseLLMThinking(payload, upstreamModel); applied {
+			payload = rewritten
+			logger.LegacyPrintf("service.openai_gateway", "Account %d: rewrote thinking.type for %s (Anthropic-SDK default 'enabled' -> vendor-specific)", account.ID, upstreamModel)
+		}
+	}
 	token, _, err := s.getRequestCredential(ctx, c, account)
 	if err != nil || strings.TrimSpace(token) == "" {
 		if err == nil {

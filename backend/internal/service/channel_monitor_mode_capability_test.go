@@ -29,6 +29,12 @@ func TestMonitorAccountQuotaCapability(t *testing.T) {
 		{"zhipu international coding", &Account{Platform: PlatformZhipu, Type: AccountTypeAPIKey, Credentials: map[string]any{"account_mode": "coding", "base_url": "https://api.z.ai/api/coding/paas/v4"}}, false},
 		{"zhipu custom coding", &Account{Platform: PlatformZhipu, Type: AccountTypeAPIKey, Credentials: map[string]any{"account_mode": "coding", "base_url": "https://relay.example"}}, true},
 		{"zhipu payg", &Account{Platform: PlatformZhipu}, true},
+		{"minimax default coding", &Account{Platform: PlatformMiniMax, Type: AccountTypeAPIKey, Credentials: map[string]any{"account_mode": "coding"}}, false},
+		{"minimax official cn coding", &Account{Platform: PlatformMiniMax, Type: AccountTypeAPIKey, Credentials: map[string]any{"account_mode": "coding", "base_url": "https://api.minimaxi.com/v1"}}, false},
+		{"minimax official intl coding", &Account{Platform: PlatformMiniMax, Type: AccountTypeAPIKey, Credentials: map[string]any{"account_mode": "coding", "base_url": "https://api.minimax.io/anthropic"}}, false},
+		{"minimax custom coding", &Account{Platform: PlatformMiniMax, Type: AccountTypeAPIKey, Credentials: map[string]any{"account_mode": "coding", "base_url": "https://relay.example/v1"}}, true},
+		{"minimax spoofed coding host", &Account{Platform: PlatformMiniMax, Type: AccountTypeAPIKey, Credentials: map[string]any{"account_mode": "coding", "base_url": "https://api.minimaxi.com.example/v1"}}, true},
+		{"minimax payg", &Account{Platform: PlatformMiniMax, Type: AccountTypeAPIKey}, true},
 		{"kimi payg", &Account{Platform: PlatformKimi}, false},
 		{"deepseek payg", &Account{Platform: PlatformDeepSeek}, false},
 		{"anthropic api key", &Account{Platform: PlatformAnthropic, Type: AccountTypeAPIKey}, true},
@@ -102,7 +108,7 @@ func modeCapabilityCreateParams(provider, mode string, accountID *int64) Channel
 }
 
 func TestChannelMonitorCreateAccountCapabilityByMode(t *testing.T) {
-	for _, provider := range []string{MonitorProviderZhipu, MonitorProviderOpenAI, MonitorProviderAnthropic} {
+	for _, provider := range []string{MonitorProviderZhipu, MonitorProviderMiniMax, MonitorProviderOpenAI, MonitorProviderAnthropic} {
 		for _, mode := range []string{MonitorModeQuota, MonitorModeActive, MonitorModePassive} {
 			t.Run(provider+"/"+mode, func(t *testing.T) {
 				repo := &modeCapabilityMonitorRepo{}

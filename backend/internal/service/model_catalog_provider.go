@@ -29,6 +29,7 @@ var platformPricingProviders = map[string][]string{
 	PlatformKimi:        {"moonshot"},
 	PlatformZhipu:       {"zhipu"},
 	PlatformDeepSeek:    {"deepseek"},
+	PlatformMiniMax:     {"minimax"},
 }
 
 // PricingProvidersForPlatform 返回该平台在价格目录中需要匹配的全部 provider。

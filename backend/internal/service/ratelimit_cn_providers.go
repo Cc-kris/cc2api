@@ -78,8 +78,8 @@ func parseHeaderTime(headers http.Header, keys ...string) *time.Time {
 	return nil
 }
 
-// 国产供应商（kimi/zhipu/deepseek）的响应式冷却辅助（V02-R10，移植自上游
-// ratelimit_cn_providers.go，去掉 OpenCode/Command Code/MiniMax 分支与配额快照）。
+// 国产供应商（kimi/zhipu/deepseek/minimax）的响应式冷却辅助（V02-R10，移植自上游
+// ratelimit_cn_providers.go）。
 //
 // 与 openai/anthropic 不同：
 //   - 余额不足是「可恢复」状态（充值后即可继续用），不能走 handleAuthError

@@ -687,7 +687,7 @@ func (s *SchedulerSnapshotService) rebuildByGroupIDs(ctx context.Context, groupI
 	if len(groupIDs) == 0 {
 		return nil
 	}
-	buckets := make([]SchedulerBucket, 0, len(groupIDs)*12)
+	buckets := make([]SchedulerBucket, 0, len(groupIDs)*schedulerCanonicalBucketCount())
 	for _, platform := range schedulerSnapshotPlatforms() {
 		buckets = append(buckets, s.bucketsForPlatform(platform, groupIDs, seen)...)
 	}
@@ -1482,12 +1482,23 @@ func (l *fallbackLimiter) Allow() bool {
 }
 
 // schedulerSnapshotPlatforms 从平台清单选出所有有聊天网关的平台（包括经 OpenAI
-// 网关转发的 grok、kimi、zhipu、deepseek），用于预建 single / forced 调度桶。
+// 网关转发的 grok、kimi、zhipu、deepseek、minimax），用于预建 single / forced 调度桶。
 // seedace 和 ollama 没有聊天网关，不预建调度桶。
 func schedulerSnapshotPlatforms() []string {
 	return domain.PlatformIDsWhere(func(spec domain.PlatformSpec) bool {
 		return spec.Gateway != domain.PlatformGatewayNone
 	})
+}
+
+func schedulerCanonicalBucketCount() int {
+	count := 0
+	for _, platform := range schedulerSnapshotPlatforms() {
+		count += 2
+		if platform == PlatformAnthropic || platform == PlatformGemini {
+			count++
+		}
+	}
+	return count
 }
 
 // isSchedulerSnapshotPlatform reports whether platform has a chat gateway and
@@ -1506,7 +1517,7 @@ func schedulerBucketsForGroup(groupID int64) []SchedulerBucket {
 
 func schedulerCanonicalBuckets(groupID int64) []SchedulerBucket {
 	platforms := schedulerSnapshotPlatforms()
-	buckets := make([]SchedulerBucket, 0, 2*len(platforms))
+	buckets := make([]SchedulerBucket, 0, schedulerCanonicalBucketCount())
 	for _, platform := range platforms {
 		buckets = append(buckets,
 			SchedulerBucket{GroupID: groupID, Platform: platform, Mode: SchedulerModeSingle},

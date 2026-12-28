@@ -144,6 +144,37 @@
           }
         ]
       }
+    },
+    {
+      "id": "minimax",
+      "display_name": "MiniMax",
+      "gateway": "openai",
+      "cn_provider": true,
+      "litellm_provider": "minimax",
+      "group_platform": true,
+      "quota_platform": true,
+      "multi_protocol": {
+        "default_mode": "payg",
+        "routing": "by_inbound",
+        "modes": [
+          {
+            "mode": "payg",
+            "base_urls": {
+              "anthropic": "https://api.minimaxi.com/anthropic",
+              "chat_completions": "https://api.minimaxi.com/v1",
+              "responses": "https://api.minimaxi.com/v1"
+            }
+          },
+          {
+            "mode": "coding",
+            "base_urls": {
+              "anthropic": "https://api.minimaxi.com/anthropic",
+              "chat_completions": "https://api.minimaxi.com/v1",
+              "responses": "https://api.minimaxi.com/v1"
+            }
+          }
+        ]
+      }
     }
   ],
   "composite_precedence": [
@@ -156,6 +187,7 @@
     "ollama",
     "kimi",
     "zhipu",
-    "deepseek"
+    "deepseek",
+    "minimax"
   ]
 }

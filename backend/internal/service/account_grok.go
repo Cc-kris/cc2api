@@ -38,7 +38,7 @@ func (a *Account) IsOpenAICompatible() bool {
 	return a != nil && domain.UsesOpenAIGateway(a.Platform)
 }
 
-// isDomesticOpenAICompatiblePlatform 报告平台是否为国产单一厂商（kimi/zhipu/deepseek），
+// isDomesticOpenAICompatiblePlatform 报告平台是否为国产单一厂商（kimi/zhipu/deepseek/minimax），
 // 由平台清单的 CNProvider 标记派生。
 func isDomesticOpenAICompatiblePlatform(platform string) bool {
 	return domain.IsCNProviderPlatform(platform)

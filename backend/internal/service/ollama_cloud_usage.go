@@ -65,10 +65,10 @@ type OllamaCloudUsageData struct {
 }
 
 // isOllamaCloudUsagePlatform limits the usage window to the platforms the card
-// names: Ollama, OpenAI, Anthropic, and the three compatible CN platforms.
+// names: Ollama, OpenAI, Anthropic, and compatible CN platforms.
 func isOllamaCloudUsagePlatform(platform string) bool {
 	switch platform {
-	case PlatformOllama, PlatformOpenAI, PlatformAnthropic, PlatformKimi, PlatformZhipu, PlatformDeepSeek:
+	case PlatformOllama, PlatformOpenAI, PlatformAnthropic, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax:
 		return true
 	default:
 		return false

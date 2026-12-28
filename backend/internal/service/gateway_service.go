@@ -5337,6 +5337,14 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	body = StripEmptyTextBlocks(body)
 	body = FilterWebSearchHistoryBlocks(body, reqModel)
 	body = FilterThinkingBlocks(body, reqModel)
+	// Chinese LLM thinking.type 协议差异补正（如 MiniMax 只接受 adaptive；Anthropic-SDK
+	// 客户端默认发 enabled）。仅对 passback-required 上游生效（claude-* 不会进来）。
+	if ResolveThinkingProtocol(reqModel) == ThinkingProtocolPassbackRequired {
+		if rewritten, applied := NormalizeChineseLLMThinking(body, reqModel); applied {
+			body = rewritten
+			logger.LegacyPrintf("service.gateway", "Account %d: rewrote thinking.type for %s (Anthropic-SDK default 'enabled' -> vendor-specific)", account.ID, reqModel)
+		}
+	}
 
 	// 重试循环
 	var resp *http.Response
@@ -5880,6 +5888,12 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	// Pre-filter empty text blocks and unsupported historical web-search blocks.
 	input.Body = StripEmptyTextBlocks(input.Body)
 	input.Body = FilterWebSearchHistoryBlocks(input.Body, input.RequestModel)
+	if ResolveThinkingProtocol(input.RequestModel) == ThinkingProtocolPassbackRequired {
+		if rewritten, applied := NormalizeChineseLLMThinking(input.Body, input.RequestModel); applied {
+			input.Body = rewritten
+			logger.LegacyPrintf("service.gateway", "Account %d: rewrote thinking.type for %s (Anthropic-SDK default 'enabled' -> vendor-specific)", account.ID, input.RequestModel)
+		}
+	}
 
 	localCacheLookup, localCacheCfg := s.prepareClaudeLocalResponseCache(ctx, c, input.Body, input.RequestModel, input.APIKeyID, input.GroupID)
 	if usage, ok := s.tryWriteClaudeLocalResponseCacheHit(ctx, c, localCacheLookup, input.RequestStream); ok {

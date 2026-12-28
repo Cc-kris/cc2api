@@ -209,11 +209,12 @@ var providerAdapters = map[string]providerAdapter{
 	MonitorProviderKimi:     providerOpenAICompatibleAdapter,
 	MonitorProviderZhipu:    providerOpenAICompatibleAdapter,
 	MonitorProviderDeepSeek: providerOpenAICompatibleAdapter,
+	MonitorProviderMiniMax:  providerOpenAICompatibleAdapter,
 }
 
 var supportedMonitorProviders = map[string]struct{}{
 	MonitorProviderOpenAI: {}, MonitorProviderAnthropic: {}, MonitorProviderGemini: {}, MonitorProviderGrok: {},
-	MonitorProviderAntigravity: {}, MonitorProviderKimi: {}, MonitorProviderZhipu: {}, MonitorProviderDeepSeek: {},
+	MonitorProviderAntigravity: {}, MonitorProviderKimi: {}, MonitorProviderZhipu: {}, MonitorProviderDeepSeek: {}, MonitorProviderMiniMax: {},
 }
 
 //nolint:gochecknoglobals // 适配器表是只读静态数据，初始化后不变更。
@@ -471,6 +472,7 @@ var bodyMergeKeyDenyList = map[string]map[string]bool{
 	MonitorProviderGrok:      {"model": true, "messages": true, "stream": true},
 	MonitorProviderAnthropic: {"model": true, "messages": true},
 	MonitorProviderGemini:    {"contents": true},
+	MonitorProviderMiniMax:   {"model": true, "messages": true, "stream": true},
 }
 
 func checkAPIMode(opts *CheckOptions) string {

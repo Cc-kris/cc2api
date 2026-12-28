@@ -18,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -383,6 +384,8 @@ func (f *HTTPCNProviderQuotaFetcher) FetchQuota(ctx context.Context, account *Ac
 			if zhipuOrg != "" {
 				quotaURL += "?type=2"
 			}
+		case PlatformMiniMax:
+			quotaURL = minimaxQuotaURL(account.codingPlanBaseURL())
 		default:
 			return nil, errors.New("quota_url is not configured and no official coding endpoint is available")
 		}
@@ -404,10 +407,10 @@ func (f *HTTPCNProviderQuotaFetcher) FetchQuota(ctx context.Context, account *Ac
 			req.Header.Set("Authorization", "Bearer "+key)
 		}
 	}
-	if builtin && provider == PlatformZhipu {
+	if builtin && (provider == PlatformZhipu || provider == PlatformMiniMax) {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept-Language", "en-US,en")
-		if zhipuOrg != "" {
+		if provider == PlatformZhipu && zhipuOrg != "" {
 			req.Header.Set("bigmodel-organization", zhipuOrg)
 			if project := strings.TrimSpace(account.GetCredential("zhipu_project")); project != "" {
 				req.Header.Set("bigmodel-project", project)
@@ -454,6 +457,15 @@ func (f *HTTPCNProviderQuotaFetcher) FetchQuota(ctx context.Context, account *Ac
 	}
 	if code := numberPointer(raw, "code"); code != nil && *code != 0 && *code != 200 {
 		return nil, errors.New("quota response reported failure")
+	}
+	if provider == PlatformMiniMax {
+		if status := gjson.GetBytes(body, "base_resp.status_code"); status.Exists() && status.Int() != 0 {
+			msg := strings.TrimSpace(gjson.GetBytes(body, "base_resp.status_msg").String())
+			if msg == "" {
+				msg = "unknown minimax quota error"
+			}
+			return nil, fmt.Errorf("minimax quota API error (%d): %s", status.Int(), msg)
+		}
 	}
 	if account.GetAccountMode() == AccountModePayG {
 		if err := snap.parseBalances(raw); err != nil {

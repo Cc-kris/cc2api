@@ -51,14 +51,14 @@ func monitorAccountQuotaCapability(account *Account) error {
 		return ErrChannelMonitorAccountNotSupportable
 	}
 	switch account.Platform {
-	case PlatformKimi, PlatformZhipu, PlatformDeepSeek:
+	case PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax:
 		if account.GetAccountMode() == AccountModeCoding {
 			if account.GetCodingPlanProvider() == "" {
 				return ErrChannelMonitorAccountNotSupportable
 			}
 			return nil
 		}
-		if account.Platform == PlatformZhipu {
+		if account.Platform == PlatformZhipu || account.Platform == PlatformMiniMax {
 			return ErrChannelMonitorAccountNotSupportable
 		}
 	case PlatformAnthropic:

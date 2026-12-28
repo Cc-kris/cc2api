@@ -12,22 +12,22 @@ var (
 	// 覆盖改造前散落在 domain / service / handler / routes 的各手写列表。
 	legacyDisplayOrder = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
-		PlatformSeedace, PlatformOllama, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformSeedace, PlatformOllama, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
 	}
 	// legacyQuotaPlatforms 对应 service/domain_constants.go 改造前的 AllowedQuotaPlatforms。
 	legacyQuotaPlatforms = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
-		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
 	}
 	// legacyGroupPlatforms 对应 handler/admin/group_handler.go 改造前的 oneof 列表。
 	legacyGroupPlatforms = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
-		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
 	}
 	// legacyOpenAIGateway 对应 server/routes/gateway.go 改造前的 isOpenAICompatiblePlatform。
 	legacyOpenAIGateway = []string{
 		PlatformOpenAI, PlatformGrok,
-		PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
 	}
 )
 
@@ -50,11 +50,12 @@ func TestPlatformListMatchesLegacyLists(t *testing.T) {
 }
 
 func TestPlatformCatalogSeedaceAndOllama(t *testing.T) {
-	require.Len(t, ConcretePlatformIDs(), 10)
+	require.Len(t, ConcretePlatformIDs(), 11)
 	require.Contains(t, ConcretePlatformIDs(), PlatformSeedace)
 	require.Contains(t, ConcretePlatformIDs(), PlatformOllama)
+	require.Contains(t, ConcretePlatformIDs(), PlatformMiniMax)
 
-	require.Len(t, QuotaPlatformIDs(), 9)
+	require.Len(t, QuotaPlatformIDs(), 10)
 
 	require.True(t, IsGroupPlatform(PlatformSeedace))
 	require.False(t, IsGroupPlatform(PlatformOllama))
@@ -82,6 +83,19 @@ func TestPlatformCatalogSeedaceAndOllama(t *testing.T) {
 	require.Equal(t, PlatformGatewayNone, ollama.Gateway)
 	require.False(t, ollama.GroupPlatform)
 	require.False(t, ollama.QuotaPlatform)
+
+	minimax, ok := LookupPlatform(PlatformMiniMax)
+	require.True(t, ok)
+	require.Equal(t, PlatformSpec{
+		ID:              PlatformMiniMax,
+		DisplayName:     "MiniMax",
+		Gateway:         PlatformGatewayOpenAI,
+		CNProvider:      true,
+		LiteLLMProvider: "minimax",
+		GroupPlatform:   true,
+		QuotaPlatform:   true,
+	}, minimax)
+	require.True(t, IsCNProviderPlatform(PlatformMiniMax))
 }
 
 func TestPlatformsReturnsCopy(t *testing.T) {

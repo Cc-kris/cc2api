@@ -269,10 +269,12 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
 	svc := newTestBillingService()
 
 	tests := []struct {
-		name             string
-		model            string
-		expectedInput    float64
-		expectNilPricing bool
+		name              string
+		model             string
+		expectedInput     float64
+		expectedOutput    float64
+		expectedCacheRead float64
+		expectNilPricing  bool
 	}{
 		{name: "empty model", model: "   ", expectNilPricing: true},
 		{name: "claude opus 4.6", model: "claude-opus-4.6-20260201", expectedInput: 5e-6},
@@ -288,7 +290,22 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
 		{name: "openai legacy gpt5.1 codex falls back to gpt5.3 codex", model: "gpt-5.1-codex", expectedInput: 1.5e-6},
 		{name: "openai legacy codex mini latest falls back to gpt5.3 codex", model: "codex-mini-latest", expectedInput: 1.5e-6},
 		{name: "openai unknown no fallback", model: "gpt-unknown-model", expectNilPricing: true},
-		{name: "non supported family", model: "qwen-max", expectNilPricing: true},
+
+		// ---- MiniMax M 系列（上游 a4ce73391）----
+		{name: "minimax m3", model: "minimax-m3", expectedInput: 0.60e-6, expectedOutput: 2.40e-6, expectedCacheRead: 0.12e-6},
+		{name: "minimax m3 mixed case", model: "MiniMax-M3", expectedInput: 0.60e-6, expectedOutput: 2.40e-6, expectedCacheRead: 0.12e-6},
+		{name: "minimax m3 long ctx boundary keep standard tier", model: "minimax-m3-long", expectedInput: 0.60e-6, expectedOutput: 2.40e-6, expectedCacheRead: 0.12e-6},
+		{name: "minimax m2.7", model: "minimax-m2.7", expectedInput: 0.30e-6, expectedOutput: 1.20e-6, expectedCacheRead: 0.06e-6},
+		{name: "minimax m2.7 highspeed", model: "minimax-m2.7-highspeed", expectedInput: 0.60e-6, expectedOutput: 2.40e-6, expectedCacheRead: 0.06e-6},
+		{name: "minimax m2.5", model: "minimax-m2.5", expectedInput: 0.30e-6, expectedOutput: 1.20e-6, expectedCacheRead: 0.03e-6},
+		{name: "minimax m2.1", model: "minimax-m2.1", expectedInput: 0.30e-6, expectedOutput: 1.20e-6, expectedCacheRead: 0.03e-6},
+		{name: "minimax m2 legacy", model: "minimax-m2", expectedInput: 0.30e-6, expectedOutput: 1.20e-6, expectedCacheRead: 0.03e-6},
+
+		// ---- 负向用例：未覆盖的国产厂商 / alias 不应误计价 ----
+		{name: "qwen unknown no fallback", model: "qwen-max", expectNilPricing: true},
+		{name: "doubao unknown no fallback", model: "doubao-pro", expectNilPricing: true},
+		{name: "hunyuan unknown no fallback", model: "hunyuan-t1", expectNilPricing: true},
+		{name: "minimax abab legacy not covered", model: "abab6.5-chat", expectNilPricing: true},
 	}
 
 	for _, tt := range tests {
@@ -300,6 +317,12 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
 			}
 			require.NotNil(t, pricing)
 			require.InDelta(t, tt.expectedInput, pricing.InputPricePerToken, 1e-12)
+			if tt.expectedOutput > 0 {
+				require.InDelta(t, tt.expectedOutput, pricing.OutputPricePerToken, 1e-12)
+			}
+			if tt.expectedCacheRead > 0 {
+				require.InDelta(t, tt.expectedCacheRead, pricing.CacheReadPricePerToken, 1e-12)
+			}
 		})
 	}
 }
