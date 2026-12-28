@@ -48,7 +48,9 @@ func runContentModeration(c *gin.Context, reqLog *zap.Logger, svc *service.Conte
 		if reqLog != nil {
 			reqLog.Warn("content_moderation.check_failed", zap.Error(err))
 		}
-		return nil
+		if decision == nil || !decision.Blocked {
+			return nil
+		}
 	}
 	if reqLog != nil && decision != nil {
 		reqLog.Info("content_moderation.gateway_check_done",

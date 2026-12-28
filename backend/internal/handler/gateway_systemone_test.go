@@ -1,12 +1,14 @@
 package handler
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -153,5 +155,48 @@ func TestTypeSafeGroupsRejectNonSystemOneProtocolsBeforeScheduling(t *testing.T)
 			require.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
 			require.Contains(t, recorder.Body.String(), systemOneOnlyPlatformMessage)
 		})
+	}
+}
+
+func TestRunContentModerationPreservesBlockedDecisionOnDecodeError(t *testing.T) {
+	modCfg := &service.ContentModerationConfig{
+		Enabled:      true,
+		Mode:         service.ContentModerationModePreBlock,
+		BaseURL:      "https://moderation.invalid",
+		Model:        "omni-moderation-latest",
+		APIKeys:      []string{"sk-test"},
+		SampleRate:   100,
+		AllGroups:    true,
+		BlockStatus:  http.StatusForbidden,
+		BlockMessage: "blocked invalid systemone payload",
+	}
+	rawCfg, err := json.Marshal(modCfg)
+	require.NoError(t, err)
+
+	modSvc := service.NewContentModerationService(
+		&contentModerationHandlerSettingRepo{values: map[string]string{
+			service.SettingKeyRiskControlEnabled:      "true",
+			service.SettingKeyContentModerationConfig: string(rawCfg),
+		}},
+		&contentModerationHandlerTestRepo{},
+		nil, nil, nil, nil, nil, nil,
+	)
+
+	h := &GatewayHandler{contentModerationService: modSvc}
+	for _, invalidBody := range []string{"   ", `{"state":`} {
+		c, _ := newTypeSafeGroupContext(t, "/v1/systemone", invalidBody, service.PlatformTypeSafe)
+		apiKey := mustAPIKey(t, c)
+		subject := middleware2.AuthSubject{UserID: 5, Concurrency: 1}
+
+		legacyDec := runContentModeration(c, nil, modSvc, apiKey, subject, service.ContentModerationProtocolTypeSafeSystemOne, "jev-latest", []byte(invalidBody))
+		require.NotNil(t, legacyDec, invalidBody)
+		require.True(t, legacyDec.Blocked, invalidBody)
+		require.Equal(t, service.ContentModerationActionError, legacyDec.Action, invalidBody)
+
+		auditDec := h.checkSecurityAudit(c, nil, apiKey, subject, service.ContentModerationProtocolTypeSafeSystemOne, "jev-latest", []byte(invalidBody))
+		require.NotNil(t, auditDec, invalidBody)
+		require.Equal(t, securityaudit.DecisionBlock, auditDec.Kind, invalidBody)
+		require.False(t, auditDec.AllowNextStage, invalidBody)
+		require.Equal(t, http.StatusForbidden, auditDec.HTTPStatus, invalidBody)
 	}
 }

@@ -254,20 +254,26 @@ func TestContentModerationTypeSafeSystemOneLargeNumberAndDecodeError(t *testing.
 	require.True(t, dec.Blocked)
 	require.Equal(t, 1, calls)
 
-	// Malformed JSON must never be silently skipped as empty text; it returns an explicit error and blocks in pre_block.
-	errDec, err := svc.Check(context.Background(), ContentModerationCheckInput{
-		Protocol: ContentModerationProtocolTypeSafeSystemOne,
-		Endpoint: "/v1/systemone",
-		Model:    "jev-latest",
-		Body:     []byte(`{"state":`),
-	})
-	require.Error(t, err)
-	require.True(t, errDec.Blocked)
-	require.Equal(t, ContentModerationActionError, errDec.Action)
-	logs := repo.snapshotLogs()
-	require.Len(t, logs, 2)
-	require.Equal(t, ContentModerationActionError, logs[1].Action)
-	require.NotEmpty(t, logs[1].Error)
+	// Malformed or whitespace-only JSON must never be silently skipped as empty text; it returns an explicit error and blocks in pre_block.
+	for idx, invalidBody := range []string{`{"state":`, "", "   \t\n  "} {
+		_, err = ExtractContentModerationInputE(ContentModerationProtocolTypeSafeSystemOne, []byte(invalidBody))
+		require.Error(t, err, invalidBody)
+
+		errDec, err := svc.Check(context.Background(), ContentModerationCheckInput{
+			Protocol: ContentModerationProtocolTypeSafeSystemOne,
+			Endpoint: "/v1/systemone",
+			Model:    "jev-latest",
+			Body:     []byte(invalidBody),
+		})
+		require.Error(t, err, invalidBody)
+		require.NotNil(t, errDec, invalidBody)
+		require.True(t, errDec.Blocked, invalidBody)
+		require.Equal(t, ContentModerationActionError, errDec.Action, invalidBody)
+		logs := repo.snapshotLogs()
+		require.Len(t, logs, idx+2)
+		require.Equal(t, ContentModerationActionError, logs[idx+1].Action)
+		require.NotEmpty(t, logs[idx+1].Error)
+	}
 }
 
 func TestContentModerationCheck_TypeSafeSystemOneFullWindowAggregationAndPartialFailure(t *testing.T) {
@@ -498,5 +504,60 @@ func TestContentModerationCheck_TypeSafeSystemOneFullWindowAggregationAndPartial
 		require.Equal(t, ContentModerationActionBlock, logsB[0].Action)
 		require.Contains(t, logsB[0].Error, "partial moderation failure")
 		require.Contains(t, logsB[0].Error, "chunk 2/")
+	})
+
+	t.Run("all windows failing with zero thresholds enters error path without false-flagging or banning", func(t *testing.T) {
+		padding := strings.Repeat("safe ", 2600)
+		body := []byte(`{"model":"jev-latest","questions":{"q":{"type":"noul","instructions":"` + padding + `"}},"state":"tail"}`)
+
+		cfg := defaultContentModerationConfig()
+		cfg.Enabled = true
+		cfg.Mode = ContentModerationModePreBlock
+		cfg.RecordNonHits = true
+		cfg.RetryCount = 0
+		cfg.BaseURL = contentModerationTestBaseURL
+		cfg.APIKeys = []string{"sk-test"}
+		cfg.BlockStatus = http.StatusForbidden
+		cfg.BlockMessage = "blocked"
+		cfg.Thresholds = map[string]float64{
+			"violence":   0,
+			"hate":       0,
+			"harassment": 0,
+		}
+		rawCfg, err := json.Marshal(cfg)
+		require.NoError(t, err)
+
+		repo := &contentModerationTestRepo{}
+		hashCache := &contentModerationTestHashCache{}
+		svc := NewContentModerationServiceWithHTTPClient(
+			&contentModerationTestSettingRepo{values: map[string]string{
+				SettingKeyRiskControlEnabled:      "true",
+				SettingKeyContentModerationConfig: string(rawCfg),
+			}},
+			repo, hashCache, nil, nil, nil, nil, nil,
+			&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("all upstream moderation calls failed")
+			})},
+		)
+
+		dec, err := svc.Check(context.Background(), ContentModerationCheckInput{
+			UserID:   42,
+			Protocol: ContentModerationProtocolTypeSafeSystemOne,
+			Endpoint: "/v1/systemone",
+			Model:    "jev-latest",
+			Body:     body,
+		})
+		require.NoError(t, err)
+		require.True(t, dec.Allowed)
+		require.False(t, dec.Blocked)
+		require.False(t, dec.Flagged)
+		require.Equal(t, ContentModerationActionAllow, dec.Action)
+		require.Empty(t, hashCache.recorded)
+		logs := repo.snapshotLogs()
+		require.Len(t, logs, 1)
+		require.Equal(t, ContentModerationActionError, logs[0].Action)
+		require.False(t, logs[0].Flagged)
+		require.Zero(t, logs[0].ViolationCount)
+		require.NotEmpty(t, logs[0].Error)
 	})
 }

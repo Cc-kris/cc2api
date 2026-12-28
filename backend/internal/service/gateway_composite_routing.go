@@ -146,6 +146,16 @@ func (s *GatewayService) CompositeCatalogModels(ctx context.Context, groupID int
 		}
 	}
 	hasServableTypeSafe := len(byPlatform[PlatformTypeSafe]) > 0
+	ownershipAccounts := accounts
+	if !hasServableTypeSafe {
+		if owners, ok := s.accountRepo.(CompositeOwnershipRepository); ok {
+			loaded, ownerErr := owners.ListByGroupForCompositeOwnership(ctx, groupID)
+			if ownerErr != nil {
+				return nil, fmt.Errorf("load composite model ownership: %w", ownerErr)
+			}
+			ownershipAccounts = loaded
+		}
+	}
 	aliases, err := compositePublicModelsFromRoutes(routes, false, hasServableTypeSafe)
 	if err != nil {
 		return nil, err
@@ -164,7 +174,7 @@ func (s *GatewayService) CompositeCatalogModels(ctx context.Context, groupID int
 		if _, ok := seen[model]; ok {
 			continue
 		}
-		if !hasServableTypeSafe && compositeModelTargetsOnlyTypeSafe(routes, accounts, model) {
+		if !hasServableTypeSafe && compositeModelTargetsOnlyTypeSafe(routes, ownershipAccounts, model) {
 			continue
 		}
 		seen[model] = struct{}{}

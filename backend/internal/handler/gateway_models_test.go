@@ -724,6 +724,53 @@ func TestGatewayModels_CompositeTypeSafeListingScope(t *testing.T) {
 	require.NotContains(t, mergedFiltered, "judge-prefix-1")
 	require.Contains(t, mergedFiltered, "gpt-5.4")
 	require.Contains(t, mergedFiltered, "hybrid-model")
+
+	// Ownership snapshot alignment: disabled TypeSafe account + active OpenAI account both map
+	// jev-latest (no explicit route). Request routing resolves jev-latest to TypeSafe via the
+	// ownership snapshot (ListByGroupForCompositeOwnership + detector), so /v1/models must use
+	// the same ownership snapshot and exclude jev-latest instead of drifting from request routing.
+	openAIAcc := service.Account{
+		ID: 30, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true,
+		Credentials: map[string]any{"model_mapping": map[string]any{"jev-latest": "gpt-5.4", "gpt-5.4": "gpt-5.4"}},
+	}
+	disabledTSAcc := service.Account{
+		ID: 31, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusDisabled, Schedulable: false,
+		Credentials: map[string]any{"model_mapping": map[string]any{"jev-latest": "jev-latest"}},
+	}
+	ownershipRepo := &gatewayModelsOwnershipAccountRepoStub{
+		gatewayModelsAccountRepoStub: gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{groupID: {openAIAcc}},
+		},
+		ownershipByGroup: map[int64][]service.Account{groupID: {openAIAcc, disabledTSAcc}},
+	}
+	hOwnership := newGatewayModelsHandlerForTest(ownershipRepo)
+	hOwnership.gatewayService.SetCompositeRouteResolver(service.NewCompositeRouteResolver(&gatewayModelsCompositeRouteRepoStub{}))
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+		GroupID: func() *int64 { id := groupID; return &id }(),
+		Group:   &service.Group{ID: groupID, Platform: service.PlatformComposite},
+	})
+	hOwnership.Models(c)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var ownershipResp gatewayModelsResponseForTest
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &ownershipResp))
+	ownershipIDs := modelIDsForTest(ownershipResp.Data)
+	require.NotContains(t, ownershipIDs, "jev-latest")
+	require.Contains(t, ownershipIDs, "gpt-5.4")
+}
+
+type gatewayModelsOwnershipAccountRepoStub struct {
+	gatewayModelsAccountRepoStub
+	ownershipByGroup map[int64][]service.Account
+}
+
+func (s *gatewayModelsOwnershipAccountRepoStub) ListByGroupForCompositeOwnership(_ context.Context, groupID int64) ([]service.Account, error) {
+	accounts := s.ownershipByGroup[groupID]
+	out := make([]service.Account, len(accounts))
+	copy(out, accounts)
+	return out, nil
 }
 
 func modelIDsForTest(models []gatewayModelItemForTest) []string {

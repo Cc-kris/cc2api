@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bytes"
 	"crypto/rand"
 	"fmt"
 	"math/big"
@@ -46,14 +45,12 @@ type moderationTextCollector struct {
 func extractContentModerationInput(protocol string, body []byte, filterReminders bool) (ContentModerationInput, error) {
 	collector := moderationTextCollector{filterReminders: filterReminders}
 	if protocol == ContentModerationProtocolTypeSafeSystemOne {
-		if len(bytes.TrimSpace(body)) == 0 {
-			return ContentModerationInput{}, nil
-		}
 		// System One carries no client-harness reminder blocks, so a literal
 		// <system-reminder> is ordinary user text and must never be skipped.
 		// Reuse the shared sorted UseNumber extractor with securityaudit so
 		// moderation text, PreHashCheckEnabled hashes, and V08 PromptHash stay
-		// invariant to JSON key order and large valid JSON numbers.
+		// invariant to JSON key order and large valid JSON numbers, while empty
+		// or whitespace-only bodies surface explicit decode errors.
 		parts, err := typesafe.ExtractSystemOneTextsFromJSON(body)
 		if err != nil {
 			return ContentModerationInput{}, fmt.Errorf("decode typesafe systemone moderation input: %w", err)

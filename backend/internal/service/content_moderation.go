@@ -1148,7 +1148,14 @@ func (s *ContentModerationService) checkSync(ctx context.Context, input ContentM
 		}
 	}
 	latency := int(time.Since(start).Milliseconds())
-	flagged, highestCategory, highestScore := evaluateModerationScores(mergedScores, cfg.Thresholds)
+	var (
+		flagged         bool
+		highestCategory string
+		highestScore    float64
+	)
+	if succeededChunks > 0 {
+		flagged, highestCategory, highestScore = evaluateModerationScores(mergedScores, cfg.Thresholds)
+	}
 	partialErrText := strings.Join(chunkErrs, "; ")
 	if failedChunks > 0 && succeededChunks > 0 {
 		partialErrText = fmt.Sprintf("partial moderation failure (%d/%d chunks failed): %s", failedChunks, len(inputs), partialErrText)

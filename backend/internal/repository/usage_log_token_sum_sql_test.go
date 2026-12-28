@@ -71,4 +71,21 @@ func TestTokenSumSQLQueriesPromoteFirstOperandToBigInt(t *testing.T) {
 		require.Equal(t, int64(4294967294), tokenConsumed)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
+
+	t.Run("opsRepository.ListPromptCacheStats promotes cache token sums to bigint", func(t *testing.T) {
+		db, mock := newSQLMock(t)
+		repo := &opsRepository{db: db}
+
+		mock.ExpectQuery(`(?s)COALESCE\(SUM\(ul\.cache_creation_tokens::bigint \+ ul\.cache_creation_5m_tokens \+ ul\.cache_creation_1h_tokens\), 0\)::bigint AS write_tokens`).
+			WithArgs(start, end).
+			WillReturnRows(sqlmock.NewRows([]string{"read_tokens", "write_tokens", "estimated_saved_amount"}).AddRow(int64(100), int64(5000000000), "1.50"))
+		mock.ExpectQuery(`(?s)AND \(ul\.cache_read_tokens::bigint \+ ul\.cache_creation_tokens \+ ul\.cache_creation_5m_tokens \+ ul\.cache_creation_1h_tokens\) > 0`).
+			WithArgs(start, end).
+			WillReturnRows(sqlmock.NewRows([]string{"model"}))
+
+		stats, err := repo.ListPromptCacheStats(context.Background(), &service.CacheStatsFilter{StartTime: start, EndTime: end})
+		require.NoError(t, err)
+		require.Equal(t, int64(5000000000), stats.WriteTokens)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }
