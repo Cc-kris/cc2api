@@ -18,6 +18,8 @@ const (
 	SettingPaymentEnabled      = "payment_enabled"
 	SettingMinRechargeAmount   = "MIN_RECHARGE_AMOUNT"
 	SettingMaxRechargeAmount   = "MAX_RECHARGE_AMOUNT"
+	SettingQuickAmounts        = "PAYMENT_QUICK_AMOUNTS"
+	SettingCustomAmountEnabled = "PAYMENT_CUSTOM_AMOUNT_ENABLED"
 	SettingDailyRechargeLimit  = "DAILY_RECHARGE_LIMIT"
 	SettingOrderTimeoutMinutes = "ORDER_TIMEOUT_MINUTES"
 	SettingMaxPendingOrders    = "MAX_PENDING_ORDERS"
@@ -50,18 +52,20 @@ const (
 
 // PaymentConfig holds the payment system configuration.
 type PaymentConfig struct {
-	Enabled                          bool     `json:"enabled"`
-	MinAmount                        float64  `json:"min_amount"`
-	MaxAmount                        float64  `json:"max_amount"`
-	DailyLimit                       float64  `json:"daily_limit"`
-	OrderTimeoutMin                  int      `json:"order_timeout_minutes"`
-	MaxPendingOrders                 int      `json:"max_pending_orders"`
-	EnabledTypes                     []string `json:"enabled_payment_types"`
-	BalanceDisabled                  bool     `json:"balance_disabled"`
-	SubscriptionEnabled              bool     `json:"subscription_enabled"`
-	BalanceRechargeMultiplier        float64  `json:"balance_recharge_multiplier"`
-	SubscriptionCNYConversionEnabled bool     `json:"subscription_cny_conversion_enabled"`
-	RechargeFeeRate                  float64  `json:"recharge_fee_rate"`
+	Enabled                          bool      `json:"enabled"`
+	MinAmount                        float64   `json:"min_amount"`
+	MaxAmount                        float64   `json:"max_amount"`
+	QuickAmounts                     []float64 `json:"quick_amounts"`
+	CustomAmountEnabled              bool      `json:"custom_amount_enabled"`
+	DailyLimit                       float64   `json:"daily_limit"`
+	OrderTimeoutMin                  int       `json:"order_timeout_minutes"`
+	MaxPendingOrders                 int       `json:"max_pending_orders"`
+	EnabledTypes                     []string  `json:"enabled_payment_types"`
+	BalanceDisabled                  bool      `json:"balance_disabled"`
+	SubscriptionEnabled              bool      `json:"subscription_enabled"`
+	BalanceRechargeMultiplier        float64   `json:"balance_recharge_multiplier"`
+	SubscriptionCNYConversionEnabled bool      `json:"subscription_cny_conversion_enabled"`
+	RechargeFeeRate                  float64   `json:"recharge_fee_rate"`
 	// RechargeBonusTiers 余额充值优惠阶梯（按 MinAmount 升序）；空表示无优惠。
 	RechargeBonusTiers []RechargeBonusTier `json:"recharge_bonus_tiers"`
 	// RechargeBonusMode 阶梯模式：bonus（赠金）/ discount（折扣），已归一化。
@@ -90,17 +94,19 @@ type PaymentConfig struct {
 
 // UpdatePaymentConfigRequest contains fields to update payment configuration.
 type UpdatePaymentConfigRequest struct {
-	Enabled                          *bool    `json:"enabled"`
-	MinAmount                        *float64 `json:"min_amount"`
-	MaxAmount                        *float64 `json:"max_amount"`
-	DailyLimit                       *float64 `json:"daily_limit"`
-	OrderTimeoutMin                  *int     `json:"order_timeout_minutes"`
-	MaxPendingOrders                 *int     `json:"max_pending_orders"`
-	EnabledTypes                     []string `json:"enabled_payment_types"`
-	BalanceDisabled                  *bool    `json:"balance_disabled"`
-	BalanceRechargeMultiplier        *float64 `json:"balance_recharge_multiplier"`
-	SubscriptionCNYConversionEnabled *bool    `json:"subscription_cny_conversion_enabled"`
-	RechargeFeeRate                  *float64 `json:"recharge_fee_rate"`
+	Enabled                          *bool      `json:"enabled"`
+	MinAmount                        *float64   `json:"min_amount"`
+	MaxAmount                        *float64   `json:"max_amount"`
+	QuickAmounts                     *[]float64 `json:"quick_amounts"`
+	CustomAmountEnabled              *bool      `json:"custom_amount_enabled"`
+	DailyLimit                       *float64   `json:"daily_limit"`
+	OrderTimeoutMin                  *int       `json:"order_timeout_minutes"`
+	MaxPendingOrders                 *int       `json:"max_pending_orders"`
+	EnabledTypes                     []string   `json:"enabled_payment_types"`
+	BalanceDisabled                  *bool      `json:"balance_disabled"`
+	BalanceRechargeMultiplier        *float64   `json:"balance_recharge_multiplier"`
+	SubscriptionCNYConversionEnabled *bool      `json:"subscription_cny_conversion_enabled"`
+	RechargeFeeRate                  *float64   `json:"recharge_fee_rate"`
 	// RechargeBonusTiers nil 表示不更新；空切片表示清空阶梯。
 	RechargeBonusTiers  *[]RechargeBonusTier `json:"recharge_bonus_tiers"`
 	RechargeBonusMode   *string              `json:"recharge_bonus_mode"`
@@ -234,6 +240,7 @@ func (s *PaymentConfigService) IsPaymentEnabled(ctx context.Context) bool {
 func (s *PaymentConfigService) GetPaymentConfig(ctx context.Context) (*PaymentConfig, error) {
 	keys := []string{
 		SettingPaymentEnabled, SettingMinRechargeAmount, SettingMaxRechargeAmount,
+		SettingQuickAmounts, SettingCustomAmountEnabled,
 		SettingDailyRechargeLimit, SettingOrderTimeoutMinutes, SettingMaxPendingOrders,
 		SettingEnabledPaymentTypes, SettingBalancePayDisabled, SettingBalanceRechargeMult,
 		SettingSubscriptionCNYConversionEnabled, SettingRechargeFeeRate, SettingLoadBalanceStrategy,
@@ -262,6 +269,8 @@ func (s *PaymentConfigService) parsePaymentConfig(vals map[string]string) *Payme
 		Enabled:                          vals[SettingPaymentEnabled] == "true",
 		MinAmount:                        pcParseFloat(vals[SettingMinRechargeAmount], 1),
 		MaxAmount:                        pcParseFloat(vals[SettingMaxRechargeAmount], 0),
+		QuickAmounts:                     parseQuickAmounts(vals[SettingQuickAmounts]),
+		CustomAmountEnabled:              vals[SettingCustomAmountEnabled] == "true",
 		DailyLimit:                       pcParseFloat(vals[SettingDailyRechargeLimit], 0),
 		OrderTimeoutMin:                  pcParseInt(vals[SettingOrderTimeoutMinutes], defaultOrderTimeoutMin),
 		MaxPendingOrders:                 pcParseInt(vals[SettingMaxPendingOrders], defaultMaxPendingOrders),
@@ -364,6 +373,10 @@ func (s *PaymentConfigService) UpdatePaymentConfig(ctx context.Context, req Upda
 			return infraerrors.BadRequest("INVALID_RECHARGE_FEE_RATE", "recharge fee rate allows at most 2 decimal places")
 		}
 	}
+	quickAmountsValue, err := s.resolveQuickAmountsUpdate(ctx, req)
+	if err != nil {
+		return err
+	}
 	rechargeBonusTiersValue, rechargeBonusModeValue, err := s.resolveRechargeBonusUpdate(ctx, req)
 	if err != nil {
 		return err
@@ -382,6 +395,12 @@ func (s *PaymentConfigService) UpdatePaymentConfig(ctx context.Context, req Upda
 	}
 	if req.MaxAmount != nil {
 		m[SettingMaxRechargeAmount] = formatPositiveFloat(req.MaxAmount)
+	}
+	if req.QuickAmounts != nil {
+		m[SettingQuickAmounts] = quickAmountsValue
+	}
+	if req.CustomAmountEnabled != nil {
+		m[SettingCustomAmountEnabled] = formatBoolOrEmpty(req.CustomAmountEnabled)
 	}
 	if req.DailyLimit != nil {
 		m[SettingDailyRechargeLimit] = formatPositiveFloat(req.DailyLimit)

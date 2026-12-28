@@ -150,6 +150,8 @@ func (h *PaymentHandler) GetCheckoutInfo(c *gin.Context) {
 		Methods:                          limitsResp.Methods,
 		GlobalMin:                        limitsResp.GlobalMin,
 		GlobalMax:                        limitsResp.GlobalMax,
+		QuickAmounts:                     nonNilFloat64Slice(cfg.QuickAmounts),
+		CustomAmountEnabled:              cfg.CustomAmountEnabled,
 		Plans:                            planList,
 		BalanceDisabled:                  cfg.BalanceDisabled,
 		SubscriptionEnabled:              cfg.SubscriptionEnabled,
@@ -172,6 +174,8 @@ type checkoutInfoResponse struct {
 	Methods                          map[string]service.MethodLimits `json:"methods"`
 	GlobalMin                        float64                         `json:"global_min"`
 	GlobalMax                        float64                         `json:"global_max"`
+	QuickAmounts                     []float64                       `json:"quick_amounts"`
+	CustomAmountEnabled              bool                            `json:"custom_amount_enabled"`
 	Plans                            []checkoutPlan                  `json:"plans"`
 	BalanceDisabled                  bool                            `json:"balance_disabled"`
 	SubscriptionEnabled              bool                            `json:"subscription_enabled"`
@@ -213,6 +217,13 @@ type checkoutPlan struct {
 	ValidityUnit       string   `json:"validity_unit"`
 	Features           []string `json:"features"`
 	ProductName        string   `json:"product_name"`
+}
+
+// nonNilFloat64Slice ensures float slices serialize as [] instead of null.
+func nonNilFloat64Slice(items []float64) []float64 {
+	out := make([]float64, len(items))
+	copy(out, items)
+	return out
 }
 
 // parseFeatures splits a newline-separated features string into a string slice.

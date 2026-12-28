@@ -363,6 +363,8 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		PaymentEnabled:                          paymentCfg.Enabled,
 		PaymentMinAmount:                        paymentCfg.MinAmount,
 		PaymentMaxAmount:                        paymentCfg.MaxAmount,
+		PaymentQuickAmounts:                     quickAmountsToDTO(paymentCfg.QuickAmounts),
+		PaymentCustomAmountEnabled:              paymentCfg.CustomAmountEnabled,
 		PaymentDailyLimit:                       paymentCfg.DailyLimit,
 		PaymentOrderTimeoutMin:                  paymentCfg.OrderTimeoutMin,
 		PaymentMaxPendingOrders:                 paymentCfg.MaxPendingOrders,
@@ -766,10 +768,12 @@ type UpdateSettingsRequest struct {
 	AccountQuotaNotifyEmails        *[]dto.NotifyEmailEntry `json:"account_quota_notify_emails"`
 
 	// Payment configuration (integrated into settings, full replace)
-	PaymentEnabled                   *bool    `json:"payment_enabled"`
-	PaymentMinAmount                 *float64 `json:"payment_min_amount"`
-	PaymentMaxAmount                 *float64 `json:"payment_max_amount"`
-	PaymentDailyLimit                *float64 `json:"payment_daily_limit"`
+	PaymentEnabled                   *bool      `json:"payment_enabled"`
+	PaymentMinAmount                 *float64   `json:"payment_min_amount"`
+	PaymentMaxAmount                 *float64   `json:"payment_max_amount"`
+	PaymentQuickAmounts              *[]float64 `json:"payment_quick_amounts"`
+	PaymentCustomAmountEnabled       *bool      `json:"payment_custom_amount_enabled"`
+	PaymentDailyLimit                *float64   `json:"payment_daily_limit"`
 	PaymentOrderTimeoutMin           *int     `json:"payment_order_timeout_minutes"`
 	PaymentMaxPendingOrders          *int     `json:"payment_max_pending_orders"`
 	PaymentEnabledTypes              []string `json:"payment_enabled_types"`
@@ -2615,6 +2619,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			Enabled:                   req.PaymentEnabled,
 			MinAmount:                 req.PaymentMinAmount,
 			MaxAmount:                 req.PaymentMaxAmount,
+			QuickAmounts:              req.PaymentQuickAmounts,
+			CustomAmountEnabled:       req.PaymentCustomAmountEnabled,
 			DailyLimit:                req.PaymentDailyLimit,
 			OrderTimeoutMin:           req.PaymentOrderTimeoutMin,
 			MaxPendingOrders:          req.PaymentMaxPendingOrders,
@@ -2877,6 +2883,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PaymentEnabled:                          updatedPaymentCfg.Enabled,
 		PaymentMinAmount:                        updatedPaymentCfg.MinAmount,
 		PaymentMaxAmount:                        updatedPaymentCfg.MaxAmount,
+		PaymentQuickAmounts:                     quickAmountsToDTO(updatedPaymentCfg.QuickAmounts),
+		PaymentCustomAmountEnabled:              updatedPaymentCfg.CustomAmountEnabled,
 		PaymentDailyLimit:                       updatedPaymentCfg.DailyLimit,
 		PaymentOrderTimeoutMin:                  updatedPaymentCfg.OrderTimeoutMin,
 		PaymentMaxPendingOrders:                 updatedPaymentCfg.MaxPendingOrders,
@@ -2958,7 +2966,8 @@ func mapDingTalkValidateError(err error) string {
 
 func hasPaymentFields(req UpdateSettingsRequest) bool {
 	return req.PaymentEnabled != nil || req.PaymentMinAmount != nil ||
-		req.PaymentMaxAmount != nil || req.PaymentDailyLimit != nil ||
+		req.PaymentMaxAmount != nil || req.PaymentQuickAmounts != nil ||
+		req.PaymentCustomAmountEnabled != nil || req.PaymentDailyLimit != nil ||
 		req.PaymentOrderTimeoutMin != nil || req.PaymentMaxPendingOrders != nil ||
 		req.PaymentEnabledTypes != nil || req.PaymentBalanceDisabled != nil ||
 		req.PaymentBalanceRechargeMultiplier != nil || req.PaymentSubscriptionCNYConversionEnabled != nil ||

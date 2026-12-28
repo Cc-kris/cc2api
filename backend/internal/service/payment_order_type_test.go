@@ -32,7 +32,7 @@ func TestValidateOrderInputKeepsBalanceDisabledSwitch(t *testing.T) {
 	_, err := svc.validateOrderInput(context.Background(), CreateOrderRequest{OrderType: payment.OrderTypeBalance, Amount: 10}, &PaymentConfig{BalanceDisabled: true})
 	require.Equal(t, "BALANCE_PAYMENT_DISABLED", infraerrors.Reason(err))
 
-	plan, err := svc.validateOrderInput(context.Background(), CreateOrderRequest{OrderType: payment.OrderTypeBalance, Amount: 10}, &PaymentConfig{})
+	plan, err := svc.validateOrderInput(context.Background(), CreateOrderRequest{OrderType: payment.OrderTypeBalance, Amount: 10}, &PaymentConfig{QuickAmounts: []float64{10}})
 	require.NoError(t, err)
 	require.Nil(t, plan)
 }
