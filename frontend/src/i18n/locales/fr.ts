@@ -876,6 +876,7 @@ export default {
     "stream": "Flux",
     "sync": "Synchronisation",
     "cyberBlocked": "Bloqué par cyber",
+    "live": "Live",
     "nativeCompactionV2": "Compaction",
     "compactionFilter": "Type de requête",
     "allCompactionTypes": "Toutes les requêtes",
@@ -1645,7 +1646,45 @@ export default {
         "freeTier": "Palier gratuit R2 : 10 Go de stockage + 1 M de requêtes de classe A + 10 M de requêtes de classe B par mois — largement suffisant pour les sauvegardes de base de données."
       }
     },
+    "groups": {
+      "audioPricing": {
+        "title": "Tarification audio Grok Voice",
+        "description": "Configurez les prix de base facultatifs pour les points de terminaison Grok Voice. Laissez vide pour utiliser les valeurs par défaut ; saisissez 0 pour la gratuité.",
+        "realtimeLabel": "Realtime ($/min)",
+        "ttsLabel": "TTS ($/1 M car.)",
+        "sttLabel": "STT ($/heure)",
+        "hint": "Valeurs par défaut : Realtime $0.05/min, TTS $15/1 M car., STT $0.10/heure. Vide envoie null (défaut) ; 0 envoie 0 (gratuit).",
+        "invalid": "Les prix audio doivent être vides ou un nombre décimal positif ou nul avec jusqu'à 12 chiffres entiers et 8 décimales."
+      },
+      "openaiLive": {
+        "title": "ChatGPT Live",
+        "allow": "Autoriser les sessions Live",
+        "enabled": "Activé pour ce groupe OpenAI",
+        "disabled": "Désactivé (par défaut)",
+        "hint": "Nécessite un environnement serveur compatible avec l'attestation Live. L'activation vérifie d'abord la capacité du serveur.",
+        "warningTitle": "Attestation Live serveur indisponible",
+        "unsupportedMessage": "Cet environnement serveur ne prend pas en charge l'attestation ChatGPT Live. Les sessions Live échoueront tant que le serveur n'est pas compatible. Activer quand même ?",
+        "unsupportedReason": "Cet environnement serveur ne prend pas en charge l'attestation ChatGPT Live : {reason}. Les sessions Live échoueront tant que le serveur n'est pas compatible. Activer quand même ?",
+        "checkFailedMessage": "Impossible de vérifier la capacité d'attestation Live du serveur. Activer cet interrupteur quand même ?",
+        "checkFailedReason": "Impossible de vérifier la capacité d'attestation Live du serveur : {reason}. Activer cet interrupteur quand même ?",
+        "confirmEnable": "Activer quand même"
+      }
+    },
     "accounts": {
+      "vertexGeminiLabel": "Agent Platform (Vertex)",
+      "gemini": {
+        "explicitCache": {
+          "upstreamLabel": "L'amont prend en charge la mise en cache explicite du contexte",
+          "upstreamHint": "Activez uniquement si cet amont personnalisé implémente /v1beta/cachedContents et associe les caches au compte créateur.",
+          "maxTtlLabel": "TTL maximale de l'amont (secondes)",
+          "maxTtlPlaceholder": "Laisser vide pour la valeur par défaut globale",
+          "maxTtlHint": "Plafond facultatif en secondes pour la TTL du cache explicite sur ce compte amont. Vide utilise la valeur globale par défaut du serveur.",
+          "maxTtlInvalid": "La TTL maximale de l'amont doit être vide ou un entier positif compris entre 1 et 9223372036 secondes."
+        },
+        "quotaPolicy": {
+          "thirdPartyApiKey": "Clé API tierce"
+        }
+      },
       "ollamaCloud": {
         "sessionLabel": "Cookie de session Ollama Cloud (facultatif)",
         "sessionHint": "Sert à consulter les données officielles d’utilisation d’Ollama Cloud. Les requêtes adressées aux modèles utilisent toujours la clé API.",

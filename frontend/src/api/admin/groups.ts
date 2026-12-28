@@ -486,12 +486,72 @@ export async function getCapacitySummary(): Promise<
   return data
 }
 
+/**
+ * Live attestation capability reported by the server runtime.
+ */
+export interface LiveCapability {
+  supported: boolean
+  reason?: string
+}
+
+let liveCapabilityCache: LiveCapability | null = null
+let liveCapabilityInFlight: Promise<LiveCapability> | null = null
+let liveCapabilityGeneration = 0
+
+export function clearLiveCapabilityCache(): void {
+  liveCapabilityGeneration += 1
+  liveCapabilityCache = null
+  liveCapabilityInFlight = null
+}
+
+/**
+ * Check whether the server runtime supports Live attestation.
+ * Deduplicates concurrent requests, isolates invalidated/forced generations,
+ * and validates that the payload includes a boolean supported flag.
+ */
+export async function getLiveCapability(options?: { force?: boolean }): Promise<LiveCapability> {
+  if (!options?.force && liveCapabilityCache !== null) {
+    return liveCapabilityCache
+  }
+  if (!options?.force && liveCapabilityInFlight) {
+    return liveCapabilityInFlight
+  }
+  if (options?.force) {
+    liveCapabilityGeneration += 1
+    liveCapabilityInFlight = null
+  }
+  const generation = liveCapabilityGeneration
+  const request = apiClient
+    .get<LiveCapability>('/admin/groups/live-capability')
+    .then(({ data }) => {
+      if (typeof data?.supported !== 'boolean') {
+        throw new Error('Invalid live capability response: supported must be a boolean')
+      }
+      const normalized: LiveCapability = {
+        supported: data.supported,
+        ...(typeof data.reason === 'string' && data.reason ? { reason: data.reason } : {})
+      }
+      if (generation === liveCapabilityGeneration) {
+        liveCapabilityCache = normalized
+      }
+      return normalized
+    })
+    .finally(() => {
+      if (liveCapabilityInFlight === request) {
+        liveCapabilityInFlight = null
+      }
+    })
+  liveCapabilityInFlight = request
+  return request
+}
+
 export const groupsAPI = {
   list,
   getAll,
   getByPlatform,
   getById,
   getModelsListCandidates,
+  getLiveCapability,
   create,
   duplicate,
   update,

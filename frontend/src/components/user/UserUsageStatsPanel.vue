@@ -265,6 +265,7 @@ const requestTypeOptions = computed<SelectOption[]>(() => [
   { value: 'stream', label: t('usage.stream') },
   { value: 'sync', label: t('usage.sync') },
   { value: 'cyber_blocked', label: t('usage.cyberBlocked') },
+  { value: 'live', label: t('usage.live') },
 ])
 
 const granularityOptions = computed<SelectOption[]>(() => [

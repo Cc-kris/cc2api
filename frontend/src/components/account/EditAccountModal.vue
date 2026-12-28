@@ -199,6 +199,45 @@
           :configured="account.credentials_status?.has_session_cookie"
         />
 
+        <!-- Gemini custom upstream explicit caching toggle -->
+        <div
+          v-if="showGeminiExplicitCacheUpstream"
+          class="space-y-3 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50"
+          data-testid="edit-gemini-explicit-cache-section"
+        >
+          <div class="flex items-center justify-between gap-3">
+            <div>
+              <label class="input-label mb-0">{{ t('admin.accounts.gemini.explicitCache.upstreamLabel') }}</label>
+              <p class="input-hint mt-0.5">{{ t('admin.accounts.gemini.explicitCache.upstreamHint') }}</p>
+            </div>
+            <input
+              v-model="editGeminiExplicitCacheUpstream"
+              type="checkbox"
+              data-testid="edit-gemini-explicit-cache-upstream-toggle"
+              class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+            />
+          </div>
+          <div v-if="editGeminiExplicitCacheUpstream">
+            <label class="input-label">{{ t('admin.accounts.gemini.explicitCache.maxTtlLabel') }}</label>
+            <input
+              v-model="editGeminiExplicitCacheMaxTTLSeconds"
+              type="text"
+              inputmode="numeric"
+              data-testid="edit-gemini-explicit-cache-max-ttl-input"
+              class="input font-mono"
+              :placeholder="t('admin.accounts.gemini.explicitCache.maxTtlPlaceholder')"
+            />
+            <p
+              v-if="editGeminiExplicitCacheInvalidMaxTtl"
+              data-testid="edit-gemini-explicit-cache-max-ttl-warning"
+              class="mt-1 text-xs text-red-600 dark:text-red-400"
+            >
+              {{ t('admin.accounts.gemini.explicitCache.maxTtlInvalid') }}
+            </p>
+            <p class="input-hint">{{ t('admin.accounts.gemini.explicitCache.maxTtlHint') }}</p>
+          </div>
+        </div>
+
         <div v-if="isDomesticOpenAICompatiblePlatform(account.platform)" class="space-y-3 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50">
           <label class="input-label">协议模式</label>
           <select v-model="apiProtocol" class="input">
@@ -2900,6 +2939,12 @@ import WebSearchEmulationField from './WebSearchEmulationField.vue'
 import CNQuotaFields from './CNQuotaFields.vue'
 import OllamaCloudSessionField from './OllamaCloudSessionField.vue'
 import { canConfigureOllamaCloudSession, setOllamaCloudSession } from '@/utils/ollamaCloudUsage'
+import {
+  applyGeminiExplicitCacheSettings,
+  canConfigureGeminiExplicitCacheUpstream,
+  parseGeminiExplicitCacheMaxTTLSeconds,
+  readGeminiExplicitCacheSettings
+} from '@/utils/geminiExplicitCache'
 import { applyCNQuotaForm, readCNQuotaForm, type CNQuotaForm } from './cnQuotaCredentials'
 import { readAccountWebSearchEmulation, supportsAccountWebSearchEmulation, writeAccountWebSearchEmulation, type WebSearchEmulationMode } from '@/utils/accountWebSearchEmulation'
 import { useAppStore } from '@/stores/app'
@@ -3609,6 +3654,16 @@ const defaultBaseUrl = computed(() => {
 const showOllamaCloudSession = computed(() => !!props.account && canConfigureOllamaCloudSession(
   props.account.platform, props.account.type, editBaseUrl.value.trim() || defaultBaseUrl.value
 ))
+const editGeminiExplicitCacheUpstream = ref(false)
+const editGeminiExplicitCacheMaxTTLSeconds = ref('')
+const editGeminiExplicitCacheInvalidMaxTtl = computed(() =>
+  editGeminiExplicitCacheUpstream.value &&
+  !parseGeminiExplicitCacheMaxTTLSeconds(editGeminiExplicitCacheMaxTTLSeconds.value).ok
+)
+const showGeminiExplicitCacheUpstream = computed(() =>
+  !!props.account &&
+  canConfigureGeminiExplicitCacheUpstream(props.account.platform, props.account.type, editBaseUrl.value)
+)
 
 const resetOllamaCloudSession = () => {
   ollamaCloudSession.value = ''
@@ -4018,6 +4073,14 @@ const syncFormFromAccount = (newAccount: Account | null) => {
                 ? 'https://ollama.com'
                 : 'https://api.anthropic.com'
     editBaseUrl.value = (credentials.base_url as string) || platformDefaultUrl
+    if (newAccount.platform === 'gemini') {
+      const explicitCache = readGeminiExplicitCacheSettings(credentials)
+      editGeminiExplicitCacheUpstream.value = explicitCache.enabled
+      editGeminiExplicitCacheMaxTTLSeconds.value = explicitCache.maxTtlSeconds
+    } else {
+      editGeminiExplicitCacheUpstream.value = false
+      editGeminiExplicitCacheMaxTTLSeconds.value = ''
+    }
     apiProtocol.value = (credentials.api_protocol as typeof apiProtocol.value) || 'adaptive'
     const configuredBaseURLs = (credentials.api_base_urls as Record<string, unknown>) || {}
     apiBaseUrls.chat_completions = String(configuredBaseURLs.chat_completions || editBaseUrl.value)
@@ -4897,6 +4960,19 @@ const handleSubmit = async () => {
         ollamaCloudSession.value,
         removeOllamaCloudSession.value && props.account.credentials_status?.has_session_cookie === true
       )
+      if (props.account.platform === 'gemini') {
+        if (
+          !applyGeminiExplicitCacheSettings(
+            newCredentials,
+            showGeminiExplicitCacheUpstream.value,
+            editGeminiExplicitCacheUpstream.value,
+            editGeminiExplicitCacheMaxTTLSeconds.value
+          )
+        ) {
+          appStore.showError(t('admin.accounts.gemini.explicitCache.maxTtlInvalid'))
+          return
+        }
+      }
       if (isDomesticOpenAICompatiblePlatform(props.account.platform)) {
         newCredentials.api_protocol = apiProtocol.value
         const baseURLs: Record<string, string> = {
