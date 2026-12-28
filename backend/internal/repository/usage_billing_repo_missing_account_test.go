@@ -127,6 +127,47 @@ func TestUsageBillingApply_RetryAfterMissingAccountAppliesNothingTwice(t *testin
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestUsageBillingRepository_HasApplied(t *testing.T) {
+	t.Run("returns true when found in active or archive dedup table", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectQuery("SELECT EXISTS").
+			WithArgs("gcache:create:abc", int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+
+		r := &usageBillingRepository{db: db}
+		applied, err := r.HasApplied(context.Background(), " gcache:create:abc ", 7)
+		require.NoError(t, err)
+		require.True(t, applied)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("returns false when absent from both tables", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		mock.ExpectQuery("SELECT EXISTS").
+			WithArgs("gcache:create:missing", int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+
+		r := &usageBillingRepository{db: db}
+		applied, err := r.HasApplied(context.Background(), "gcache:create:missing", 7)
+		require.NoError(t, err)
+		require.False(t, applied)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("rejects empty request_id", func(t *testing.T) {
+		r := &usageBillingRepository{}
+		applied, err := r.HasApplied(context.Background(), "   ", 7)
+		require.ErrorIs(t, err, service.ErrUsageBillingRequestIDRequired)
+		require.False(t, applied)
+	})
+}
+
 // 账号不存在时，incrementUsageBillingAccountQuota 必须返回 ErrAccountNotFound，
 // 由调用方决定跳过，而不是把它当成事务失败。
 func TestIncrementUsageBillingAccountQuota_MissingAccountReturnsNotFound(t *testing.T) {

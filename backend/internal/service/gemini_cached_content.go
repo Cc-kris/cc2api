@@ -249,6 +249,12 @@ func GeminiCachedContentCreateUsageRequestID(publicID string) string {
 	return GeminiCachedContentUsageRequestIDPrefix + "create:" + publicID
 }
 
+// GeminiCachedContentCreateInputUsageRequestID 返回创建中止后仅补偿输入 token 费用的独立确定性 request_id
+// （"gcache:create-input:{id}"，总长 20 + 40 = 60 <= 64 字符），避免与全额 "gcache:create:{id}" 触发金额指纹冲突。
+func GeminiCachedContentCreateInputUsageRequestID(publicID string) string {
+	return GeminiCachedContentUsageRequestIDPrefix + "create-input:" + publicID
+}
+
 // GeminiCachedContentPatchUsageRequestID 返回与本次 mutationToken 确定性绑定的延长费用 request_id
 // （"gcache:patch:{publicID}:{10 位 token 摘要}"，总长 <= 64 字符）；同一 mutation 重放始终生成相同 ID，
 // 配合 usage_billing_dedup 保证幂等不重复扣费。

@@ -25,6 +25,19 @@ const geminiCachedContentCreateMaxAttempts = 3
 // geminiCachedContentPersistTimeout 是上游操作完成后落库的超时；落库与客户端连接脱钩。
 const geminiCachedContentPersistTimeout = 15 * time.Second
 
+const (
+	geminiCachedContentCleanupSyncMaxAttempts  = 3
+	geminiCachedContentCleanupAsyncMaxAttempts = 4
+	geminiCachedContentCompensationMaxAttempts = 2
+)
+
+// 有界重试退避基准（可在单元测试中缩短以加速验证）。
+var (
+	geminiCachedContentCleanupSyncBackoff  = 50 * time.Millisecond
+	geminiCachedContentCleanupAsyncBackoff = 250 * time.Millisecond
+	geminiCachedContentRetryBaseBackoff    = 100 * time.Millisecond
+)
+
 const geminiCachedContentUnavailableMessage = "The account holding this cached content is temporarily unavailable"
 
 // geminiCachedContentsPreamble 校验显式缓存管理接口的公共前置条件：gemini 分组、非 composite 分组、功能已装配。
@@ -279,7 +292,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 			if errors.As(err, &malformed) {
 				reqLog.Error("gemini.cached_content.upstream_create_malformed", zap.Int64("account_id", account.ID), zap.Error(err))
 				if malformed.Name != "" {
-					_ = h.cleanupGeminiCachedContentUpstream(reqLog, account, malformed.Name)
+					_, _ = h.cleanupGeminiCachedContentUpstreamWithRetry(reqLog, account, malformed.Name, time.Time{})
 				}
 				googleError(c, http.StatusBadGateway, "Upstream returned an invalid cached content response")
 				return
@@ -295,6 +308,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 		// 上游返回真实 token 数后按同一 pricingAt 核算真实全额：若高于前置预占则原地补差（不释放已持有预留），
 		// 补差失败则删除上游缓存并仅按已发生的输入 token 落账。
 		tokens := upstream.TotalTokenCount
+		expireTime := service.ClampGeminiCachedContentExpire(upstream.ExpireTime, pricingAt.Add(ttl))
 		storageTokenHours := service.GeminiCachedContentStorageTokenHours(tokens, ttl)
 		amount := h.gatewayService.QuoteUsageCost(c.Request.Context(), &service.RecordUsageInput{
 			Result: &service.ForwardResult{
@@ -305,7 +319,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 		})
 		if err := reserveUpTo(amount); err != nil {
 			reqLog.Info("gemini.cached_content.storage_charge_rejected", zap.Float64("amount", amount), zap.Error(err))
-			cleanupErr := h.cleanupGeminiCachedContentUpstream(reqLog, account, upstream.Name)
+			cleanupErr, cleanupMode := h.cleanupGeminiCachedContentUpstreamWithRetry(reqLog, account, upstream.Name, expireTime)
 			requestID := service.GeminiCachedContentCreateUsageRequestID(publicID)
 			if billErr := h.submitGeminiCachedContentUsage(c, apiKey, account, subscription, pricingAt,
 				requestID, modelName, mappedModel, int(tokens), 0, usageFields, body); billErr != nil {
@@ -316,11 +330,13 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 					zap.Int64("account_id", account.ID),
 					zap.String("public_id", publicID),
 					zap.String("upstream_name", upstream.Name),
+					zap.Time("expire_time", expireTime),
 					zap.String("request_id", requestID),
 					zap.Int64("input_tokens", tokens),
 					zap.NamedError("reserve_error", err),
 					zap.Error(billErr),
 					zap.NamedError("upstream_cleanup_error", cleanupErr),
+					zap.String("upstream_cleanup_mode", cleanupMode),
 					zap.String("compensation_submit_mode", compMode),
 				)
 				googleError(c, http.StatusServiceUnavailable, "Failed to settle input token billing for aborted cached content")
@@ -330,7 +346,6 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 			return
 		}
 
-		expireTime := service.ClampGeminiCachedContentExpire(upstream.ExpireTime, pricingAt.Add(ttl))
 		record := &service.GeminiCachedContent{
 			PublicID:        publicID,
 			UserID:          authSubject.UserID,
@@ -345,36 +360,54 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 			ExpireTime:      expireTime,
 			ChannelUsage:    usageFields,
 		}
-		persistCtx, cancelPersist := geminiCachedContentPersistContext(c)
-		err = svc.Save(persistCtx, record)
-		cancelPersist()
-		if err != nil {
-			reqLog.Error("gemini.cached_content.save_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-			_ = h.cleanupGeminiCachedContentUpstream(reqLog, account, record.UpstreamName)
-			googleError(c, http.StatusInternalServerError, "Failed to persist cached content")
-			return
-		}
 
+		// P0-01: 先完成同步全额落账再持久化本地绑定，彻底消除落账期间/失败时对 GET/LIST/Resolve 的未付费缓存可见窗口。
 		requestID := service.GeminiCachedContentCreateUsageRequestID(publicID)
 		if billErr := h.submitGeminiCachedContentUsage(c, apiKey, account, subscription, pricingAt,
 			requestID, modelName, mappedModel, int(tokens), storageTokenHours, usageFields, body); billErr != nil {
-			// 计费（含立即同步重试）仍失败时绝不返回 200 或暴露缓存名称：
-			// 先删除上游缓存（立即止损并使任何残留记录不可用），再撤销本地绑定（含重试），最后返回 503。
-			cleanupErr := h.cleanupGeminiCachedContentUpstream(reqLog, account, record.UpstreamName)
-			forgetErr := h.forgetGeminiCachedContentWithRetry(c, reqLog, svc, record)
+			// 计费尚未成功、本地绑定从未写入，严禁返回 200 或暴露缓存名称：
+			// 1) 有界重试 + 异步补偿清理上游孤儿缓存；
+			// 2) 通过只读查重决定是否以独立 request_id 补偿输入费（杜绝指纹冲突与双扣）；
+			// 3) 返回 503。
+			cleanupErr, cleanupMode := h.cleanupGeminiCachedContentUpstreamWithRetry(reqLog, account, record.UpstreamName, expireTime)
+			inputCompRequestID := service.GeminiCachedContentCreateInputUsageRequestID(publicID)
+			compMode := h.enqueueGeminiCachedContentInputCompensationIfUnbilled(c, apiKey, account, subscription, pricingAt,
+				requestID, inputCompRequestID, modelName, mappedModel, int(tokens), usageFields, body)
 			reqLog.Error("gemini.cached_content.create_billing_failed",
 				zap.Int64("api_key_id", apiKey.ID),
 				zap.Int64("account_id", account.ID),
 				zap.String("public_id", record.PublicID),
 				zap.String("upstream_name", record.UpstreamName),
+				zap.Time("expire_time", expireTime),
 				zap.String("request_id", requestID),
+				zap.String("input_compensation_request_id", inputCompRequestID),
 				zap.Int64("input_tokens", tokens),
 				zap.Float64("storage_token_hours", storageTokenHours),
 				zap.Error(billErr),
 				zap.NamedError("upstream_cleanup_error", cleanupErr),
-				zap.NamedError("local_forget_error", forgetErr),
+				zap.String("upstream_cleanup_mode", cleanupMode),
+				zap.String("input_compensation_mode", compMode),
 			)
 			googleError(c, http.StatusServiceUnavailable, "Failed to settle billing for cached content")
+			return
+		}
+
+		if saveErr := h.saveGeminiCachedContentWithRetry(c, svc, record); saveErr != nil {
+			cleanupErr, cleanupMode := h.cleanupGeminiCachedContentUpstreamWithRetry(reqLog, account, record.UpstreamName, expireTime)
+			reqLog.Error("gemini.cached_content.save_failed_after_billing",
+				zap.Int64("api_key_id", apiKey.ID),
+				zap.Int64("account_id", account.ID),
+				zap.String("public_id", record.PublicID),
+				zap.String("upstream_name", record.UpstreamName),
+				zap.Time("expire_time", expireTime),
+				zap.String("request_id", requestID),
+				zap.Int64("input_tokens", tokens),
+				zap.Float64("storage_token_hours", storageTokenHours),
+				zap.Error(saveErr),
+				zap.NamedError("upstream_cleanup_error", cleanupErr),
+				zap.String("upstream_cleanup_mode", cleanupMode),
+			)
+			googleError(c, http.StatusServiceUnavailable, "Failed to persist cached content")
 			return
 		}
 		c.JSON(http.StatusOK, service.GeminiCachedContentView(record))
@@ -929,43 +962,126 @@ func (h *GatewayHandler) enqueueGeminiCachedContentUsageCompensation(
 	return string(mode)
 }
 
-// forgetGeminiCachedContentWithRetry 撤销本地缓存绑定（软删），首次失败立即同步重试一次；
-// 若仍失败且存在工作池则投递幂等软删补偿任务，避免残留未计费绑定。
-func (h *GatewayHandler) forgetGeminiCachedContentWithRetry(
+// enqueueGeminiCachedContentInputCompensationIfUnbilled 在正常创建路径同步全额落账失败后，
+// 通过使用量工作池执行指纹安全且防双扣的输入费补偿（持有 inflight 预占引用，Dropped 时立即 abandon）：
+//  1. 先只读查询原全额 requestID（gcache:create:<publicID>）是否已在 usage_billing_dedup（含归档表）落账；
+//  2. 若已落账（说明原全额调用实为超时但已提交），跳过输入费补偿，避免双扣与金额指纹冲突；
+//  3. 若确认未落账，则使用独立的确定性 requestID（gcache:create-input:<publicID>）补扣仅含输入 token 费（storage=0）。
+func (h *GatewayHandler) enqueueGeminiCachedContentInputCompensationIfUnbilled(
 	c *gin.Context,
-	reqLog *zap.Logger,
+	apiKey *service.APIKey,
+	account *service.Account,
+	subscription *service.UserSubscription,
+	pricingAt time.Time,
+	fullRequestID string,
+	inputRequestID string,
+	model string,
+	upstreamModel string,
+	inputTokens int,
+	usageFields service.ChannelUsageFields,
+	payload []byte,
+) string {
+	if inputTokens <= 0 || h.usageRecordWorkerPool == nil {
+		return "unavailable"
+	}
+	inputOnly := h.buildGeminiCachedContentUsageInput(c, apiKey, account, subscription, pricingAt,
+		inputRequestID, model, upstreamModel, inputTokens, 0, usageFields, payload)
+	apiKeyID := apiKey.ID
+	accountID := account.ID
+	task, abandon := wrapUsageRecordTaskInflight(c.Request.Context(), func(ctx context.Context) {
+		var alreadyApplied bool
+		var checkErr error
+		for attempt := 0; attempt < geminiCachedContentCompensationMaxAttempts; attempt++ {
+			alreadyApplied, checkErr = h.gatewayService.HasAppliedUsageBilling(ctx, fullRequestID, apiKeyID)
+			if checkErr == nil {
+				break
+			}
+			if errors.Is(checkErr, service.ErrUsageBillingDedupCheckUnsupported) || attempt+1 >= geminiCachedContentCompensationMaxAttempts {
+				break
+			}
+			if !geminiCachedContentSleepContext(ctx, geminiCachedContentRetryBaseBackoff*time.Duration(attempt+1)) {
+				break
+			}
+		}
+		if checkErr != nil {
+			logger.L().With(
+				zap.String("component", "handler.gemini_v1beta.cached_contents"),
+				zap.Int64("api_key_id", apiKeyID),
+				zap.Int64("account_id", accountID),
+				zap.String("full_request_id", fullRequestID),
+				zap.String("input_request_id", inputRequestID),
+				zap.Error(checkErr),
+			).Error("gemini.cached_content.input_compensation_dedup_check_failed")
+			return
+		}
+		if alreadyApplied {
+			logger.L().With(
+				zap.String("component", "handler.gemini_v1beta.cached_contents"),
+				zap.Int64("api_key_id", apiKeyID),
+				zap.Int64("account_id", accountID),
+				zap.String("full_request_id", fullRequestID),
+				zap.String("input_request_id", inputRequestID),
+			).Warn("gemini.cached_content.input_compensation_skipped_full_already_billed")
+			return
+		}
+		var recordErr error
+		for attempt := 0; attempt < geminiCachedContentCompensationMaxAttempts; attempt++ {
+			recordErr = h.gatewayService.RecordUsage(ctx, inputOnly)
+			if recordErr == nil || attempt+1 >= geminiCachedContentCompensationMaxAttempts {
+				break
+			}
+			if !geminiCachedContentSleepContext(ctx, geminiCachedContentRetryBaseBackoff*time.Duration(attempt+1)) {
+				break
+			}
+		}
+		if recordErr != nil {
+			logger.L().With(
+				zap.String("component", "handler.gemini_v1beta.cached_contents"),
+				zap.Int64("api_key_id", apiKeyID),
+				zap.Int64("account_id", accountID),
+				zap.String("full_request_id", fullRequestID),
+				zap.String("input_request_id", inputRequestID),
+				zap.Error(recordErr),
+			).Error("gemini.cached_content.input_compensation_record_usage_failed")
+		}
+	})
+	mode := h.usageRecordWorkerPool.Submit(task)
+	if mode.Dropped() {
+		abandon()
+	}
+	return string(mode)
+}
+
+// saveGeminiCachedContentWithRetry 持久化缓存绑定，首次失败立即用独立超时重试一次；
+// 若重试返回 ErrGeminiCachedContentExists（首次插入实际已提交仅响应超时），回读记录实现幂等恢复。
+func (h *GatewayHandler) saveGeminiCachedContentWithRetry(
+	c *gin.Context,
 	svc *service.GeminiCachedContentService,
 	record *service.GeminiCachedContent,
 ) error {
 	ctx, cancel := geminiCachedContentPersistContext(c)
-	err := svc.Forget(ctx, record)
+	err := svc.Save(ctx, record)
 	cancel()
 	if err == nil {
 		return nil
 	}
 	retryCtx, retryCancel := context.WithTimeout(context.Background(), geminiCachedContentPersistTimeout)
-	retryErr := svc.Forget(retryCtx, record)
+	retryErr := svc.Save(retryCtx, record)
 	retryCancel()
 	if retryErr == nil {
 		return nil
 	}
-	if h.usageRecordWorkerPool != nil {
-		recCopy := *record
-		mode := h.usageRecordWorkerPool.Submit(func(bgCtx context.Context) {
-			if bgErr := svc.Forget(bgCtx, &recCopy); bgErr != nil {
-				logger.L().With(
-					zap.String("component", "handler.gemini_v1beta.cached_contents"),
-					zap.Int64("record_id", recCopy.ID),
-					zap.String("public_id", recCopy.PublicID),
-					zap.Error(bgErr),
-				).Error("gemini.cached_content.async_forget_failed")
-			}
-		})
-		reqLog.Warn("gemini.cached_content.forget_compensation_submitted",
-			zap.Int64("record_id", record.ID),
-			zap.String("public_id", record.PublicID),
-			zap.String("submit_mode", string(mode)),
-		)
+	if errors.Is(retryErr, service.ErrGeminiCachedContentExists) {
+		resolveCtx, resolveCancel := context.WithTimeout(context.Background(), geminiCachedContentPersistTimeout)
+		groupID := record.GroupID
+		existing, resolveErr := svc.Resolve(resolveCtx, record.APIKeyID, &groupID, record.PublicID)
+		resolveCancel()
+		if resolveErr == nil && existing != nil && existing.UpstreamName == record.UpstreamName {
+			record.ID = existing.ID
+			record.CreatedAt = existing.CreatedAt
+			record.UpdatedAt = existing.UpdatedAt
+			return nil
+		}
 	}
 	return retryErr
 }
@@ -975,15 +1091,130 @@ func geminiCachedContentPersistContext(c *gin.Context) (context.Context, context
 	return context.WithTimeout(context.WithoutCancel(c.Request.Context()), geminiCachedContentPersistTimeout)
 }
 
-// cleanupGeminiCachedContentUpstream 尽力删除已在上游创建、但网关不会登记或需要回滚的缓存，避免其持续产生存储费。
-func (h *GatewayHandler) cleanupGeminiCachedContentUpstream(reqLog *zap.Logger, account *service.Account, upstreamName string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), geminiCachedContentPersistTimeout)
-	defer cancel()
-	if err := h.geminiCachedContentService.DeleteUpstream(ctx, account, &service.GeminiCachedContent{UpstreamName: upstreamName}); err != nil {
-		reqLog.Error("gemini.cached_content.orphan_cleanup_failed", zap.Int64("account_id", account.ID), zap.String("upstream_name", upstreamName), zap.Error(err))
-		return err
+func isGeminiCachedContentCleanupGone(err error) bool {
+	var upErr *service.GeminiCachedContentUpstreamError
+	if !errors.As(err, &upErr) {
+		return false
 	}
-	return nil
+	return upErr.StatusCode == http.StatusNotFound || upErr.NotFound()
+}
+
+func geminiCachedContentSleepContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (h *GatewayHandler) deleteGeminiCachedContentUpstreamOnce(ctx context.Context, account *service.Account, upstreamName string) error {
+	callCtx, cancel := context.WithTimeout(ctx, geminiCachedContentPersistTimeout)
+	defer cancel()
+	return h.geminiCachedContentService.DeleteUpstream(callCtx, account, &service.GeminiCachedContent{UpstreamName: upstreamName})
+}
+
+// cleanupGeminiCachedContentUpstreamWithRetry 有界重试删除上游孤儿缓存（HTTP 404 / NotFound 视为清理成功）：
+//  1. 立即同步重试最多 3 次（带短退避），过期直接结束；
+//  2. 若同步仍失败且注入了 usageRecordWorkerPool，投递异步有界重试清理任务（直至成功、返回 404 或超过 expireTime），
+//     并记录含 upstream_name、account_id、expire_time 与 cleanup_intent 的结构化错误日志。
+func (h *GatewayHandler) cleanupGeminiCachedContentUpstreamWithRetry(
+	reqLog *zap.Logger,
+	account *service.Account,
+	upstreamName string,
+	expireTime time.Time,
+) (error, string) {
+	svc := h.geminiCachedContentService
+	if !expireTime.IsZero() && !svc.Now().Before(expireTime) {
+		return nil, "already_expired"
+	}
+	var lastErr error
+	for attempt := 0; attempt < geminiCachedContentCleanupSyncMaxAttempts; attempt++ {
+		if !expireTime.IsZero() && !svc.Now().Before(expireTime) {
+			return nil, "expired_during_sync_retry"
+		}
+		err := h.deleteGeminiCachedContentUpstreamOnce(context.Background(), account, upstreamName)
+		if err == nil || isGeminiCachedContentCleanupGone(err) {
+			return nil, "sync_cleaned"
+		}
+		lastErr = err
+		if attempt+1 < geminiCachedContentCleanupSyncMaxAttempts {
+			if backoff := geminiCachedContentCleanupSyncBackoff * time.Duration(attempt+1); backoff > 0 {
+				time.Sleep(backoff)
+			}
+		}
+	}
+
+	cleanupIntent := "sync_exhausted_no_pool"
+	if h.usageRecordWorkerPool != nil {
+		accountCopy := *account
+		mode := h.usageRecordWorkerPool.Submit(func(bgCtx context.Context) {
+			var asyncErr error
+			for attempt := 0; attempt < geminiCachedContentCleanupAsyncMaxAttempts; attempt++ {
+				if !expireTime.IsZero() && !svc.Now().Before(expireTime) {
+					logger.L().With(
+						zap.String("component", "handler.gemini_v1beta.cached_contents"),
+						zap.Int64("account_id", accountCopy.ID),
+						zap.String("upstream_name", upstreamName),
+						zap.Time("expire_time", expireTime),
+						zap.String("cleanup_intent", "expired"),
+					).Info("gemini.cached_content.async_orphan_cleanup_expired")
+					return
+				}
+				if backoff := geminiCachedContentCleanupAsyncBackoff * time.Duration(attempt+1); backoff > 0 {
+					if !geminiCachedContentSleepContext(bgCtx, backoff) {
+						asyncErr = bgCtx.Err()
+						break
+					}
+				}
+				if !expireTime.IsZero() && !svc.Now().Before(expireTime) {
+					logger.L().With(
+						zap.String("component", "handler.gemini_v1beta.cached_contents"),
+						zap.Int64("account_id", accountCopy.ID),
+						zap.String("upstream_name", upstreamName),
+						zap.Time("expire_time", expireTime),
+						zap.String("cleanup_intent", "expired"),
+					).Info("gemini.cached_content.async_orphan_cleanup_expired")
+					return
+				}
+				err := h.deleteGeminiCachedContentUpstreamOnce(bgCtx, &accountCopy, upstreamName)
+				if err == nil || isGeminiCachedContentCleanupGone(err) {
+					logger.L().With(
+						zap.String("component", "handler.gemini_v1beta.cached_contents"),
+						zap.Int64("account_id", accountCopy.ID),
+						zap.String("upstream_name", upstreamName),
+						zap.Time("expire_time", expireTime),
+						zap.Int("async_attempt", attempt+1),
+						zap.String("cleanup_intent", "cleaned"),
+					).Info("gemini.cached_content.async_orphan_cleanup_succeeded")
+					return
+				}
+				asyncErr = err
+			}
+			logger.L().With(
+				zap.String("component", "handler.gemini_v1beta.cached_contents"),
+				zap.Int64("account_id", accountCopy.ID),
+				zap.String("upstream_name", upstreamName),
+				zap.Time("expire_time", expireTime),
+				zap.String("cleanup_intent", "async_exhausted"),
+				zap.Error(asyncErr),
+			).Error("gemini.cached_content.async_orphan_cleanup_failed")
+		})
+		cleanupIntent = "async_" + string(mode)
+	}
+	reqLog.Error("gemini.cached_content.orphan_cleanup_failed",
+		zap.Int64("account_id", account.ID),
+		zap.String("upstream_name", upstreamName),
+		zap.Time("expire_time", expireTime),
+		zap.String("cleanup_intent", cleanupIntent),
+		zap.Error(lastErr),
+	)
+	return lastErr, cleanupIntent
 }
 
 // reserveGeminiCachedContentCharge 校验余额 / 订阅额度 / API Key 额度足以支付确定金额 amount（倍率后），

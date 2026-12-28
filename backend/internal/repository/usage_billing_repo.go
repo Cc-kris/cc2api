@@ -16,8 +16,33 @@ type usageBillingRepository struct {
 	db *sql.DB
 }
 
+var _ service.UsageBillingDedupChecker = (*usageBillingRepository)(nil)
+
 func NewUsageBillingRepository(_ *dbent.Client, sqlDB *sql.DB) service.UsageBillingRepository {
 	return &usageBillingRepository{db: sqlDB}
+}
+
+// HasApplied 只读检查 (request_id, api_key_id) 是否已在 usage_billing_dedup 或其归档表中落账。
+func (r *usageBillingRepository) HasApplied(ctx context.Context, requestID string, apiKeyID int64) (bool, error) {
+	requestID = strings.TrimSpace(requestID)
+	if requestID == "" {
+		return false, service.ErrUsageBillingRequestIDRequired
+	}
+	if r == nil || r.db == nil {
+		return false, errors.New("usage billing repository db is nil")
+	}
+	var exists bool
+	err := r.db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM usage_billing_dedup WHERE request_id = $1 AND api_key_id = $2
+			UNION ALL
+			SELECT 1 FROM usage_billing_dedup_archive WHERE request_id = $1 AND api_key_id = $2
+		)
+	`, requestID, apiKeyID).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists, nil
 }
 
 func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBillingCommand) (_ *service.UsageBillingApplyResult, err error) {

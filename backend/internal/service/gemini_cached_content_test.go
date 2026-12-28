@@ -367,18 +367,24 @@ func TestGeminiCachedContentPublicIDAndUsageRequestIDs(t *testing.T) {
 	require.Equal(t, id, parsed)
 
 	create := GeminiCachedContentCreateUsageRequestID(id)
+	createInput := GeminiCachedContentCreateInputUsageRequestID(id)
 	patch := GeminiCachedContentPatchUsageRequestID(id, "mut-token-1")
 	require.Equal(t, "gcache:create:"+id, create)
+	require.Equal(t, "gcache:create-input:"+id, createInput)
+	require.NotEqual(t, create, createInput)
 	require.True(t, strings.HasPrefix(patch, "gcache:patch:"+id+":"))
 	require.Equal(t, patch, GeminiCachedContentPatchUsageRequestID(id, "mut-token-1"), "同一 mutation_token 必须生成确定性相同 ID 以配合去重幂等")
 	require.NotEqual(t, patch, GeminiCachedContentPatchUsageRequestID(id, "mut-token-2"), "不同 mutation_token 生成不同 ID")
 	require.LessOrEqual(t, len(create), 64, "usage_logs.request_id 列长 64")
+	require.LessOrEqual(t, len(createInput), 64, "usage_logs.request_id 列长 64")
 	require.LessOrEqual(t, len(patch), 64, "usage_logs.request_id 列长 64")
 	require.True(t, isForcedUsageBillingRequestID(create))
+	require.True(t, isForcedUsageBillingRequestID(createInput))
 	require.True(t, isForcedUsageBillingRequestID(patch))
 
 	ctx := context.WithValue(context.Background(), ctxkey.ClientRequestID, "client-shared-id")
 	require.Equal(t, create, resolveUsageBillingRequestID(ctx, create), "缓存费用行不被客户端请求 id 覆盖")
+	require.Equal(t, createInput, resolveUsageBillingRequestID(ctx, createInput))
 	require.Equal(t, patch, resolveUsageBillingRequestID(ctx, patch))
 }
 

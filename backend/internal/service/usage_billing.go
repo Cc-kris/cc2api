@@ -14,6 +14,7 @@ import (
 
 var ErrUsageBillingRequestIDRequired = errors.New("usage billing request_id is required")
 var ErrUsageBillingRequestConflict = errors.New("usage billing request fingerprint conflict")
+var ErrUsageBillingDedupCheckUnsupported = errors.New("usage billing dedup status lookup is not supported")
 
 // UsageBillingCommand describes one billable request that must be applied at most once.
 type UsageBillingCommand struct {
@@ -163,4 +164,10 @@ type UsageBillingApplyResult struct {
 
 type UsageBillingRepository interface {
 	Apply(ctx context.Context, cmd *UsageBillingCommand) (*UsageBillingApplyResult, error)
+}
+
+// UsageBillingDedupChecker 提供按 (request_id, api_key_id) 只读查询计费是否已落账的能力，
+// 用于在原全额请求结果未知时避免盲目补扣导致的双扣或金额指纹冲突。
+type UsageBillingDedupChecker interface {
+	HasApplied(ctx context.Context, requestID string, apiKeyID int64) (bool, error)
 }

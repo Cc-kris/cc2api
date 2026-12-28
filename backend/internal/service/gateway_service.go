@@ -10210,6 +10210,19 @@ type recordUsageOpts struct {
 }
 
 // RecordUsage 记录使用量并扣费（或更新订阅用量）
+// HasAppliedUsageBilling 只读查询 (requestID, apiKeyID) 是否已在 usage_billing_dedup（含归档表）落账。
+// 若底层仓储未实现 UsageBillingDedupChecker，返回 ErrUsageBillingDedupCheckUnsupported（fail-closed，防止盲目双扣）。
+func (s *GatewayService) HasAppliedUsageBilling(ctx context.Context, requestID string, apiKeyID int64) (bool, error) {
+	if s == nil || s.usageBillingRepo == nil {
+		return false, ErrUsageBillingDedupCheckUnsupported
+	}
+	checker, ok := s.usageBillingRepo.(UsageBillingDedupChecker)
+	if !ok {
+		return false, ErrUsageBillingDedupCheckUnsupported
+	}
+	return checker.HasApplied(ctx, requestID, apiKeyID)
+}
+
 func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInput) error {
 	if input != nil && input.User != nil && strings.EqualFold(strings.TrimSpace(input.User.Role), RoleAdmin) {
 		ctx = WithTrustedFinanceExclusion(ctx, "admin_api_usage")
