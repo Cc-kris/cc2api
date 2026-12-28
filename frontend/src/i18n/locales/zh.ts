@@ -3082,7 +3082,7 @@ export default {
         ttsLabel: 'TTS ($/百万字符)',
         sttLabel: 'STT ($/小时)',
         hint: '默认价：Realtime $0.05/分钟，TTS $15/百万字符，STT $0.10/小时。留空提交 null（默认价）；填 0 提交 0（免费）。',
-        invalid: '音频单价必须为非负有限数字或留空。'
+        invalid: '音频单价须留空或为非负小数（整数部分最多 12 位，小数部分最多 8 位）。'
       },
       openaiLive: {
         title: 'ChatGPT Live',
@@ -5546,7 +5546,7 @@ export default {
           maxTtlLabel: '上游最大 TTL（秒）',
           maxTtlPlaceholder: '留空使用全局默认上限',
           maxTtlHint: '可选：限制此上游账号显式缓存最长有效期（秒）。留空则沿用服务端全局默认值。',
-          maxTtlInvalid: '上游最大 TTL 必须为正整数秒数或留空。'
+          maxTtlInvalid: '上游最大 TTL 须留空或为 1 到 9223372036 之间的正整数秒数。'
         },
         tier: {
           label: '账号等级',

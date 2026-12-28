@@ -3,32 +3,53 @@ import type { Account } from '@/types'
 export const GEMINI_OFFICIAL_API_HOST = 'generativelanguage.googleapis.com'
 export const GEMINI_EXPLICIT_CACHE_UPSTREAM_KEY = 'explicit_cache_upstream'
 export const GEMINI_EXPLICIT_CACHE_UPSTREAM_MAX_TTL_KEY = 'explicit_cache_upstream_max_ttl_seconds'
+// Max whole seconds fitting Go int64 time.Duration(seconds) * time.Second without overflow.
+export const GEMINI_EXPLICIT_CACHE_MAX_TTL_SECONDS = 9223372036
 
-const EXPLICIT_PORT_RE = /^https:\/\/[^/?#:]+:\d+/i
-const POSITIVE_DECIMAL_RE = /^(?:\d+(?:\.\d+)?|\.\d+)$/
+const RAW_URL_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)([^?#]*)(?:\?([^#]*))?(?:#.*)?$/
+const ASCII_DIGITS_RE = /^\d+$/
 
 /**
- * Mirrors backend isOfficialGeminiAPIBaseURL: empty base_url uses the official
- * AI Studio endpoint; otherwise scheme must be https, host must be
- * generativelanguage.googleapis.com, no explicit port, empty/root path, and no query.
+ * Mirrors Go net/url.Parse + strings.TrimRight(u.Path, "/") semantics:
+ * - empty/whitespace base_url uses the official AI Studio endpoint
+ * - does NOT collapse dot segments (/a/.. and /. remain non-empty paths -> false)
+ * - percent-decodes path bytes (/%2F becomes // -> trimmed "" -> true)
+ * - rejects any explicit non-empty port (including :443), non-https scheme, or non-empty query
  */
 export function isOfficialGeminiApiBaseUrl(raw?: string | null): boolean {
   const trimmed = (raw ?? '').trim()
   if (!trimmed) return true
-  if (EXPLICIT_PORT_RE.test(trimmed)) return false
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) return false
+
+  const match = RAW_URL_RE.exec(trimmed)
+  if (!match) return false
+
+  const [, scheme, authority, rawPath, rawQuery] = match
+  if (scheme.toLowerCase() !== 'https') return false
+  if (rawQuery !== undefined && rawQuery !== '') return false
+
+  const atIdx = authority.lastIndexOf('@')
+  const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority
+  if (!hostPort || hostPort.startsWith('[')) return false
+
+  const colonIdx = hostPort.indexOf(':')
+  let hostname = hostPort
+  let port = ''
+  if (colonIdx >= 0) {
+    if (hostPort.indexOf(':', colonIdx + 1) >= 0) return false
+    hostname = hostPort.slice(0, colonIdx)
+    port = hostPort.slice(colonIdx + 1)
+  }
+  if (hostname.toLowerCase() !== GEMINI_OFFICIAL_API_HOST) return false
+  if (port !== '') return false
+
+  let decodedPath: string
   try {
-    const parsed = new URL(trimmed)
-    const path = parsed.pathname.replace(/\/+$/, '')
-    return (
-      parsed.protocol === 'https:' &&
-      parsed.hostname.toLowerCase() === GEMINI_OFFICIAL_API_HOST &&
-      parsed.port === '' &&
-      path === '' &&
-      parsed.search === ''
-    )
+    decodedPath = decodeURIComponent(rawPath)
   } catch {
     return false
   }
+  return decodedPath.replace(/\/+$/, '') === ''
 }
 
 export function isGeminiThirdPartyApiKeyBaseUrl(raw?: string | null): boolean {
@@ -50,10 +71,11 @@ export function canConfigureGeminiExplicitCacheUpstream(
 }
 
 /**
- * Mirrors backend IsGeminiExplicitCacheAccount.
+ * Mirrors backend IsGeminiExplicitCacheAccount while also supporting redacted DTOs
+ * where api_key is stripped and presence is reported via credentials_status.has_api_key.
  */
 export function isGeminiExplicitCacheSupportedAccount(
-  account: Pick<Account, 'platform' | 'type' | 'credentials'> | null | undefined
+  account: Pick<Account, 'platform' | 'type' | 'credentials' | 'credentials_status'> | null | undefined
 ): boolean {
   if (!account || account.platform !== 'gemini') return false
   const creds = (account.credentials as Record<string, unknown> | undefined) ?? {}
@@ -61,6 +83,11 @@ export function isGeminiExplicitCacheSupportedAccount(
     return String(creds.auth_mode ?? '').trim() !== 'apikey'
   }
   if (account.type !== 'apikey') return false
+
+  const hasRawKey = typeof creds.api_key === 'string' && creds.api_key.trim() !== ''
+  const hasRedactedKey = account.credentials_status?.has_api_key === true
+  if (!hasRawKey && !hasRedactedKey) return false
+
   const baseUrl = typeof creds.base_url === 'string' ? creds.base_url : ''
   return isOfficialGeminiApiBaseUrl(baseUrl) || creds[GEMINI_EXPLICIT_CACHE_UPSTREAM_KEY] === true
 }
@@ -70,20 +97,37 @@ export type ParseGeminiExplicitCacheTTLResult =
   | { ok: false }
 
 /**
- * Parses explicit_cache_upstream_max_ttl_seconds:
+ * Parses explicit_cache_upstream_max_ttl_seconds strictly:
  * - empty/blank -> null (use global default)
- * - positive finite integer seconds -> number
- * - zero, negative, fractional, non-finite, or non-numeric -> invalid
+ * - ASCII integer digits only (/^\d+$/), exact safe integer (no rounding loss such as
+ *   9007199254740993), positive, and <= 9223372036 (Go time.Duration seconds limit)
  */
 export function parseGeminiExplicitCacheMaxTTLSeconds(
   raw: string | number | null | undefined
 ): ParseGeminiExplicitCacheTTLResult {
   if (raw === null || raw === undefined) return { ok: true, value: null }
+  if (typeof raw === 'number') {
+    if (
+      !Number.isSafeInteger(raw) ||
+      raw <= 0 ||
+      raw > GEMINI_EXPLICIT_CACHE_MAX_TTL_SECONDS
+    ) {
+      return { ok: false }
+    }
+    return { ok: true, value: raw }
+  }
   const trimmed = String(raw).trim()
   if (!trimmed) return { ok: true, value: null }
-  if (!POSITIVE_DECIMAL_RE.test(trimmed)) return { ok: false }
-  const parsed = Number(trimmed)
-  if (!Number.isFinite(parsed) || parsed <= 0 || !Number.isInteger(parsed)) {
+  if (!ASCII_DIGITS_RE.test(trimmed)) return { ok: false }
+
+  const canonical = trimmed.replace(/^0+(?=\d)/, '')
+  const parsed = Number(canonical)
+  if (
+    !Number.isSafeInteger(parsed) ||
+    String(parsed) !== canonical ||
+    parsed <= 0 ||
+    parsed > GEMINI_EXPLICIT_CACHE_MAX_TTL_SECONDS
+  ) {
     return { ok: false }
   }
   return { ok: true, value: parsed }
@@ -91,18 +135,24 @@ export function parseGeminiExplicitCacheMaxTTLSeconds(
 
 export function readGeminiExplicitCacheSettings(
   credentials?: Record<string, unknown> | null
-): { enabled: boolean; maxTtlSeconds: string } {
-  if (!credentials) return { enabled: false, maxTtlSeconds: '' }
+): { enabled: boolean; maxTtlSeconds: string; invalidMaxTtl: boolean } {
+  if (!credentials) return { enabled: false, maxTtlSeconds: '', invalidMaxTtl: false }
   const enabled = credentials[GEMINI_EXPLICIT_CACHE_UPSTREAM_KEY] === true
   const rawTTL = credentials[GEMINI_EXPLICIT_CACHE_UPSTREAM_MAX_TTL_KEY]
-  if (rawTTL === null || rawTTL === undefined || rawTTL === '') {
-    return { enabled, maxTtlSeconds: '' }
+  if (rawTTL === null || rawTTL === undefined || (typeof rawTTL === 'string' && rawTTL.trim() === '')) {
+    return { enabled, maxTtlSeconds: '', invalidMaxTtl: false }
   }
-  const parsed = Number(rawTTL)
-  if (!Number.isFinite(parsed) || parsed <= 0) {
-    return { enabled, maxTtlSeconds: '' }
+  const rawString = typeof rawTTL === 'number' || typeof rawTTL === 'string'
+    ? String(rawTTL)
+    : JSON.stringify(rawTTL)
+  const parsed = parseGeminiExplicitCacheMaxTTLSeconds(
+    typeof rawTTL === 'number' ? rawTTL : rawString
+  )
+  return {
+    enabled,
+    maxTtlSeconds: rawString,
+    invalidMaxTtl: !parsed.ok
   }
-  return { enabled, maxTtlSeconds: String(Math.trunc(parsed)) }
 }
 
 /**

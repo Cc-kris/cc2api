@@ -49,4 +49,35 @@ describe('admin groups getLiveCapability', () => {
     await expect(getLiveCapability()).resolves.toEqual({ supported: true })
     expect(getMock).toHaveBeenCalledTimes(2)
   })
+
+  it('rejects malformed responses missing a boolean supported field without caching them', async () => {
+    getMock.mockResolvedValueOnce({ data: {} })
+    getMock.mockResolvedValueOnce({ data: { supported: 'yes' } })
+    getMock.mockResolvedValueOnce({ data: { supported: true } })
+
+    await expect(getLiveCapability()).rejects.toThrow(/supported/i)
+    await expect(getLiveCapability()).rejects.toThrow(/supported/i)
+    await expect(getLiveCapability()).resolves.toEqual({ supported: true })
+    expect(getMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('prevents a stale in-flight response from overwriting a newer cache generation', async () => {
+    let resolveStale!: (value: unknown) => void
+    let resolveFresh!: (value: unknown) => void
+    getMock
+      .mockReturnValueOnce(new Promise((resolve) => { resolveStale = resolve }))
+      .mockReturnValueOnce(new Promise((resolve) => { resolveFresh = resolve }))
+
+    const stalePromise = getLiveCapability()
+    const freshPromise = getLiveCapability({ force: true })
+
+    resolveFresh({ data: { supported: true } })
+    await expect(freshPromise).resolves.toEqual({ supported: true })
+
+    resolveStale({ data: { supported: false, reason: 'stale' } })
+    await stalePromise
+
+    await expect(getLiveCapability()).resolves.toEqual({ supported: true })
+    expect(getMock).toHaveBeenCalledTimes(2)
+  })
 })

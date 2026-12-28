@@ -116,6 +116,17 @@
               />
             </div>
 
+            <!-- Request Type Filter -->
+            <div class="w-full sm:w-auto sm:min-w-[160px]">
+              <label class="input-label">{{ t('usage.type') }}</label>
+              <Select
+                v-model="filters.request_type"
+                data-testid="user-usage-request-type-select"
+                :options="requestTypeOptions"
+                @change="applyFilters"
+              />
+            </div>
+
             <!-- Native Compaction Filter -->
             <div class="w-full sm:w-auto sm:min-w-[180px]">
               <label class="input-label">{{ t('usage.compactionFilter') }}</label>
@@ -786,10 +797,20 @@ const endDate = ref(formatLocalDate(now))
 
 const filters = ref<UsageQueryParams>({
   api_key_id: undefined,
+  request_type: undefined,
   native_compaction_v2: null,
   start_date: undefined,
   end_date: undefined
 })
+
+const requestTypeOptions = computed(() => [
+  { value: null, label: t('usage.statsPanel.allTypes') },
+  { value: 'ws_v2', label: t('usage.ws') },
+  { value: 'stream', label: t('usage.stream') },
+  { value: 'sync', label: t('usage.sync') },
+  { value: 'cyber_blocked', label: t('usage.cyberBlocked') },
+  { value: 'live', label: t('usage.live') }
+])
 
 const compactionOptions = computed(() => [
   { value: null, label: t('usage.allCompactionTypes') },
@@ -891,6 +912,7 @@ const buildUsageQueryParams = (page: number, pageSize: number): UsageTableQueryP
   page,
   page_size: pageSize,
   ...filters.value,
+  request_type: filters.value.request_type ?? undefined,
   sort_by: sortState.sort_by,
   sort_order: sortState.sort_order
 })
@@ -968,6 +990,7 @@ const applyFilters = () => {
 const resetFilters = () => {
   filters.value = {
     api_key_id: undefined,
+    request_type: undefined,
     native_compaction_v2: null,
     start_date: undefined,
     end_date: undefined

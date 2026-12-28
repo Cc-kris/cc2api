@@ -1372,8 +1372,8 @@
           @mode-change="updateCreateCNQuotaMode"
         />
 
-        <!-- Gemini API Key tier selection -->
-        <div v-if="form.platform === 'gemini'">
+        <!-- Gemini API Key tier selection (official AI Studio only) -->
+        <div v-if="form.platform === 'gemini' && !isGeminiThirdPartyApiKey" data-testid="gemini-aistudio-tier-section">
           <label class="input-label">{{ t('admin.accounts.gemini.tier.label') }}</label>
           <select v-model="geminiTierAIStudio" class="input">
             <option value="aistudio_free">{{ t('admin.accounts.gemini.tier.aiStudio.free') }}</option>
@@ -4129,9 +4129,10 @@ const showOllamaCloudSession = computed(() => canConfigureOllamaCloudSession(
 ))
 const geminiExplicitCacheUpstream = ref(false)
 const geminiExplicitCacheMaxTTLSeconds = ref('')
-const showGeminiExplicitCacheUpstream = computed(() =>
+const isGeminiThirdPartyApiKey = computed(() =>
   canConfigureGeminiExplicitCacheUpstream(form.platform, form.type, apiKeyBaseUrl.value)
 )
+const showGeminiExplicitCacheUpstream = isGeminiThirdPartyApiKey
 
 const updateCreateCNQuotaMode = (mode: 'payg' | 'coding') => {
   const platform = form.platform
@@ -5924,7 +5925,9 @@ const handleSubmit = async () => {
     applyCNQuotaForm(credentials, form.platform, cnQuotaForm.value)
   }
   if (form.platform === 'gemini') {
-    credentials.tier_id = geminiTierAIStudio.value
+    if (!isGeminiThirdPartyApiKey.value) {
+      credentials.tier_id = geminiTierAIStudio.value
+    }
     if (
       !applyGeminiExplicitCacheSettings(
         credentials,

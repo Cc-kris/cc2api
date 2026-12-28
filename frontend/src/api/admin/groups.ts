@@ -496,15 +496,18 @@ export interface LiveCapability {
 
 let liveCapabilityCache: LiveCapability | null = null
 let liveCapabilityInFlight: Promise<LiveCapability> | null = null
+let liveCapabilityGeneration = 0
 
 export function clearLiveCapabilityCache(): void {
+  liveCapabilityGeneration += 1
   liveCapabilityCache = null
   liveCapabilityInFlight = null
 }
 
 /**
  * Check whether the server runtime supports Live attestation.
- * Deduplicates concurrent requests and caches the last successful response.
+ * Deduplicates concurrent requests, isolates invalidated/forced generations,
+ * and validates that the payload includes a boolean supported flag.
  */
 export async function getLiveCapability(options?: { force?: boolean }): Promise<LiveCapability> {
   if (!options?.force && liveCapabilityCache !== null) {
@@ -513,14 +516,24 @@ export async function getLiveCapability(options?: { force?: boolean }): Promise<
   if (!options?.force && liveCapabilityInFlight) {
     return liveCapabilityInFlight
   }
+  if (options?.force) {
+    liveCapabilityGeneration += 1
+    liveCapabilityInFlight = null
+  }
+  const generation = liveCapabilityGeneration
   const request = apiClient
     .get<LiveCapability>('/admin/groups/live-capability')
     .then(({ data }) => {
-      const normalized: LiveCapability = {
-        supported: data?.supported === true,
-        ...(data?.reason ? { reason: data.reason } : {})
+      if (typeof data?.supported !== 'boolean') {
+        throw new Error('Invalid live capability response: supported must be a boolean')
       }
-      liveCapabilityCache = normalized
+      const normalized: LiveCapability = {
+        supported: data.supported,
+        ...(typeof data.reason === 'string' && data.reason ? { reason: data.reason } : {})
+      }
+      if (generation === liveCapabilityGeneration) {
+        liveCapabilityCache = normalized
+      }
       return normalized
     })
     .finally(() => {

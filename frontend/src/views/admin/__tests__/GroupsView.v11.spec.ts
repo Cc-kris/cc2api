@@ -255,4 +255,167 @@ describe('GroupsView V11 Grok Voice pricing & OpenAI Live capability', () => {
     expect(wrapper.find('[data-testid="confirm-dialog"]').exists()).toBe(false)
     expect(createGroup).not.toHaveBeenCalled()
   })
+
+  it.each([
+    ['supported: true', 'resolve', { supported: true }],
+    ['supported: false', 'resolve', { supported: false, reason: 'Group A stale reason' }],
+    ['reject', 'reject', new Error('Group A timeout')],
+  ] as const)(
+    'ignores late live capability response (%s) from group A after switching to group B',
+    async (_label, mode, outcome) => {
+      let resolveA!: (v: unknown) => void
+      let rejectA!: (e: unknown) => void
+      const deferredA = new Promise((resolve, reject) => {
+        resolveA = resolve
+        rejectA = reject
+      })
+      getLiveCapability.mockReturnValueOnce(deferredA)
+
+      const makeOpenAIGroup = (id: number, name: string) => ({
+        id,
+        name,
+        description: '',
+        platform: 'openai',
+        rate_multiplier: 1,
+        is_exclusive: false,
+        status: 'active',
+        subscription_type: 'standard',
+        allow_image_generation: false,
+        image_count_billing: false,
+        image_rate_independent: false,
+        image_rate_multiplier: 1,
+        image_price_1k: null,
+        image_price_2k: null,
+        image_price_4k: null,
+        video_rate_independent: false,
+        video_rate_multiplier: 1,
+        video_price_480p: null,
+        video_price_720p: null,
+        video_price_1080p: null,
+        allow_live: false,
+        supported_model_scopes: [],
+        model_routing: {},
+      })
+
+      const wrapper = await mountView()
+      const vm = wrapper.vm as any
+
+      // Open group A and click toggle (request A stays pending).
+      await vm.handleEdit(makeOpenAIGroup(101, 'Group A'))
+      await flushPromises()
+      await wrapper.get('[data-testid="edit-allow-live-toggle"]').trigger('click')
+      expect(getLiveCapability).toHaveBeenCalledTimes(1)
+
+      // Close A and open B before A settles.
+      vm.closeEditModal()
+      await flushPromises()
+      await vm.handleEdit(makeOpenAIGroup(202, 'Group B'))
+      await flushPromises()
+
+      // Settle A's stale request — must NOT touch group B or show a dialog.
+      if (mode === 'resolve') resolveA(outcome)
+      else rejectA(outcome)
+      await flushPromises()
+
+      expect(vm.editingGroup.id).toBe(202)
+      expect(vm.editForm.allow_live).toBe(false)
+      expect(wrapper.find('[data-testid="confirm-dialog"]').exists()).toBe(false)
+
+      // Group B can still run its own capability check immediately.
+      getLiveCapability.mockResolvedValueOnce({ supported: true })
+      await wrapper.get('[data-testid="edit-allow-live-toggle"]').trigger('click')
+      await flushPromises()
+      expect(getLiveCapability).toHaveBeenCalledTimes(2)
+      expect(vm.editForm.allow_live).toBe(true)
+    }
+  )
+
+  it('round-trips DECIMAL(20,8) small audio prices without scientific notation and rejects >8 decimals', async () => {
+    const wrapper = await mountView()
+    const vm = wrapper.vm as any
+    await vm.handleEdit({
+      id: 31,
+      name: 'Grok Precision',
+      description: '',
+      platform: 'grok',
+      rate_multiplier: 1,
+      is_exclusive: false,
+      status: 'active',
+      subscription_type: 'standard',
+      allow_image_generation: false,
+      image_count_billing: false,
+      image_rate_independent: false,
+      image_rate_multiplier: 1,
+      image_price_1k: null,
+      image_price_2k: null,
+      image_price_4k: null,
+      video_rate_independent: false,
+      video_rate_multiplier: 1,
+      video_price_480p: null,
+      video_price_720p: null,
+      video_price_1080p: null,
+      audio_realtime_price_per_min: 0.00000001,
+      audio_tts_price_per_million_chars: 0.0000001,
+      audio_stt_price_per_hour: 0.12345678,
+      supported_model_scopes: [],
+      model_routing: {},
+    })
+    await flushPromises()
+
+    expect((wrapper.get('[data-testid="edit-audio-realtime-price"]').element as HTMLInputElement).value).toBe('0.00000001')
+    expect((wrapper.get('[data-testid="edit-audio-tts-price"]').element as HTMLInputElement).value).toBe('0.0000001')
+    expect((wrapper.get('[data-testid="edit-audio-stt-price"]').element as HTMLInputElement).value).toBe('0.12345678')
+
+    // Valid round-trip save succeeds.
+    await vm.handleUpdateGroup()
+    await flushPromises()
+    expect(updateGroup).toHaveBeenCalledTimes(1)
+    expect(updateGroup.mock.calls[0][1]).toMatchObject({
+      audio_realtime_price_per_min: 0.00000001,
+      audio_tts_price_per_million_chars: 0.0000001,
+      audio_stt_price_per_hour: 0.12345678,
+    })
+
+    // Re-open and reject 9-decimal value (would round to 0/free in DECIMAL(20,8)).
+    updateGroup.mockReset()
+    showError.mockReset()
+    await vm.handleEdit({
+      id: 31,
+      name: 'Grok Precision',
+      description: '',
+      platform: 'grok',
+      rate_multiplier: 1,
+      is_exclusive: false,
+      status: 'active',
+      subscription_type: 'standard',
+      allow_image_generation: false,
+      image_count_billing: false,
+      image_rate_independent: false,
+      image_rate_multiplier: 1,
+      image_price_1k: null,
+      image_price_2k: null,
+      image_price_4k: null,
+      video_rate_independent: false,
+      video_rate_multiplier: 1,
+      video_price_480p: null,
+      video_price_720p: null,
+      video_price_1080p: null,
+      audio_realtime_price_per_min: null,
+      audio_tts_price_per_million_chars: null,
+      audio_stt_price_per_hour: null,
+      supported_model_scopes: [],
+      model_routing: {},
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="edit-audio-realtime-price"]').setValue('0.000000001')
+    await vm.handleUpdateGroup()
+    expect(updateGroup).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalled()
+
+    showError.mockReset()
+    await wrapper.get('[data-testid="edit-audio-realtime-price"]').setValue('1000000000000')
+    await vm.handleUpdateGroup()
+    expect(updateGroup).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalled()
+  })
 })

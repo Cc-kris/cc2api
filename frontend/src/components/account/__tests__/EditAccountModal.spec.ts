@@ -972,4 +972,29 @@ describe('EditAccountModal upstream request id header', () => {
     const wrapper = mountModal(account)
     expect(wrapper.find('[data-testid="edit-gemini-explicit-cache-section"]').exists()).toBe(false)
   })
+
+  it('preserves anomalous historical TTL with warning and blocks save until corrected', async () => {
+    const account = {
+      ...buildAccount(),
+      platform: 'gemini',
+      type: 'apikey',
+      credentials: {
+        base_url: 'https://relay.example.com',
+        explicit_cache_upstream: true,
+        explicit_cache_upstream_max_ttl_seconds: '9223372037'
+      },
+      credentials_status: { has_api_key: true }
+    } as any
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+
+    const wrapper = mountModal(account)
+    const ttlInput = wrapper.get('[data-testid="edit-gemini-explicit-cache-max-ttl-input"]')
+    expect((ttlInput.element as HTMLInputElement).value).toBe('9223372037')
+    expect(wrapper.find('[data-testid="edit-gemini-explicit-cache-max-ttl-warning"]').exists()).toBe(true)
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).not.toHaveBeenCalled()
+  })
 })

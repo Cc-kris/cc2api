@@ -1646,7 +1646,45 @@ export default {
         "freeTier": "R2 kostenloses Kontingent: 10 GB Speicher + 1 Mio. Klasse-A- + 10 Mio. Klasse-B-Anfragen pro Monat – mehr als genug für Datenbank-Backups."
       }
     },
+    "groups": {
+      "audioPricing": {
+        "title": "Grok Voice-Audiopreise",
+        "description": "Optionale Basispreise für Grok Voice-Endpunkte festlegen. Leer lassen für Standardpreise; 0 für kostenlos eingeben.",
+        "realtimeLabel": "Realtime ($/Min.)",
+        "ttsLabel": "TTS ($/1 Mio. Zeichen)",
+        "sttLabel": "STT ($/Std.)",
+        "hint": "Standardpreise: Realtime $0.05/Min., TTS $15/1 Mio. Zeichen, STT $0.10/Std. Leer sendet null (Standard); 0 sendet 0 (kostenlos).",
+        "invalid": "Audiopreise müssen leer sein oder eine nicht-negative Dezimalzahl mit bis zu 12 Vorkomma- und 8 Nachkommastellen."
+      },
+      "openaiLive": {
+        "title": "ChatGPT Live",
+        "allow": "Live-Sitzungen erlauben",
+        "enabled": "Für diese OpenAI-Gruppe aktiviert",
+        "disabled": "Deaktiviert (Standard)",
+        "hint": "Erfordert eine kompatible serverseitige Attestierungs-Laufzeit. Vor dem Aktivieren wird die Serverfähigkeit geprüft.",
+        "warningTitle": "Serverseitige Live-Attestierung nicht verfügbar",
+        "unsupportedMessage": "Diese Server-Laufzeit unterstützt die ChatGPT Live-Attestierung nicht. Live-Sitzungen schlagen fehl, solange die Serverumgebung nicht unterstützt wird. Trotzdem aktivieren?",
+        "unsupportedReason": "Diese Server-Laufzeit unterstützt die ChatGPT Live-Attestierung nicht: {reason}. Live-Sitzungen schlagen fehl, solange die Serverumgebung nicht unterstützt wird. Trotzdem aktivieren?",
+        "checkFailedMessage": "Die serverseitige Live-Attestierungsfähigkeit konnte nicht überprüft werden. Diesen Schalter trotzdem aktivieren?",
+        "checkFailedReason": "Die serverseitige Live-Attestierungsfähigkeit konnte nicht überprüft werden: {reason}. Diesen Schalter trotzdem aktivieren?",
+        "confirmEnable": "Trotzdem aktivieren"
+      }
+    },
     "accounts": {
+      "vertexGeminiLabel": "Agent Platform (Vertex)",
+      "gemini": {
+        "explicitCache": {
+          "upstreamLabel": "Upstream unterstützt explizites Kontext-Caching",
+          "upstreamHint": "Nur aktivieren, wenn dieser benutzerdefinierte Upstream /v1beta/cachedContents implementiert und Caches an das erstellende Konto bindet.",
+          "maxTtlLabel": "Maximale Upstream-TTL (Sekunden)",
+          "maxTtlPlaceholder": "Leer lassen für globalen Standard",
+          "maxTtlHint": "Optionale Obergrenze in Sekunden für die explizite Cache-TTL dieses Upstream-Kontos. Leer nutzt den globalen Serverstandard.",
+          "maxTtlInvalid": "Die maximale Upstream-TTL muss leer sein oder eine positive Ganzzahl zwischen 1 und 9223372036 Sekunden."
+        },
+        "quotaPolicy": {
+          "thirdPartyApiKey": "Drittanbieter-API-Schlüssel"
+        }
+      },
       "ollamaCloud": {
         "sessionLabel": "Ollama Cloud-Sitzungscookie (optional)",
         "sessionHint": "Dient zum Abrufen der offiziellen Ollama Cloud-Nutzung. Modellanfragen verwenden weiterhin den API-Schlüssel.",

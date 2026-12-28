@@ -227,6 +227,13 @@
               class="input font-mono"
               :placeholder="t('admin.accounts.gemini.explicitCache.maxTtlPlaceholder')"
             />
+            <p
+              v-if="editGeminiExplicitCacheInvalidMaxTtl"
+              data-testid="edit-gemini-explicit-cache-max-ttl-warning"
+              class="mt-1 text-xs text-red-600 dark:text-red-400"
+            >
+              {{ t('admin.accounts.gemini.explicitCache.maxTtlInvalid') }}
+            </p>
             <p class="input-hint">{{ t('admin.accounts.gemini.explicitCache.maxTtlHint') }}</p>
           </div>
         </div>
@@ -2935,6 +2942,7 @@ import { canConfigureOllamaCloudSession, setOllamaCloudSession } from '@/utils/o
 import {
   applyGeminiExplicitCacheSettings,
   canConfigureGeminiExplicitCacheUpstream,
+  parseGeminiExplicitCacheMaxTTLSeconds,
   readGeminiExplicitCacheSettings
 } from '@/utils/geminiExplicitCache'
 import { applyCNQuotaForm, readCNQuotaForm, type CNQuotaForm } from './cnQuotaCredentials'
@@ -3648,6 +3656,10 @@ const showOllamaCloudSession = computed(() => !!props.account && canConfigureOll
 ))
 const editGeminiExplicitCacheUpstream = ref(false)
 const editGeminiExplicitCacheMaxTTLSeconds = ref('')
+const editGeminiExplicitCacheInvalidMaxTtl = computed(() =>
+  editGeminiExplicitCacheUpstream.value &&
+  !parseGeminiExplicitCacheMaxTTLSeconds(editGeminiExplicitCacheMaxTTLSeconds.value).ok
+)
 const showGeminiExplicitCacheUpstream = computed(() =>
   !!props.account &&
   canConfigureGeminiExplicitCacheUpstream(props.account.platform, props.account.type, editBaseUrl.value)

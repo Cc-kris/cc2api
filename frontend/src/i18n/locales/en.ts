@@ -2993,7 +2993,7 @@ export default {
         ttsLabel: 'TTS ($/1M chars)',
         sttLabel: 'STT ($/hour)',
         hint: 'Defaults: Realtime $0.05/min, TTS $15/1M chars, STT $0.10/hour. Blank submits null (default); 0 submits 0 (free).',
-        invalid: 'Audio prices must be non-negative finite numbers or blank.'
+        invalid: 'Audio prices must be blank or a non-negative decimal with up to 12 integer digits and 8 decimal places.'
       },
       openaiLive: {
         title: 'ChatGPT Live',
@@ -5384,7 +5384,7 @@ export default {
           maxTtlLabel: 'Upstream max TTL (seconds)',
           maxTtlPlaceholder: 'Leave blank for global default',
           maxTtlHint: 'Optional cap in seconds for explicit cache TTL on this upstream account. Blank uses the server global default.',
-          maxTtlInvalid: 'Upstream max TTL must be a positive integer number of seconds or blank.'
+          maxTtlInvalid: 'Upstream max TTL must be blank or a positive integer between 1 and 9223372036 seconds.'
         },
         tier: {
           label: 'Account Tier',

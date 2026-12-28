@@ -4370,15 +4370,37 @@ const createEmptyAudioPricingDraft = (): AudioPricingDraft => ({
   audio_stt_price_per_hour: "",
 });
 
+const formatDecimalPlain = (value: number): string => {
+  if (!Number.isFinite(value)) return "";
+  const str = String(value);
+  if (!/[eE]/.test(str)) return str;
+  const [mantissa, expStr] = str.split(/[eE]/);
+  const exp = Number(expStr);
+  const negative = mantissa.startsWith("-");
+  const unsigned = negative ? mantissa.slice(1) : mantissa;
+  const [intPart, fracPart = ""] = unsigned.split(".");
+  const digits = intPart + fracPart;
+  const decimalPos = intPart.length + exp;
+  if (decimalPos <= 0) {
+    return `${negative ? "-" : ""}0.${"0".repeat(-decimalPos)}${digits}`;
+  }
+  if (decimalPos >= digits.length) {
+    return `${negative ? "-" : ""}${digits}${"0".repeat(decimalPos - digits.length)}`;
+  }
+  return `${negative ? "-" : ""}${digits.slice(0, decimalPos)}.${digits.slice(decimalPos)}`;
+};
+
 const formatOptionalAudioPrice = (value: number | null | undefined): string =>
-  value === null || value === undefined ? "" : String(value);
+  value === null || value === undefined ? "" : formatDecimalPlain(value);
+
+const AUDIO_PRICE_DECIMAL_RE = /^(?:\d{1,12}(?:\.\d{1,8})?|\.\d{1,8})$/;
 
 const parseOptionalAudioPrice = (
   raw: string,
 ): { ok: true; value: number | null } | { ok: false } => {
   const trimmed = raw.trim();
   if (!trimmed) return { ok: true, value: null };
-  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) return { ok: false };
+  if (!AUDIO_PRICE_DECIMAL_RE.test(trimmed)) return { ok: false };
   const parsed = Number(trimmed);
   if (!Number.isFinite(parsed) || parsed < 0) return { ok: false };
   return { ok: true, value: parsed };
@@ -4400,65 +4422,124 @@ const createAudioPricing = reactive<AudioPricingDraft>(createEmptyAudioPricingDr
 const editAudioPricing = reactive<AudioPricingDraft>(createEmptyAudioPricingDraft());
 
 const liveCapabilityChecking = ref(false);
-let liveCapabilityCheckSeq = 0;
+let liveCapabilitySessionSeq = 0;
+let liveCapabilityPending: {
+  seq: number;
+  target: "create" | "edit";
+  groupId: number | null;
+} | null = null;
 const liveCapabilityDialog = reactive({
   show: false,
   target: null as "create" | "edit" | null,
+  groupId: null as number | null,
+  seq: 0,
   message: "",
 });
 
 const resetLiveCapabilityDialog = () => {
-  liveCapabilityCheckSeq += 1;
+  liveCapabilitySessionSeq += 1;
+  liveCapabilityPending = null;
   liveCapabilityChecking.value = false;
   liveCapabilityDialog.show = false;
   liveCapabilityDialog.target = null;
+  liveCapabilityDialog.groupId = null;
+  liveCapabilityDialog.seq = 0;
   liveCapabilityDialog.message = "";
+};
+
+const invalidateLiveCapability = (target?: "create" | "edit") => {
+  if (
+    !target ||
+    liveCapabilityPending?.target === target ||
+    liveCapabilityDialog.target === target
+  ) {
+    resetLiveCapabilityDialog();
+  }
+};
+
+const isLiveCapabilitySessionActive = (
+  seq: number,
+  target: "create" | "edit",
+  groupId: number | null,
+): boolean => {
+  if (!liveCapabilityPending || liveCapabilityPending.seq !== seq) return false;
+  if (liveCapabilityPending.target !== target || liveCapabilityPending.groupId !== groupId) return false;
+  if (target === "create") {
+    return showCreateModal.value && createForm.platform === "openai";
+  }
+  return (
+    showEditModal.value &&
+    editForm.platform === "openai" &&
+    (editingGroup.value?.id ?? null) === groupId
+  );
 };
 
 const handleToggleAllowLive = async (target: "create" | "edit") => {
   const targetForm = target === "create" ? createForm : editForm;
   if (targetForm.platform !== "openai") return;
   if (targetForm.allow_live) {
+    invalidateLiveCapability(target);
     targetForm.allow_live = false;
     return;
   }
   if (liveCapabilityChecking.value) return;
-  const seq = ++liveCapabilityCheckSeq;
+  const groupId = target === "edit" ? (editingGroup.value?.id ?? null) : null;
+  const seq = ++liveCapabilitySessionSeq;
+  liveCapabilityPending = { seq, target, groupId };
   liveCapabilityChecking.value = true;
   try {
     const capability = await adminAPI.groups.getLiveCapability();
-    if (seq !== liveCapabilityCheckSeq || targetForm.platform !== "openai") return;
-    if (target === "create" ? !showCreateModal.value : !showEditModal.value) return;
+    if (!isLiveCapabilitySessionActive(seq, target, groupId)) return;
+    liveCapabilityPending = null;
     if (capability.supported) {
       targetForm.allow_live = true;
       return;
     }
     liveCapabilityDialog.target = target;
+    liveCapabilityDialog.groupId = groupId;
+    liveCapabilityDialog.seq = seq;
     liveCapabilityDialog.message = capability.reason
       ? t("admin.groups.openaiLive.unsupportedReason", { reason: capability.reason })
       : t("admin.groups.openaiLive.unsupportedMessage");
     liveCapabilityDialog.show = true;
   } catch (error) {
-    if (seq !== liveCapabilityCheckSeq || targetForm.platform !== "openai") return;
-    if (target === "create" ? !showCreateModal.value : !showEditModal.value) return;
+    if (!isLiveCapabilitySessionActive(seq, target, groupId)) return;
+    liveCapabilityPending = null;
     const reason = extractApiErrorMessage(error, "");
     liveCapabilityDialog.target = target;
+    liveCapabilityDialog.groupId = groupId;
+    liveCapabilityDialog.seq = seq;
     liveCapabilityDialog.message = reason
       ? t("admin.groups.openaiLive.checkFailedReason", { reason })
       : t("admin.groups.openaiLive.checkFailedMessage");
     liveCapabilityDialog.show = true;
   } finally {
-    if (seq === liveCapabilityCheckSeq) {
+    if (liveCapabilityPending === null || liveCapabilityPending.seq === seq) {
+      if (liveCapabilityPending?.seq === seq) {
+        liveCapabilityPending = null;
+      }
       liveCapabilityChecking.value = false;
     }
   }
 };
 
 const confirmEnableLive = () => {
-  const target = liveCapabilityDialog.target;
-  if (target === "create" && showCreateModal.value && createForm.platform === "openai") {
+  const { target, groupId, seq } = liveCapabilityDialog;
+  const validSession = seq === liveCapabilitySessionSeq;
+  if (
+    validSession &&
+    target === "create" &&
+    showCreateModal.value &&
+    createForm.platform === "openai"
+  ) {
     createForm.allow_live = true;
-  } else if (target === "edit" && showEditModal.value && editForm.platform === "openai") {
+  } else if (
+    validSession &&
+    target === "edit" &&
+    showEditModal.value &&
+    editForm.platform === "openai" &&
+    (editingGroup.value?.id ?? null) === groupId
+  ) {
     editForm.allow_live = true;
   }
   resetLiveCapabilityDialog();
@@ -5059,6 +5140,7 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
 };
 
 const openCreateModal = () => {
+  invalidateLiveCapability("create");
   showCreateModal.value = true;
   createReasoningEffortRows.value = [];
   loadModelsListCandidates("create", 0, createForm.platform);
@@ -5100,7 +5182,7 @@ const closeCreateModal = () => {
   createForm.video_price_1080p = null;
   Object.assign(createAudioPricing, createEmptyAudioPricingDraft());
   createForm.allow_live = false;
-  if (liveCapabilityDialog.target === "create") resetLiveCapabilityDialog();
+  invalidateLiveCapability("create");
   createForm.claude_code_only = false;
   createForm.fallback_group_id = null;
   createForm.fallback_group_id_on_invalid_request = null;
@@ -5280,6 +5362,7 @@ const handleCreateGroup = async () => {
 
 const handleEdit = async (group: SimpleModeGroupResponse) => {
   if (authStore?.runModePending || (isSimpleMode.value && group.platform === "composite")) return;
+  invalidateLiveCapability("edit");
   const generation = ++editCodexManifestGeneration.value;
   const groupId = group.id;
   editingGroup.value = group;
@@ -5428,7 +5511,7 @@ const closeEditModal = () => {
   editForm.copy_accounts_from_group_ids = [];
   Object.assign(editAudioPricing, createEmptyAudioPricingDraft());
   editForm.allow_live = false;
-  if (liveCapabilityDialog.target === "edit") resetLiveCapabilityDialog();
+  invalidateLiveCapability("edit");
   resetMessagesDispatchFormState(editForm);
   resetModelsListState(editModelsListState);
   editCodexManifestConfig.value = createCodexManifestDefaults();
@@ -5709,7 +5792,7 @@ watch(
     }
     if (newVal !== "openai") {
       createForm.allow_live = false;
-      if (liveCapabilityDialog.target === "create") resetLiveCapabilityDialog();
+      invalidateLiveCapability("create");
     }
     resetModelsListState(createModelsListState);
     if (showCreateModal.value) {
@@ -5733,7 +5816,7 @@ watch(
     }
     if (newVal !== "openai") {
       editForm.allow_live = false;
-      if (liveCapabilityDialog.target === "edit") resetLiveCapabilityDialog();
+      invalidateLiveCapability("edit");
     }
     if (editingGroup.value && showEditModal.value) {
       const group = editingGroup.value;

@@ -1218,4 +1218,70 @@ describe('user UsageView V10 tabs (error requests fail-closed, snapshot-v2 stats
     expect(wrapper.text()).not.toContain('Rate1.00x')
     wrapper.unmount()
   })
+
+  it('passes request_type=live (without stream) to detail queries and CSV export, and clears on reset', async () => {
+    query.mockResolvedValue({
+      items: [{ id: 1, request_id: 'live-1', model: 'gpt-5', request_type: 'live', stream: false, actual_cost: 0, total_cost: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0, rate_multiplier: 1, created_at: '2026-03-01T00:00:00Z' }],
+      total: 1,
+      pages: 1,
+    })
+    getStatsByDateRange.mockResolvedValue({
+      total_requests: 1,
+      total_tokens: 0,
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      total_cache_read_tokens: 0,
+      total_cache_creation_tokens: 0,
+      total_cost: 0,
+      total_actual_cost: 0,
+      average_duration_ms: 0,
+    })
+    list.mockResolvedValue({ items: [] })
+
+    const wrapper = mount(UsageView, {
+      global: {
+        stubs: {
+          AppLayout: AppLayoutStub,
+          TablePageLayout: TablePageLayoutStub,
+          DataTable: DataTableStub,
+          Pagination: true,
+          Select: {
+            props: ['modelValue', 'options'],
+            emits: ['update:modelValue', 'change'],
+            template: `<select :value="modelValue ?? ''" @change="$emit('update:modelValue', $event.target.value || null); $emit('change')"><option v-for="o in options" :key="String(o.value)" :value="o.value ?? ''">{{ o.label }}</option></select>`,
+          },
+          DateRangePicker: true,
+          Icon: true,
+          EmptyState: true,
+          UserUsageStatsPanel: true,
+          UserUsageErrorsPanel: true,
+          Teleport: true,
+        },
+      },
+    })
+    await flushPromises()
+
+    query.mockClear()
+    const select = wrapper.get('[data-testid="user-usage-request-type-select"]')
+    await select.setValue('live')
+    await flushPromises()
+
+    expect(query).toHaveBeenCalledTimes(1)
+    const queryParams = query.mock.calls[0][0]
+    expect(queryParams.request_type).toBe('live')
+    expect(queryParams).not.toHaveProperty('stream')
+
+    // Export reuses buildUsageQueryParams() with request_type=live.
+    const setupState = (wrapper.vm as any).$?.setupState
+    expect(setupState.buildUsageQueryParams(1, 500)).toMatchObject({ request_type: 'live' })
+    expect(setupState.buildUsageQueryParams(1, 500)).not.toHaveProperty('stream')
+
+    // Reset clears request_type.
+    query.mockClear()
+    setupState.resetFilters()
+    await flushPromises()
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][0].request_type).toBeUndefined()
+    wrapper.unmount()
+  })
 })
