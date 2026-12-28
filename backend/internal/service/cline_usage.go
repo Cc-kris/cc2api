@@ -196,11 +196,11 @@ func (c *clineAccountClient) get(ctx context.Context, path string) (gjson.Result
 	if err != nil {
 		return gjson.Result{}, fmt.Errorf("read upstream response failed: %w", err)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return gjson.Result{}, &clineHTTPError{status: resp.StatusCode, body: truncateProbeBody(string(body), 240)}
-	}
 	if len(body) > providerUsageMaxBodyBytes {
 		return gjson.Result{}, fmt.Errorf("%w: %s: response body exceeds %d bytes", errClineInvalidResponse, path, providerUsageMaxBodyBytes)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return gjson.Result{}, &clineHTTPError{status: resp.StatusCode, body: truncateProbeBody(string(body), 240)}
 	}
 	if !gjson.ValidBytes(body) {
 		return gjson.Result{}, fmt.Errorf("%w: %s", errClineInvalidResponse, path)

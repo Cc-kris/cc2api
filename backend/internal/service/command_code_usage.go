@@ -208,11 +208,11 @@ func (c *commandCodeUsageClient) get(ctx context.Context, path string, query url
 	if err != nil {
 		return fmt.Errorf("read upstream response failed: %w", err)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &commandCodeHTTPError{status: resp.StatusCode, body: truncateProbeBody(string(body), 240)}
-	}
 	if len(body) > providerUsageMaxBodyBytes {
 		return fmt.Errorf("%w: %s: response body exceeds %d bytes", errCommandCodeInvalidResponse, path, providerUsageMaxBodyBytes)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &commandCodeHTTPError{status: resp.StatusCode, body: truncateProbeBody(string(body), 240)}
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("%w: %s: %v", errCommandCodeInvalidResponse, path, err)

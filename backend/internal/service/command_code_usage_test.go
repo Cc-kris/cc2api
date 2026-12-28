@@ -837,6 +837,9 @@ func TestCommandCodeUsageErrorRejectsUnstructuredAndEchoes(t *testing.T) {
 		"quoted window in error": `{"error":{"code":"invalid_request_error","message":"Model \"You've reached your 5-hour usage limit.\" not found"}}`,
 		"quoted spend in error":  `{"error":{"message":"Invalid model: 'You've reached the $10.00/mo spending limit your organization set for GLM-5.'"}}`,
 		"quoted credits in err":  `{"error":{"message":"Invalid parameter: insufficient credits is not valid"}}`,
+		"usage_exceeded echo":    `{"error":{"type":"usage_exceeded","message":"Invalid model: you've reached your weekly usage limit"}}`,
+		"usage_exceeded unknown": `{"error":{"code":"usage_exceeded","message":"Something unrelated happened"}}`,
+		"credits_code echo":      `{"error":{"type":"insufficient_credits","message":"Model insufficient_credits not found"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Equal(t, commandCodeUsageErrorNone, classifyCommandCodeUsageError([]byte(body)))
@@ -847,6 +850,9 @@ func TestCommandCodeUsageErrorRejectsUnstructuredAndEchoes(t *testing.T) {
 			require.Empty(t, repo.modelLimits)
 		})
 	}
+
+	// 空消息但明确结构化 error.type=usage_exceeded 仍按积分耗尽兜底。
+	require.Equal(t, commandCodeUsageCreditsExhausted, classifyCommandCodeUsageError([]byte(`{"error":{"type":"usage_exceeded"}}`)))
 
 	// reset 时长只能从已验证 error.message 解析，忽略 metadata 中伪造的 "Resets in 6 days"。
 	repo := &commandCodeRateLimitRepo{}
@@ -871,4 +877,14 @@ func TestCommandCodeUsageClientRejectsReadErrorAndOversizedBody(t *testing.T) {
 	_, err = NewHTTPCNProviderQuotaFetcher(oversizedUpstream, clineTestConfig(), nil).fetchCommandCodeQuotaSnapshot(context.Background(), account, true)
 	require.ErrorIs(t, err, errCommandCodeInvalidResponse)
 	require.Nil(t, oversizedUpstream.request("/alpha/billing/credits"))
+
+	// 非 2xx 超限响应体同样优先按超限拒绝（不得截断后按普通 HTTP 错误或鉴权错误处理）。
+	for _, status := range []int{http.StatusUnauthorized, http.StatusInternalServerError} {
+		oversizedErrUpstream := newCommandCodeAlphaUpstream(`{"org": null}`)
+		oversizedErrUpstream.responses["/alpha/whoami"] = commandCodeAlphaResponse{status: status, body: strings.Repeat("x", providerUsageMaxBodyBytes+1)}
+		_, err = NewHTTPCNProviderQuotaFetcher(oversizedErrUpstream, clineTestConfig(), nil).fetchCommandCodeQuotaSnapshot(context.Background(), account, true)
+		require.ErrorIs(t, err, errCommandCodeInvalidResponse, status)
+		require.NotErrorIs(t, err, errCNQuotaCredential, status)
+		require.Nil(t, oversizedErrUpstream.request("/alpha/billing/credits"), status)
+	}
 }

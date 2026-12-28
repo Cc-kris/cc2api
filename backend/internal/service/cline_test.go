@@ -947,4 +947,13 @@ func TestClineAccountClientRejectsReadErrorAndOversizedBody(t *testing.T) {
 	}}
 	_, _, err = newClineAccountClient(clineTestConfig(), oversizedUpstream, nil, account, "", "CN_QUOTA").passLimits(context.Background())
 	require.ErrorIs(t, err, errClineInvalidResponse)
+
+	// 非 2xx 超限响应体也必须优先按超限拒绝（例如超限 404 不得被误判为未订阅）。
+	for _, status := range []int{http.StatusNotFound, http.StatusInternalServerError} {
+		oversizedErrUpstream := &commandCodeAlphaUpstream{responses: map[string]commandCodeAlphaResponse{
+			clineUsageLimitsPath: {status: status, body: strings.Repeat("x", providerUsageMaxBodyBytes+1)},
+		}}
+		_, _, err = newClineAccountClient(clineTestConfig(), oversizedErrUpstream, nil, account, "", "CN_QUOTA").passLimits(context.Background())
+		require.ErrorIs(t, err, errClineInvalidResponse, status)
+	}
 }

@@ -242,20 +242,19 @@ func parseCommandCodeUsageError(body []byte) (commandCodeUsageErrorKind, string)
 		}
 	}
 
-	// 2. 兜底匹配结构化 error.type / error.code（如 insufficient_credits / usage_exceeded）。
-	switch {
-	case errType == "insufficient_credits" || errType == "insufficient_credit" ||
-		errType == "insufficient_balance" || errType == "out_of_credits" || errType == "usage_exceeded" ||
-		errCode == "insufficient_credits" || errCode == "insufficient_credit" ||
-		errCode == "insufficient_balance" || errCode == "out_of_credits" || errCode == "usage_exceeded":
-		msg := ""
-		if len(messages) > 0 {
-			msg = messages[0]
+	// 2. 仅当未提供非空错误消息时，才允许按结构化 error.type / error.code 兜底；
+	//    若携带了非空消息但未命中任何官方锚定模板（如带回显或未知文案的 usage_exceeded），
+	//    一律拒绝返回 commandCodeUsageErrorNone，防止误判为积分不足。
+	if len(messages) == 0 {
+		switch {
+		case errType == "insufficient_credits" || errType == "insufficient_credit" ||
+			errType == "insufficient_balance" || errType == "out_of_credits" || errType == "usage_exceeded" ||
+			errCode == "insufficient_credits" || errCode == "insufficient_credit" ||
+			errCode == "insufficient_balance" || errCode == "out_of_credits" || errCode == "usage_exceeded":
+			return commandCodeUsageCreditsExhausted, ""
 		}
-		return commandCodeUsageCreditsExhausted, msg
-	default:
-		return commandCodeUsageErrorNone, ""
 	}
+	return commandCodeUsageErrorNone, ""
 }
 
 func classifyCommandCodeUsageError(body []byte) commandCodeUsageErrorKind {
