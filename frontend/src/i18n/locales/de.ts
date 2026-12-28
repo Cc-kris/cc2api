@@ -1485,6 +1485,20 @@ export default {
         "compactHomeEnabled": "Kompakte Startseite aktivieren",
         "compactHomeEnabledHint": "Zeigt bei leerem Startseiteninhalt eine minimalistische Startseite mit Identität, Dokumentation, Theme-Umschalter und Login/Dashboard-Link."
       },
+      "payment": {
+        "quickAmountsTitle": "Schnelle Aufladebeträge",
+        "quickAmountsDesc": "Voreingestellte Betragsschaltflächen und benutzerdefinierte Eingabe für Guthabenaufladungen konfigurieren.",
+        "quickAmountsList": "Schnellbeträge",
+        "quickAmountsEmpty": "Keine Schnellbeträge konfiguriert.",
+        "quickAmountPlaceholder": "Betrag eingeben (z. B. 100)",
+        "addQuickAmount": "Hinzufügen",
+        "resetQuickAmounts": "Standard wiederherstellen",
+        "quickAmountInvalid": "Der Schnellbetrag muss eine positive Zahl mit maximal 2 Dezimalstellen sein.",
+        "quickAmountTooMany": "Es sind höchstens {max} Schnellbeträge erlaubt.",
+        "quickAmountRequiredWhenCustomDisabled": "Wenn benutzerdefinierte Beträge deaktiviert sind, ist mindestens ein Schnellbetrag erforderlich.",
+        "customAmountEnabled": "Benutzerdefinierten Betrag erlauben",
+        "customAmountEnabledHint": "Wenn aktiviert, können Benutzer einen beliebigen gültigen Betrag eingeben. Wenn deaktiviert, sind nur konfigurierte Schnellbeträge wählbar."
+      },
       "customMenu": {
         "hideOpenButton": "Schaltfläche „In neuem Tab öffnen“ ausblenden",
         "hideOpenButtonHint": "Blendet die schwebende Schaltfläche für externe Links im iframe-Modus aus."
@@ -1916,6 +1930,7 @@ export default {
     "rechargeRatePreview": "Aktueller Kurs: 1 {currency} = {usd} USD",
     "subscriptionCnyConversion": "CNY-Umrechnung (1 CNY = {rate} USD)",
     "allDisabled": "Aufladen und Abonnement sind derzeit deaktiviert",
+    "noAvailableQuickAmounts": "Für die ausgewählte Zahlungsmethode sind keine Schnellbeträge verfügbar.",
     "customAmountPlaceholder": "Eigenen Betrag eingeben",
     "customAmountMinPlaceholder": "Betrag eingeben (min. {min})",
     "customAmountRangePlaceholder": "Betrag eingeben ({min} - {max})",
@@ -1955,6 +1970,7 @@ export default {
       "PAYMENT_DISABLED": "Das Zahlungssystem ist deaktiviert.",
       "USER_INACTIVE": "Ihr Konto ist deaktiviert.",
       "BALANCE_PAYMENT_DISABLED": "Balance Recharge wurde deaktiviert.",
+      "CUSTOM_AMOUNT_DISABLED": "Benutzerdefinierte Aufladebeträge sind deaktiviert. Bitte wählen Sie einen konfigurierten Schnellbetrag.",
       "INVALID_AMOUNT": "Ungültiger Betrag.",
       "INVALID_INPUT": "Ungültiger Antrag.",
       "PLAN_NOT_AVAILABLE": "Plan nicht gefunden oder nicht mehr verfügbar.",

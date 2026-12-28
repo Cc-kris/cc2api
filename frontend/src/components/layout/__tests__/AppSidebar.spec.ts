@@ -119,13 +119,13 @@ describe('AppSidebar security audit navigation', () => {
   })
 })
 
-describe('AppSidebar V10 navigation polish (R35)', () => {
-  it('links the logo and brand title to /home while keeping VersionBadge outside the link', () => {
-    expect(componentSource).toContain('data-testid="sidebar-logo-link"')
-    expect(componentSource).toContain('to="/home"')
-    const logoLinkMatch = componentSource.match(/<router-link[\s\S]*?data-testid="sidebar-logo-link"[\s\S]*?<\/router-link>/)
-    expect(logoLinkMatch).not.toBeNull()
-    expect(logoLinkMatch?.[0]).not.toContain('VersionBadge')
+describe('AppSidebar header link removal & navigation polish', () => {
+  it('keeps the logo and brand title static without linking to /home', () => {
+    expect(componentSource).not.toContain('data-testid="sidebar-logo-link"')
+    expect(componentSource).not.toContain('to="/home"')
+    expect(componentSource).toContain('class="sidebar-logo')
+    expect(componentSource).toContain('class="sidebar-brand"')
+    expect(componentSource).toContain('VersionBadge')
   })
 
   it('preserves sidebar scroll position across route transitions', () => {
