@@ -353,29 +353,41 @@ func TestNextOpenCodeGoUsageDelayRetryAfterBounds(t *testing.T) {
 		require.Equal(t, opencodeGoUsageMaxDelay, delay)
 	}
 
-	// HTTP-date and negative/bogus header parsing.
+	// HTTP-date and negative/bogus/overflow header parsing.
 	now := time.Date(2026, time.August, 15, 10, 0, 0, 0, time.UTC)
 	require.Zero(t, retryAfter(http.Header{"Retry-After": []string{"-30"}}, now))
+	require.Zero(t, retryAfter(http.Header{"Retry-After": []string{"0"}}, now))
+	require.Zero(t, retryAfter(http.Header{"Retry-After": []string{"-999999999999999999999"}}, now))
 	require.Zero(t, retryAfter(http.Header{"Retry-After": []string{"not-a-date"}}, now))
 	require.Zero(t, retryAfter(http.Header{"Retry-After": []string{now.Add(-time.Hour).Format(http.TimeFormat)}}, now))
 	require.Equal(t, 30*time.Minute, retryAfter(http.Header{"Retry-After": []string{now.Add(30 * time.Minute).Format(http.TimeFormat)}}, now))
+	require.Equal(t, opencodeGoUsageMaxDelay, retryAfter(http.Header{"Retry-After": []string{now.Add(48 * time.Hour).Format(http.TimeFormat)}}, now))
+
+	// Huge integers (including int64*time.Second overflow boundaries & strconv.ErrRange) clamp to 24h without wrapping negative.
+	for _, raw := range []string{"86400", "9223372036", "9223372037", "999999999999999999999", "+999999999999999999999"} {
+		require.Equal(t, opencodeGoUsageMaxDelay, retryAfter(http.Header{"Retry-After": []string{raw}}, now), "Retry-After=%s", raw)
+	}
 }
 
 func TestOpenCodeGoUsageRefreshClampsHugeRetryAfter(t *testing.T) {
-	now := time.Now().UTC()
-	account := openCodeGoUsageAccount(7)
-	repo := &openCodeGoUsageTestRepo{accounts: map[int64]*Account{7: account}}
-	stub := &openCodeGoUsageHTTPStub{
-		status: http.StatusTooManyRequests,
-		header: http.Header{"Retry-After": []string{"99999999"}},
-	}
-	svc := newOpenCodeGoUsageTestService(t, repo, stub, &openCodeGoUsageTestSettingRepo{})
-	svc.now = func() time.Time { return now }
+	for _, raw := range []string{"99999999", "9223372036", "9223372037", "999999999999999999999"} {
+		t.Run("Retry-After="+raw, func(t *testing.T) {
+			now := time.Now().UTC()
+			account := openCodeGoUsageAccount(7)
+			repo := &openCodeGoUsageTestRepo{accounts: map[int64]*Account{7: account}}
+			stub := &openCodeGoUsageHTTPStub{
+				status: http.StatusTooManyRequests,
+				header: http.Header{"Retry-After": []string{raw}},
+			}
+			svc := newOpenCodeGoUsageTestService(t, repo, stub, &openCodeGoUsageTestSettingRepo{})
+			svc.now = func() time.Time { return now }
 
-	state, err := svc.Refresh(context.Background(), 7)
-	require.NoError(t, err)
-	require.Equal(t, OpenCodeGoUsageStatusFailed, state.Snapshot.Status)
-	require.Equal(t, now.Add(24*time.Hour), state.Snapshot.NextRefreshAt)
+			state, err := svc.Refresh(context.Background(), 7)
+			require.NoError(t, err)
+			require.Equal(t, OpenCodeGoUsageStatusFailed, state.Snapshot.Status)
+			require.Equal(t, now.Add(24*time.Hour), state.Snapshot.NextRefreshAt)
+		})
+	}
 }
 
 func TestOpenCodeGoUsageManualRefreshThrottle(t *testing.T) {

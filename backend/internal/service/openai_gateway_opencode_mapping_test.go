@@ -249,3 +249,102 @@ func TestOpenCodeRateLimitBoundaries_Zen402_CF1010_Go429(t *testing.T) {
 	require.True(t, repo429.setRateLimitUntil.After(before.Add(47*time.Hour)))
 	require.True(t, repo429.setRateLimitUntil.Before(before.Add(49*time.Hour)))
 }
+
+func TestOpenCodeRecordUsage_SalesPricingV2_ClaudeProtection(t *testing.T) {
+	const claudeModel = "claude-sonnet-4"
+
+	newV2OpenCodeGateway := func(t *testing.T, group *Group, channels *ChannelService) (*OpenAIGatewayService, *openAIRecordUsageLogRepoStub) {
+		t.Helper()
+		repo := &openAIRecordUsageLogRepoStub{inserted: true}
+		gw := newCompositeBillableUsageService(t, repo, group)
+		gw.settingService = NewSettingService(&salesPricingSettingRepoStub{values: map[string]string{
+			SettingKeySalesPricingResolverEnabled: "true",
+			SettingKeySalesPricingVersion:         string(SalesPricingVersionV2),
+		}}, nil)
+		if channels != nil {
+			gw.channelService = channels
+			gw.resolver = NewModelPricingResolver(channels, gw.billingService, nil)
+		}
+		// Verify built-in Claude fallback pricing is indeed non-zero so Case A proves V2 bypass is blocked.
+		basePricing, err := gw.billingService.GetModelPricing(claudeModel)
+		require.NoError(t, err)
+		require.NotNil(t, basePricing)
+		require.Positive(t, basePricing.InputPricePerToken)
+		return gw, repo
+	}
+
+	t.Run("case A: Sales Pricing V2 without explicit channel pricing preserves zero cost for OpenCode Claude", func(t *testing.T) {
+		groupID := int64(9801)
+		group := &Group{ID: groupID, Platform: PlatformOpenCodeGo, RateMultiplier: 1.5}
+		gw, repo := newV2OpenCodeGateway(t, group, nil)
+
+		account := &Account{ID: 9811, Platform: PlatformOpenCodeGo, Type: AccountTypeAPIKey}
+		apiKey := &APIKey{ID: 9821, GroupID: &groupID, Group: group}
+		err := gw.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{
+				RequestID:     "req-opencode-v2-zero",
+				Model:         claudeModel,
+				UpstreamModel: claudeModel,
+				Usage:         OpenAIUsage{InputTokens: 1000, OutputTokens: 500},
+			},
+			APIKey:  apiKey,
+			User:    &User{ID: 9831},
+			Account: account,
+			ChannelUsageFields: ChannelUsageFields{
+				OriginalModel: claudeModel,
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, repo.lastLog)
+		require.Zero(t, repo.lastLog.TotalCost, "Sales Pricing V2 must not bill built-in Claude fallback on OpenCode without explicit channel pricing")
+		require.Zero(t, repo.lastLog.ActualCost, "Sales Pricing V2 must preserve ActualCost=0 on OpenCode without explicit channel pricing")
+		if repo.lastLog.UsageListValue != nil {
+			require.True(t, repo.lastLog.UsageListValue.IsZero(), "UsageListValue must remain zero")
+		}
+	})
+
+	t.Run("case B: Sales Pricing V2 with explicit channel pricing bills configured rate for OpenCode Claude", func(t *testing.T) {
+		groupID := int64(9802)
+		group := &Group{ID: groupID, Platform: PlatformOpenCodeGo, RateMultiplier: 1.5}
+		inPrice := 2e-6
+		outPrice := 8e-6
+		channels := NewChannelService(nil, nil, nil, nil)
+		channels.cache.Store(populateChannelCache([]Channel{{
+			ID:       9840,
+			Status:   StatusActive,
+			GroupIDs: []int64{groupID},
+			ModelPricing: []ChannelModelPricing{{
+				Platform:    PlatformOpenCodeGo,
+				Models:      []string{claudeModel},
+				BillingMode: BillingModeToken,
+				InputPrice:  &inPrice,
+				OutputPrice: &outPrice,
+			}},
+		}}, map[int64]string{groupID: PlatformOpenCodeGo}))
+
+		gw, repo := newV2OpenCodeGateway(t, group, channels)
+		account := &Account{ID: 9812, Platform: PlatformOpenCodeGo, Type: AccountTypeAPIKey}
+		apiKey := &APIKey{ID: 9822, GroupID: &groupID, Group: group}
+		err := gw.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{
+				RequestID:     "req-opencode-v2-explicit",
+				Model:         claudeModel,
+				UpstreamModel: claudeModel,
+				Usage:         OpenAIUsage{InputTokens: 1000, OutputTokens: 500},
+			},
+			APIKey:  apiKey,
+			User:    &User{ID: 9832},
+			Account: account,
+			ChannelUsageFields: ChannelUsageFields{
+				OriginalModel: claudeModel,
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, repo.lastLog)
+		require.NotNil(t, repo.lastLog.SalesPricingVersion)
+		require.Equal(t, string(SalesPricingVersionV2), *repo.lastLog.SalesPricingVersion)
+		wantTotal := 1000*inPrice + 500*outPrice
+		require.InDelta(t, wantTotal, repo.lastLog.TotalCost, 1e-12)
+		require.InDelta(t, wantTotal*1.5, repo.lastLog.ActualCost, 1e-12)
+	})
+}

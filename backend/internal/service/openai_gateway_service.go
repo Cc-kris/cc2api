@@ -9625,8 +9625,12 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			// must not replace a charge that was already admitted.
 			pricingResolver, pricingSettings = nil, nil
 		}
+		pricingCtx := ctx
+		if account != nil && (account.IsOpenCodeGo() || account.IsCNProvider()) {
+			pricingCtx = WithRejectBuiltinClaudeFallbackPricing(ctx)
+		}
 		pricingContext, pricingErr := ResolveLegacySalesPricingContext(
-			ctx,
+			pricingCtx,
 			pricingResolver,
 			s.billingService,
 			requestedModel,
@@ -9644,7 +9648,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			logger.L().With(zap.String("component", "service.openai_gateway"), zap.String("billing_model", billingModel)).Warn("usage.sales_pricing_snapshot_failed", zap.Error(pricingErr))
 		} else {
 			appliedCost, applyErr := ApplyConfiguredSalesPricing(
-				ctx, pricingSettings, pricingResolver, s.channelService, s.billingService,
+				pricingCtx, pricingSettings, pricingResolver, s.channelService, s.billingService,
 				apiKey.GroupID, requestedModel, usageLog, pricingContext, cost,
 				decimal.NewFromFloat(usageLog.RateMultiplier),
 			)
@@ -9999,7 +10003,7 @@ func (s *OpenAIGatewayService) filterCNProviderBillingModelCandidates(ctx contex
 			continue
 		}
 		if strings.Contains(strings.ToLower(trimmed), "claude") &&
-			s.resolveOpenAIChannelPricing(ctx, trimmed, apiKey) == nil {
+			!isExplicitCustomSalesPricing(s.resolveOpenAIChannelPricing(ctx, trimmed, apiKey)) {
 			continue
 		}
 		out = append(out, candidate)
@@ -10149,7 +10153,7 @@ func (s *OpenAIGatewayService) resolveOpenAIChannelPricing(ctx context.Context, 
 	}
 	gid := apiKey.Group.ID
 	resolved := s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: &gid})
-	if resolved.Source == PricingSourceChannel {
+	if resolved != nil && (resolved.Source == PricingSourceChannel || resolved.Source == PricingSourceMixed) {
 		return resolved
 	}
 	return nil

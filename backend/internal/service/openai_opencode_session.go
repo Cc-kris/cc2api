@@ -88,7 +88,7 @@ func applyOpenCodeSessionHeader(c *gin.Context, account *Account, targetURL stri
 }
 
 func shouldSendOpenCodeSessionHeader(account *Account, targetURL string) bool {
-	if account != nil && account.IsOpenCodeGoPlan() {
+	if account != nil && account.IsOpenCodeGo() {
 		return true
 	}
 	return isOfficialOpenCodeHost(targetURL)

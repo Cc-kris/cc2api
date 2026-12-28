@@ -148,6 +148,50 @@ func TestApplyOpenCodeSessionHeaderOpenCodeGoAlwaysSetsSession(t *testing.T) {
 	require.NotEmpty(t, headers.Get(openCodeSessionHeader))
 }
 
+func TestApplyOpenCodeSessionHeaderZenCustomRelay(t *testing.T) {
+	zenAccount := &Account{
+		ID:       5,
+		Platform: PlatformOpenCodeGo,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"account_mode": AccountModeZen,
+			"base_url":     "https://relay.example.com/zen/v1",
+		},
+	}
+	target := "https://relay.example.com/zen/v1/chat/completions"
+
+	// 1. Caller X-OpenCode-Session header is forwarded and trimmed on custom relay.
+	h1 := make(http.Header)
+	applyOpenCodeSessionHeader(newOpenCodeSessionTestContext(t, " zen-sess-1 "), zenAccount, target, h1)
+	require.Equal(t, "zen-sess-1", h1.Get(openCodeSessionHeader))
+
+	// 2. Body prompt_cache_key is forwarded on custom relay when header is absent.
+	h2 := make(http.Header)
+	applyOpenCodeSessionHeader(newOpenCodeSessionTestContext(t, ""), zenAccount, target, h2, []byte(`{"model":"glm-5.3","prompt_cache_key":"zen-body-sess"}`))
+	require.Equal(t, "zen-body-sess", h2.Get(openCodeSessionHeader))
+
+	// 3. Control-character session is rejected and Zen does not invent a random UUID (consistent with official Zen).
+	h3 := make(http.Header)
+	applyOpenCodeSessionHeader(newOpenCodeSessionTestContext(t, ""), zenAccount, target, h3, []byte("{\"prompt_cache_key\":\"bad\\nsess\"}"))
+	require.Empty(t, h3.Get(openCodeSessionHeader))
+
+	// 4. Missing session on Zen custom relay does not invent a random UUID.
+	h4 := make(http.Header)
+	applyOpenCodeSessionHeader(newOpenCodeSessionTestContext(t, ""), zenAccount, target, h4)
+	require.Empty(t, h4.Get(openCodeSessionHeader))
+
+	// 5. OAuth opencode_go account never sends X-OpenCode-Session.
+	oauthZen := &Account{
+		ID:          6,
+		Platform:    PlatformOpenCodeGo,
+		Type:        AccountTypeOAuth,
+		Credentials: map[string]any{"account_mode": AccountModeZen, "base_url": "https://relay.example.com/zen/v1"},
+	}
+	h5 := make(http.Header)
+	applyOpenCodeSessionHeader(newOpenCodeSessionTestContext(t, "zen-sess-1"), oauthZen, target, h5)
+	require.Empty(t, h5.Get(openCodeSessionHeader))
+}
+
 func TestApplyOpenCodeSessionHeaderMapsCallerSessionID(t *testing.T) {
 	account := &Account{Platform: PlatformOpenCodeGo, Type: AccountTypeAPIKey}
 	c := newOpenCodeSessionTestContext(t, "")

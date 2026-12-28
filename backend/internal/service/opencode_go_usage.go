@@ -1018,16 +1018,30 @@ func retryAfter(header http.Header, now time.Time) time.Duration {
 	if value == "" {
 		return 0
 	}
-	if seconds, err := strconv.Atoi(value); err == nil {
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
 		if seconds <= 0 {
 			return 0
 		}
+		const maxSeconds = int64(opencodeGoUsageMaxDelay / time.Second)
+		if seconds >= maxSeconds {
+			return opencodeGoUsageMaxDelay
+		}
 		return time.Duration(seconds) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) {
+		if strings.HasPrefix(value, "-") {
+			return 0
+		}
+		return opencodeGoUsageMaxDelay
 	}
 	if at, err := http.ParseTime(value); err == nil {
-		if delay := at.Sub(now); delay > 0 {
-			return delay
+		delay := at.Sub(now)
+		if delay <= 0 {
+			return 0
 		}
+		if delay > opencodeGoUsageMaxDelay {
+			return opencodeGoUsageMaxDelay
+		}
+		return delay
 	}
 	return 0
 }
