@@ -221,6 +221,66 @@ describe('MCP OAuth consent', () => {
     expect(authorize).not.toHaveBeenCalled()
   })
 
+  it('rejects initial mixed identity between Pinia store and localStorage before preview', async () => {
+    reactiveAuth.user = { id: 1, email: 'user1@example.com' }
+    reactiveAuth.token = 'token-user-1'
+    localStorage.setItem('auth_token', 'token-user-2')
+    const wrapper = render()
+    await flushPromises()
+    expect(previewAuthorization).not.toHaveBeenCalled()
+    expect(wrapper.get('[role="alert"]').text()).toBe('mcp.sessionChanged')
+    expect(wrapper.find('form').exists()).toBe(false)
+  })
+
+  it('invalidates consent when only Pinia token changes', async () => {
+    const wrapper = render()
+    await flushPromises()
+    reactiveAuth.token = 'token-refreshed-elsewhere'
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toBe('mcp.sessionChanged')
+    expect(wrapper.find('form').exists()).toBe(false)
+    expect(authorize).not.toHaveBeenCalled()
+  })
+
+  it('aborts in-flight preview immediately when identity changes before snapshot settles', async () => {
+    let resolvePreview!: (value: MCPConsent) => void
+    previewAuthorization.mockReturnValueOnce(new Promise<MCPConsent>(resolve => { resolvePreview = resolve }))
+    const wrapper = render()
+    const signal = previewAuthorization.mock.calls[0][1].signal as AbortSignal
+    reactiveAuth.token = 'token-user-2'
+    await flushPromises()
+    expect(signal.aborted).toBe(true)
+    expect(wrapper.get('[role="alert"]').text()).toBe('mcp.sessionChanged')
+    resolvePreview({ ...consent })
+    await flushPromises()
+    expect(wrapper.find('form').exists()).toBe(false)
+  })
+
+  it('does not let a stale authorization rejection clobber a newer route preview', async () => {
+    let rejectFirstAuthorize!: (error: unknown) => void
+    previewAuthorization
+      .mockResolvedValueOnce({ ...consent, client_name: 'App A' })
+      .mockResolvedValueOnce({ ...consent, client_id: 'client-2', client_name: 'App B' })
+    authorize.mockReturnValueOnce(new Promise((_, reject) => { rejectFirstAuthorize = reject }))
+
+    const wrapper = render()
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+
+    // Navigate to route B while authorize A is still pending
+    routeState.current.query = { ...request, client_id: 'client-2' }
+    routeState.current.fullPath = '/oauth/mcp/authorize?request=2'
+    await flushPromises()
+    expect(wrapper.get('[data-testid="client-name"]').text()).toBe('App B')
+
+    // Late rejection from A must not invalidate B or display sessionChanged
+    rejectFirstAuthorize({ reason: 'STEP_UP_REQUIRED' })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="client-name"]').text()).toBe('App B')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="step-up"]').exists()).toBe(false)
+  })
+
   it('aborts and rejects approval if account switches while waiting for TOTP step-up', async () => {
     reactiveAuth.isAdmin = true
     authorize.mockRejectedValueOnce({ reason: 'STEP_UP_REQUIRED' })

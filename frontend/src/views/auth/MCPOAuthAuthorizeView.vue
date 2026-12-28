@@ -102,8 +102,16 @@ const consent = ref<MCPConsent | null>(null)
 const scope = ref<MCPAccessScope>('user')
 const readOnly = ref(true)
 let snapshot: AuthorizationSnapshot | null = null
+let activeSubject: SubjectIdentity | null = null
 let activeController: AbortController | null = null
 let generation = 0
+
+class StaleConsentError extends Error {
+  constructor() {
+    super('stale consent request')
+    this.name = 'StaleConsentError'
+  }
+}
 
 const redirectOrigin = computed(() => {
   if (!consent.value) return ''
@@ -114,22 +122,41 @@ const redirectOrigin = computed(() => {
   }
 })
 
-function readCurrentSubject(): SubjectIdentity {
-  let subjectToken: string | null = null
+function readCurrentSubject(): SubjectIdentity | null {
+  const storeUserId = authStore.user?.id
+  const storeToken = authStore.token || null
+  let storageToken: string | null = null
+  let rawStorageUser: string | null = null
   try {
-    subjectToken = typeof window !== 'undefined' ? window.localStorage.getItem('auth_token') : null
+    if (typeof window !== 'undefined') {
+      storageToken = window.localStorage.getItem('auth_token')
+      rawStorageUser = window.localStorage.getItem('auth_user')
+    }
   } catch {
-    subjectToken = null
+    return null
+  }
+  if (storeUserId === undefined || storeUserId === null || !storeToken || !storageToken || storeToken !== storageToken) {
+    return null
+  }
+  if (rawStorageUser !== null) {
+    try {
+      const parsed = JSON.parse(rawStorageUser) as { id?: unknown } | null
+      if (!parsed || parsed.id !== storeUserId) {
+        return null
+      }
+    } catch {
+      return null
+    }
   }
   return {
-    subjectUserId: authStore.user?.id,
-    subjectToken
+    subjectUserId: storeUserId,
+    subjectToken: storageToken
   }
 }
 
 function isSubjectMatching(expected: SubjectIdentity): boolean {
   const current = readCurrentSubject()
-  return current.subjectUserId === expected.subjectUserId && current.subjectToken === expected.subjectToken
+  return current !== null && current.subjectUserId === expected.subjectUserId && current.subjectToken === expected.subjectToken
 }
 
 function cancelInFlight(): void {
@@ -144,6 +171,7 @@ function invalidateConsent(message = ''): void {
   cancelInFlight()
   stepUp.onCancel()
   snapshot = null
+  activeSubject = null
   consent.value = null
   loading.value = false
   submitting.value = false
@@ -277,9 +305,15 @@ async function loadConsent(): Promise<void> {
   submitError.value = ''
   consent.value = null
   snapshot = null
+  activeSubject = null
   scope.value = 'user'
   readOnly.value = true
   const requestSubject = readCurrentSubject()
+  if (!requestSubject) {
+    invalidateConsent(t('mcp.sessionChanged'))
+    return
+  }
+  activeSubject = requestSubject
   const controller = new AbortController()
   activeController = controller
   try {
@@ -295,6 +329,7 @@ async function loadConsent(): Promise<void> {
       authorization: Object.freeze({ ...request }),
       ...requestSubject
     })
+    activeSubject = null
     consent.value = result
   } catch (error) {
     if (current === generation) previewError.value = errorMessage(error, t('mcp.consentLoadFailed'))
@@ -324,10 +359,13 @@ async function decide(approved: boolean): Promise<void> {
   submitError.value = ''
   try {
     const action = async () => {
-      // A changed route, unmounted page, or switched account must not submit or retry a previous consent.
-      if (current !== generation || !isSubjectMatching(currentSnapshot)) {
+      // Stale generation must exit quietly without disturbing a newer route/preview.
+      if (current !== generation) {
+        throw new StaleConsentError()
+      }
+      if (!isSubjectMatching(currentSnapshot)) {
         invalidateConsent(t('mcp.sessionChanged'))
-        throw new Error(t('mcp.sessionChanged'))
+        throw new StaleConsentError()
       }
       cancelInFlight()
       const controller = new AbortController()
@@ -335,10 +373,12 @@ async function decide(approved: boolean): Promise<void> {
       try {
         return await mcpAPI.authorize(input, { signal: controller.signal })
       } catch (error) {
-        // Do not open a step-up prompt for a request that is no longer valid.
-        if (current !== generation || !isSubjectMatching(currentSnapshot)) {
+        if (current !== generation) {
+          throw new StaleConsentError()
+        }
+        if (!isSubjectMatching(currentSnapshot)) {
           invalidateConsent(t('mcp.sessionChanged'))
-          throw new Error(t('mcp.sessionChanged'))
+          throw new StaleConsentError()
         }
         throw error
       } finally {
@@ -346,14 +386,15 @@ async function decide(approved: boolean): Promise<void> {
       }
     }
     const result = approved && input.scope === 'admin' ? await stepUp.run(action) : await action()
-    if (current !== generation || !isSubjectMatching(currentSnapshot)) {
+    if (current !== generation) return
+    if (!isSubjectMatching(currentSnapshot)) {
       invalidateConsent(t('mcp.sessionChanged'))
       return
     }
     validateRedirectURL(result.redirect_url, expectedRedirect, expectedState, approved)
     window.location.assign(result.redirect_url)
   } catch (error) {
-    if (current !== generation) return
+    if (current !== generation || error instanceof StaleConsentError) return
     if (!isStepUpCancelled(error)) {
       submitError.value = isStepUpBlocked(error)
         ? t(stepUpBlockedMessageKey(error))
@@ -365,7 +406,8 @@ async function decide(approved: boolean): Promise<void> {
 
 function handleStorageEvent(event: StorageEvent): void {
   if (event.key !== 'auth_token' && event.key !== 'auth_user' && event.key !== null) return
-  if (snapshot && !isSubjectMatching(snapshot)) {
+  const tracked = snapshot ?? activeSubject
+  if (tracked && !isSubjectMatching(tracked)) {
     invalidateConsent(t('mcp.sessionChanged'))
     return
   }
@@ -378,7 +420,8 @@ watch(() => route.fullPath, loadConsent, { immediate: true })
 watch(
   () => [authStore.user?.id, authStore.token] as const,
   () => {
-    if (snapshot && !isSubjectMatching(snapshot)) {
+    const tracked = snapshot ?? activeSubject
+    if (tracked && !isSubjectMatching(tracked)) {
       invalidateConsent(t('mcp.sessionChanged'))
     }
   }
@@ -390,6 +433,7 @@ onBeforeUnmount(() => {
   generation++
   cancelInFlight()
   snapshot = null
+  activeSubject = null
   stepUp.onCancel()
   if (typeof window !== 'undefined') {
     window.removeEventListener('storage', handleStorageEvent)

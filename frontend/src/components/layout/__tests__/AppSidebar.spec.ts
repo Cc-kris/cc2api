@@ -9,6 +9,17 @@ import { defineComponent, h } from 'vue'
 import { useAppStore, useAuthStore } from '@/stores'
 import AppSidebar from '../AppSidebar.vue'
 
+const mockGetCurrentUser = vi.hoisted(() => vi.fn())
+vi.mock('@/api/auth', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/auth')>()
+  return {
+    ...actual,
+    authAPI: {
+      ...actual.authAPI,
+      getCurrentUser: (...args: unknown[]) => mockGetCurrentUser(...args)
+    }
+  }
+})
 vi.mock('vue-router', () => ({
   useRoute: () => ({ path: '/dashboard' }),
   useRouter: () => ({ push: vi.fn() })
@@ -139,7 +150,7 @@ describe('AppSidebar MCP navigation', () => {
     expect(componentSource).toContain("if (flagMCP()) {\n      filtered.push({ path: '/settings/mcp', label: t('mcp.title'), icon: MCPIcon })")
   })
 
-  function mountSidebar(options: { mcpEnabled: boolean; role: 'user' | 'admin'; runMode: 'standard' | 'simple' }) {
+  async function mountSidebar(options: { mcpEnabled: boolean; role: 'user' | 'admin'; runMode: 'standard' | 'simple' }) {
     Object.defineProperty(window, 'matchMedia', {
       configurable: true,
       writable: true,
@@ -160,9 +171,12 @@ describe('AppSidebar MCP navigation', () => {
     appStore.cachedPublicSettings = { mcp_enabled: options.mcpEnabled } as any
     appStore.publicSettingsLoaded = true
     const authStore = useAuthStore()
+    mockGetCurrentUser.mockResolvedValueOnce({
+      data: { id: 1, email: 'test@example.com', role: options.role, run_mode: options.runMode }
+    })
     authStore.token = 'tok'
-    authStore.user = { id: 1, email: 'test@example.com', role: options.role } as any
-    authStore.runMode = options.runMode
+    await authStore.refreshUser()
+    expect(authStore.isSimpleMode).toBe(options.runMode === 'simple')
 
     const RouterLinkStub = defineComponent({
       props: ['to'],
@@ -193,8 +207,8 @@ describe('AppSidebar MCP navigation', () => {
     ['admin standard enabled', { mcpEnabled: true, role: 'admin' as const, runMode: 'standard' as const }, true],
     ['admin simple disabled', { mcpEnabled: false, role: 'admin' as const, runMode: 'simple' as const }, false],
     ['admin simple enabled', { mcpEnabled: true, role: 'admin' as const, runMode: 'simple' as const }, true],
-  ])('mounted sidebar gating: %s', (_label, opts, visible) => {
-    const wrapper = mountSidebar(opts)
+  ])('mounted sidebar gating: %s', async (_label, opts, visible) => {
+    const wrapper = await mountSidebar(opts)
     expect(wrapper.find('a[href="/settings/mcp"]').exists()).toBe(visible)
     wrapper.unmount()
   })
