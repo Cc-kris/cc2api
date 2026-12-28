@@ -116,3 +116,12 @@ describe('AppSidebar V10 navigation polish (R35)', () => {
     expect(componentSource).toContain('expandActiveGroups()')
   })
 })
+
+describe('AppSidebar MCP navigation', () => {
+  it('shows the MCP entry with the official logo only when mcp_enabled is on', () => {
+    expect(componentSource).toContain('const flagMCP = makeSidebarFlag(FeatureFlags.mcp)')
+    expect(componentSource).toContain("h(Icon, { name: 'mcp' })")
+    expect(componentSource).toContain("{ path: '/settings/mcp', label: t('mcp.title'), icon: MCPIcon, featureFlag: flagMCP }")
+    expect(componentSource).toContain("if (flagMCP()) {\n      filtered.push({ path: '/settings/mcp', label: t('mcp.title'), icon: MCPIcon })")
+  })
+})

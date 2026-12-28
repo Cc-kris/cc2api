@@ -199,6 +199,10 @@ describe('AuditLogView', () => {
     await flushPromises()
     expect(mockList).toHaveBeenLastCalledWith(expect.objectContaining({ auth_method: 'admin_api_key' }))
 
+    await selects[1].setValue('mcp_oauth')
+    await flushPromises()
+    expect(mockList).toHaveBeenLastCalledWith(expect.objectContaining({ auth_method: 'mcp_oauth' }))
+
     await selects[2].setValue('false')
     await flushPromises()
     expect(mockList).toHaveBeenLastCalledWith(expect.objectContaining({ success: 'false' }))

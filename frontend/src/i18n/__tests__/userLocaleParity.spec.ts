@@ -31,7 +31,8 @@ const USER_SCOPES = [
   'customPage',
   'announcements',
   'userSubscriptions',
-  'payment'
+  'payment',
+  'mcp'
 ] as const
 
 function flattenMessages(value: unknown, prefix = ''): Record<string, string> {
