@@ -9879,12 +9879,12 @@ func isForcedUsageBillingRequestID(requestID string) bool {
 func StableGrokAudioBillingRequestID(upstreamRequestID string) string {
 	upstreamRequestID = strings.TrimSpace(upstreamRequestID)
 	if strings.HasPrefix(upstreamRequestID, "grok_audio:") {
-		return upstreamRequestID
+		return NormalizeUsageLogRequestID(upstreamRequestID, MaxUsageLogRequestIDRunes)
 	}
 	if upstreamRequestID == "" {
 		upstreamRequestID = generateRequestID()
 	}
-	return "grok_audio:" + upstreamRequestID
+	return NormalizeUsageLogRequestID("grok_audio:"+upstreamRequestID, MaxUsageLogRequestIDRunes)
 }
 
 // StableGrokRealtimeBillingRequestID is the durable usage_logs / dedup key for
@@ -9892,35 +9892,35 @@ func StableGrokAudioBillingRequestID(upstreamRequestID string) string {
 func StableGrokRealtimeBillingRequestID(sessionID string) string {
 	sessionID = strings.TrimSpace(sessionID)
 	if strings.HasPrefix(sessionID, "grok_realtime:") {
-		return sessionID
+		return NormalizeUsageLogRequestID(sessionID, MaxUsageLogRequestIDRunes)
 	}
 	if sessionID == "" {
 		sessionID = generateRequestID()
 	}
-	return "grok_realtime:" + sessionID
+	return NormalizeUsageLogRequestID("grok_realtime:"+sessionID, MaxUsageLogRequestIDRunes)
 }
 
 func resolveUsageBillingRequestID(ctx context.Context, upstreamRequestID string) string {
 	// V06-T33 AC95/R07/R15/R17：forced 事件 ID 优先于 client/local context，
 	// 否则两个携带相同 client ID 的独立调用会被 usage_logs 的唯一键合并扣款。
 	if requestID := strings.TrimSpace(upstreamRequestID); isForcedUsageBillingRequestID(requestID) {
-		return requestID
+		return NormalizeUsageLogRequestID(requestID, MaxUsageLogRequestIDRunes)
 	}
 	if ctx != nil {
 		if forcedID, _ := ctx.Value(ctxkey.ForcedBillingRequestID).(string); isForcedUsageBillingRequestID(forcedID) {
-			return strings.TrimSpace(forcedID)
+			return NormalizeUsageLogRequestID(forcedID, MaxUsageLogRequestIDRunes)
 		}
 		if clientRequestID, _ := ctx.Value(ctxkey.ClientRequestID).(string); strings.TrimSpace(clientRequestID) != "" {
-			return "client:" + strings.TrimSpace(clientRequestID)
+			return NormalizeUsageLogRequestID("client:"+strings.TrimSpace(clientRequestID), MaxUsageLogRequestIDRunes)
 		}
 		if requestID, _ := ctx.Value(ctxkey.RequestID).(string); strings.TrimSpace(requestID) != "" {
-			return "local:" + strings.TrimSpace(requestID)
+			return NormalizeUsageLogRequestID("local:"+strings.TrimSpace(requestID), MaxUsageLogRequestIDRunes)
 		}
 	}
 	if requestID := strings.TrimSpace(upstreamRequestID); requestID != "" {
-		return requestID
+		return NormalizeUsageLogRequestID(requestID, MaxUsageLogRequestIDRunes)
 	}
-	return "generated:" + generateRequestID()
+	return NormalizeUsageLogRequestID("generated:"+generateRequestID(), MaxUsageLogRequestIDRunes)
 }
 
 func resolveUsageBillingPayloadFingerprint(ctx context.Context, requestPayloadHash string) string {

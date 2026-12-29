@@ -24,7 +24,7 @@ func NewUsageBillingRepository(_ *dbent.Client, sqlDB *sql.DB) service.UsageBill
 
 // HasApplied 只读检查 (request_id, api_key_id) 是否已在 usage_billing_dedup 或其归档表中落账。
 func (r *usageBillingRepository) HasApplied(ctx context.Context, requestID string, apiKeyID int64) (bool, error) {
-	requestID = strings.TrimSpace(requestID)
+	requestID = normalizeUsageLogRequestID(requestID, usageLogRequestIDMaxRunes)
 	if requestID == "" {
 		return false, service.ErrUsageBillingRequestIDRequired
 	}
@@ -82,7 +82,7 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 	}
 
 	// P1-R5-01: 持锁后同事务查重；若前置主扣费已落账则原子跳过，杜绝 TOCTOU 双扣。
-	if skipReqID := strings.TrimSpace(cmd.SkipIfAppliedRequestID); skipReqID != "" {
+	if skipReqID := normalizeUsageLogRequestID(cmd.SkipIfAppliedRequestID, usageLogRequestIDMaxRunes); skipReqID != "" {
 		alreadyApplied, err := hasAppliedUsageBillingQuery(ctx, tx, skipReqID, cmd.APIKeyID)
 		if err != nil {
 			return nil, err

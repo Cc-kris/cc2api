@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -182,4 +183,233 @@ func TestPrepareUsageLogInsert_AuditArgWiring(t *testing.T) {
 	}
 	require.Equal(t, false, absent.args[base+5], "absent native_compaction_v2 must default to false")
 	require.Equal(t, false, absent.args[base+6], "absent long_context_billing_applied must default to false")
+}
+
+func TestNormalizeUsageLogRequestID(t *testing.T) {
+	t.Parallel()
+
+	t.Run("normal and exact-width IDs pass through verbatim after trim", func(t *testing.T) {
+		require.Equal(t, "", normalizeUsageLogRequestID("   \t\n ", 64))
+		require.Equal(t, "req-123", normalizeUsageLogRequestID("  req-123  ", 64))
+
+		exactASCII := strings.Repeat("a", 64)
+		require.Equal(t, exactASCII, normalizeUsageLogRequestID(exactASCII, 64))
+		require.Equal(t, exactASCII, normalizeUsageLogRequestID("  "+exactASCII+"  ", 64))
+
+		exactUTF8 := strings.Repeat("中", 64)
+		require.Equal(t, exactUTF8, normalizeUsageLogRequestID(exactUTF8, 64))
+	})
+
+	t.Run("overlong ASCII IDs are deterministically bounded without prefix collision", func(t *testing.T) {
+		sharedPrefix := strings.Repeat("magpie-upstream-request-", 3) // 72 chars (> 50-char shared prefix)
+		id1 := sharedPrefix + "suffix-alpha-001"
+		id2 := sharedPrefix + "suffix-alpha-002"
+
+		got1 := normalizeUsageLogRequestID(id1, 64)
+		got1Again := normalizeUsageLogRequestID("  "+id1+"\n", 64)
+		got2 := normalizeUsageLogRequestID(id2, 64)
+
+		require.Equal(t, 64, utf8.RuneCountInString(got1))
+		require.Equal(t, 64, utf8.RuneCountInString(got2))
+		require.Equal(t, got1, got1Again, "normalization must be deterministic across retries and whitespace")
+		require.Equal(t, got1, normalizeUsageLogRequestID(got1, 64), "normalization must be idempotent")
+		require.NotEqual(t, got1, got2, "distinct long IDs sharing a >50-char prefix must not collide")
+		require.True(t, strings.HasPrefix(got1, sharedPrefix[:47]+":"))
+		require.Len(t, strings.Split(got1, ":")[1], 16)
+	})
+
+	t.Run("overlong multi-byte UTF-8 IDs respect rune boundary and avoid collision", func(t *testing.T) {
+		sharedPrefix := strings.Repeat("请求标识", 13) // 52 runes (> 50-rune shared prefix)
+		id1 := sharedPrefix + "尾部序号一二三四五六七八九十零一二"
+		id2 := sharedPrefix + "尾部序号一二三四五六七八九十零二三"
+
+		got1 := normalizeUsageLogRequestID(id1, 64)
+		got2 := normalizeUsageLogRequestID(id2, 64)
+
+		require.True(t, utf8.ValidString(got1))
+		require.True(t, utf8.ValidString(got2))
+		require.Equal(t, 64, utf8.RuneCountInString(got1))
+		require.Equal(t, 64, utf8.RuneCountInString(got2))
+		require.NotEqual(t, got1, got2)
+		require.Equal(t, got1, normalizeUsageLogRequestID(id1, 64))
+		require.Equal(t, got1, normalizeUsageLogRequestID(got1, 64))
+	})
+
+	t.Run("upstream_request_id and upstream_billing_request_id widths", func(t *testing.T) {
+		longUpstream := strings.Repeat("up-", 60) // 180 runes > 128
+		gotUpstream := normalizeUsageLogRequestID(longUpstream, usageLogUpstreamRequestIDMaxRunes)
+		require.Equal(t, 128, utf8.RuneCountInString(gotUpstream))
+		require.Equal(t, gotUpstream, normalizeUsageLogRequestID(longUpstream, usageLogUpstreamRequestIDMaxRunes))
+
+		longBilling := strings.Repeat("bill-", 55) // 275 runes > 200
+		gotBilling := normalizeUsageLogRequestID(longBilling, usageUpstreamAttemptBillingRequestIDMaxRunes)
+		require.Equal(t, 200, utf8.RuneCountInString(gotBilling))
+		require.Equal(t, gotBilling, normalizeUsageLogRequestID(longBilling, usageUpstreamAttemptBillingRequestIDMaxRunes))
+	})
+}
+
+func TestUsageLogPrepareAndInsert_BoundsOverlongRequestIDsAcrossPaths(t *testing.T) {
+	t.Parallel()
+
+	rawReqID := "client:" + strings.Repeat("magpie-trace-id-", 6) + "tail-1" // > 64 runes
+	rawUpstreamReqID := "magpie-x-req-" + strings.Repeat("u", 160)           // > 128 runes
+	rawBillingReqID := "magpie-bill-" + strings.Repeat("b", 220)             // > 200 runes
+
+	wantReqID := normalizeUsageLogRequestID(rawReqID, usageLogRequestIDMaxRunes)
+	wantUpstreamReqID := normalizeUsageLogRequestID(rawUpstreamReqID, usageLogUpstreamRequestIDMaxRunes)
+	wantBillingReqID := normalizeUsageLogRequestID(rawBillingReqID, usageUpstreamAttemptBillingRequestIDMaxRunes)
+
+	require.Equal(t, 64, utf8.RuneCountInString(wantReqID))
+	require.Equal(t, 128, utf8.RuneCountInString(wantUpstreamReqID))
+	require.Equal(t, 200, utf8.RuneCountInString(wantBillingReqID))
+
+	t.Run("prepareUsageLogInsert bounds request_id and upstream_request_id", func(t *testing.T) {
+		up := rawUpstreamReqID
+		log := &service.UsageLog{
+			UserID:    1,
+			APIKeyID:  2,
+			AccountID: 3,
+			RequestID: rawReqID,
+			Model:     "gpt-5",
+			UsageAuditFields: service.UsageAuditFields{
+				UpstreamRequestID: &up,
+			},
+			CreatedAt: time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC),
+		}
+
+		prepared := prepareUsageLogInsert(log)
+		require.Equal(t, wantReqID, log.RequestID)
+		require.Equal(t, wantReqID, prepared.requestID)
+		require.Equal(t, wantReqID, prepared.args[3])
+
+		require.NotNil(t, log.UpstreamRequestID)
+		require.Equal(t, wantUpstreamReqID, *log.UpstreamRequestID)
+		upArg, ok := prepared.args[len(prepared.args)-3].(sql.NullString)
+		require.True(t, ok)
+		require.True(t, upArg.Valid)
+		require.Equal(t, wantUpstreamReqID, upArg.String)
+
+		// Batch & best-effort insert queries carry the exact normalized IDs.
+		batchKey := usageLogBatchKey(prepared.requestID, log.APIKeyID)
+		_, batchArgs := buildUsageLogBatchInsertQuery([]string{batchKey}, map[string]usageLogInsertPrepared{batchKey: prepared})
+		require.Equal(t, wantReqID, batchArgs[4]) // +1 for input_idx at index 0
+		_, bestEffortArgs := buildUsageLogBestEffortInsertQuery([]usageLogInsertPrepared{prepared})
+		require.Equal(t, wantReqID, bestEffortArgs[3])
+	})
+
+	t.Run("createWithAttempts writes identical normalized request_id to usage_logs and usage_upstream_attempts", func(t *testing.T) {
+		up := rawUpstreamReqID
+		createdAt := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+		log := &service.UsageLog{
+			UserID:    10,
+			APIKeyID:  20,
+			AccountID: 30,
+			RequestID: rawReqID,
+			Model:     "claude-sonnet-4",
+			UsageAuditFields: service.UsageAuditFields{
+				UpstreamRequestID: &up,
+			},
+			InputTokens:  100,
+			OutputTokens: 50,
+			CreatedAt:    createdAt,
+			UpstreamAttempts: []service.UsageUpstreamAttempt{
+				{
+					AttemptNo:                1,
+					RequestID:                "", // empty attempt ID inherits normalized log.RequestID
+					AccountID:                30,
+					UpstreamModel:            "claude-sonnet-4",
+					InputTokens:              100,
+					UpstreamBillingRequestID: rawBillingReqID,
+					CompletedAt:              createdAt,
+					CreatedAt:                createdAt,
+				},
+				{
+					AttemptNo:                2,
+					RequestID:                rawReqID, // pre-populated raw overlong ID (e.g. from EnsureFinalUsageUpstreamAttempt)
+					AccountID:                31,
+					UpstreamModel:            "claude-sonnet-4",
+					InputTokens:              100,
+					OutputTokens:             50,
+					UpstreamBillingRequestID: rawBillingReqID,
+					CompletedAt:              createdAt,
+					CreatedAt:                createdAt,
+				},
+			},
+		}
+
+		// Compute expected prepared args on a clone first.
+		clone := *log
+		cloneUp := rawUpstreamReqID
+		clone.UpstreamRequestID = &cloneUp
+		clone.UpstreamAttempts = nil
+		expectedPrepared := prepareUsageLogInsert(&clone)
+		expectedUsageArgs := anySliceToDriverValues(expectedPrepared.args)
+
+		var captured []string
+		db, mock := newUsageLogSQLCapturingMock(t, &captured)
+		repo := &usageLogRepository{sql: db}
+
+		mock.ExpectQuery("INSERT INTO usage_logs").
+			WithArgs(expectedUsageArgs...).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(99), createdAt))
+
+		for idx := 0; idx < 2; idx++ {
+			attempt := log.UpstreamAttempts[idx]
+			mock.ExpectExec("INSERT INTO usage_upstream_attempts").
+				WithArgs(
+					int64(99), wantReqID, attempt.AttemptNo, attempt.AccountID, attempt.ChannelID,
+					attempt.UpstreamModel, attempt.ServiceTier, attempt.InputTokens, attempt.OutputTokens,
+					attempt.CacheReadTokens, attempt.CacheCreationTokens, attempt.CacheCreation5mTokens, attempt.CacheCreation1hTokens,
+					attempt.RequestCount, attempt.ImageCount, attempt.VideoSeconds, attempt.UpstreamCostMultiplier,
+					attempt.UpstreamMultiplierChangeID, sql.NullString{},
+					attempt.UpstreamMultiplierEffectiveAt, attempt.AccountFinanceProfileID,
+					attempt.Billable, attempt.BillingObservedAt, attempt.UpstreamActualCharge, attempt.UpstreamActualChargeUSD,
+					attempt.UpstreamStandardCharge, sql.NullString{}, sql.NullString{},
+					sql.NullString{String: wantBillingReqID, Valid: true}, []byte("null"), createdAt, createdAt,
+				).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+		}
+
+		inserted, err := repo.createWithAttempts(context.Background(), db, log)
+		require.NoError(t, err)
+		require.True(t, inserted)
+		require.Equal(t, wantReqID, log.RequestID)
+		require.Equal(t, wantReqID, log.UpstreamAttempts[0].RequestID)
+		require.Equal(t, wantReqID, log.UpstreamAttempts[1].RequestID)
+		require.Equal(t, wantBillingReqID, log.UpstreamAttempts[0].UpstreamBillingRequestID)
+		require.Equal(t, wantBillingReqID, log.UpstreamAttempts[1].UpstreamBillingRequestID)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("createSingle conflict fallback selects by normalized request_id", func(t *testing.T) {
+		createdAt := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+		log := &service.UsageLog{
+			UserID:    10,
+			APIKeyID:  20,
+			AccountID: 30,
+			RequestID: rawReqID,
+			Model:     "gpt-5",
+			CreatedAt: createdAt,
+		}
+		clone := *log
+		expectedUsageArgs := anySliceToDriverValues(prepareUsageLogInsert(&clone).args)
+
+		var captured []string
+		db, mock := newUsageLogSQLCapturingMock(t, &captured)
+		repo := &usageLogRepository{sql: db}
+
+		mock.ExpectQuery("INSERT INTO usage_logs").
+			WithArgs(expectedUsageArgs...).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery("SELECT id, created_at FROM usage_logs WHERE request_id = \\$1 AND api_key_id = \\$2").
+			WithArgs(wantReqID, int64(20)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(77), createdAt))
+
+		inserted, err := repo.createSingle(context.Background(), db, log)
+		require.NoError(t, err)
+		require.False(t, inserted)
+		require.Equal(t, int64(77), log.ID)
+		require.Equal(t, wantReqID, log.RequestID)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }

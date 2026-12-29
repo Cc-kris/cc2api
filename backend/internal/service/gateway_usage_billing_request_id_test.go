@@ -4,7 +4,9 @@ package service
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/stretchr/testify/require"
@@ -62,4 +64,35 @@ func TestIsForcedUsageBillingRequestID(t *testing.T) {
 	for _, id := range []string{"", "resp_abc", "client:abc", "local:abc", "x_search:abc"} {
 		require.False(t, isForcedUsageBillingRequestID(id), id)
 	}
+}
+
+func TestResolveUsageBillingRequestID_BoundsOverlongIDsDeterministically(t *testing.T) {
+	t.Parallel()
+
+	sharedPrefix := strings.Repeat("magpie-upstream-req-", 3) // 60 chars
+	raw1 := sharedPrefix + "0001-extra"
+	raw2 := sharedPrefix + "0002-extra"
+
+	got1 := resolveUsageBillingRequestID(context.Background(), raw1)
+	got2 := resolveUsageBillingRequestID(context.Background(), raw2)
+	require.Equal(t, MaxUsageLogRequestIDRunes, utf8.RuneCountInString(got1))
+	require.Equal(t, MaxUsageLogRequestIDRunes, utf8.RuneCountInString(got2))
+	require.NotEqual(t, got1, got2)
+	require.Equal(t, got1, resolveUsageBillingRequestID(context.Background(), raw1))
+
+	// UsageBillingCommand.Normalize must produce the exact same bounded ID so
+	// usage_billing_dedup.request_id matches usage_logs.request_id.
+	cmd := &UsageBillingCommand{
+		RequestID:              raw1,
+		SkipIfAppliedRequestID: raw2,
+	}
+	cmd.Normalize()
+	require.Equal(t, got1, cmd.RequestID)
+	require.Equal(t, got2, cmd.SkipIfAppliedRequestID)
+
+	// Forced grok_audio prefix survives bounding intact.
+	audioID := StableGrokAudioBillingRequestID(raw1)
+	require.Equal(t, MaxUsageLogRequestIDRunes, utf8.RuneCountInString(audioID))
+	require.True(t, isForcedUsageBillingRequestID(audioID))
+	require.Equal(t, audioID, resolveUsageBillingRequestID(context.Background(), audioID))
 }

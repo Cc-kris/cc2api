@@ -9,9 +9,36 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/shopspring/decimal"
 )
+
+// MaxUsageLogRequestIDRunes aligns with usage_logs.request_id and
+// usage_upstream_attempts.request_id VARCHAR(64).
+const MaxUsageLogRequestIDRunes = 64
+
+// NormalizeUsageLogRequestID trims whitespace and deterministically bounds
+// request IDs exceeding maxRunes to <= maxRunes using a collision-resistant
+// SHA-256 suffix ("<prefix>:<16-hex>"). Values already within maxRunes are
+// returned unchanged after trimming.
+func NormalizeUsageLogRequestID(raw string, maxRunes int) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	sum := sha256.Sum256([]byte(s))
+	h := hex.EncodeToString(sum[:8])
+	if maxRunes <= len(h) {
+		return h[:maxRunes]
+	}
+	prefixRunes := maxRunes - 1 - len(h)
+	if prefixRunes <= 0 {
+		return h
+	}
+	runes := []rune(s)
+	return string(runes[:prefixRunes]) + ":" + h
+}
 
 var ErrUsageBillingRequestIDRequired = errors.New("usage billing request_id is required")
 var ErrUsageBillingRequestConflict = errors.New("usage billing request fingerprint conflict")
@@ -65,7 +92,10 @@ func (c *UsageBillingCommand) Normalize() {
 	if c == nil {
 		return
 	}
-	c.RequestID = strings.TrimSpace(c.RequestID)
+	c.RequestID = NormalizeUsageLogRequestID(c.RequestID, MaxUsageLogRequestIDRunes)
+	if c.SkipIfAppliedRequestID != "" {
+		c.SkipIfAppliedRequestID = NormalizeUsageLogRequestID(c.SkipIfAppliedRequestID, MaxUsageLogRequestIDRunes)
+	}
 	if strings.TrimSpace(c.RequestFingerprint) == "" {
 		c.RequestFingerprint = buildUsageBillingFingerprint(c)
 	}
