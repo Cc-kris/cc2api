@@ -38,6 +38,7 @@ const (
 
 var (
 	errOpenAIWSConnClosed               = errors.New("openai ws connection closed")
+	errOpenAIWSPoolClosed               = fmt.Errorf("openai ws connection pool closed: %w", errOpenAIWSConnClosed)
 	errOpenAIWSConnQueueFull            = errors.New("openai ws connection queue full")
 	errOpenAIWSPreferredConnUnavailable = errors.New("openai ws preferred connection unavailable")
 	errOpenAIWSPoolChanged              = errors.New("openai ws account pool changed")
@@ -254,9 +255,19 @@ func (l *openAIWSConnLease) Release() {
 	if !l.released.CompareAndSwap(false, true) {
 		return
 	}
+	if l.pool != nil && l.pool.isClosed() {
+		l.conn.release()
+		l.pool.evictConn(l.accountID, l.conn.id)
+		l.conn.close()
+		return
+	}
 	l.conn.release()
 	if l.pool != nil {
 		l.pool.notifyAccountPoolChanged(l.accountID)
+		if l.pool.isClosed() {
+			l.pool.evictConn(l.accountID, l.conn.id)
+			l.conn.close()
+		}
 	}
 }
 
@@ -282,6 +293,9 @@ type openAIWSConn struct {
 	// readerLoopResults 非 nil 表示池为该连接常驻了读循环：coder/websocket 只在
 	// 阻塞读期间应答上游 ping，空闲连接没有读循环会被上游按保活超时关闭。
 	readerLoopResults    chan []byte
+	readerLoopCtx        context.Context
+	readerLoopCancel     context.CancelFunc
+	readerLoopDone       chan struct{}
 	readerLoopErrMu      sync.Mutex
 	readerLoopErr        error
 	readerLoopPeerClosed atomic.Bool
@@ -310,6 +324,8 @@ func newOpenAIWSConn(id string, _ int64, ws openAIWSClientConn, handshakeHeaders
 	conn.lastUsedNano.Store(now.UnixNano())
 	if capable, ok := ws.(openAIWSReaderLoopCapable); ok && capable.RequiresReaderLoop() {
 		conn.readerLoopResults = make(chan []byte, 1)
+		conn.readerLoopCtx, conn.readerLoopCancel = context.WithCancel(context.Background())
+		conn.readerLoopDone = make(chan struct{})
 		go conn.runReaderLoop()
 	}
 	return conn
@@ -317,8 +333,15 @@ func newOpenAIWSConn(id string, _ int64, ws openAIWSClientConn, handshakeHeaders
 
 func (c *openAIWSConn) runReaderLoop() {
 	defer close(c.readerLoopResults)
+	if c.readerLoopDone != nil {
+		defer close(c.readerLoopDone)
+	}
+	readCtx := c.readerLoopCtx
+	if readCtx == nil {
+		readCtx = context.Background()
+	}
 	for {
-		payload, err := c.ws.ReadMessage(context.Background())
+		payload, err := c.ws.ReadMessage(readCtx)
 		if err != nil {
 			c.readerLoopErrMu.Lock()
 			c.readerLoopErr = err
@@ -535,10 +558,18 @@ func (c *openAIWSConn) closeWith(force bool) {
 		close(c.closedCh)
 		if c.ws != nil {
 			if forceCloser, ok := c.ws.(openAIWSForceCloser); ok && force {
+				if c.readerLoopCancel != nil {
+					c.readerLoopCancel()
+				}
 				_ = forceCloser.CloseNow()
 			} else {
 				_ = c.ws.Close()
+				if c.readerLoopCancel != nil {
+					c.readerLoopCancel()
+				}
 			}
+		} else if c.readerLoopCancel != nil {
+			c.readerLoopCancel()
 		}
 		select {
 		case c.leaseCh <- struct{}{}:
@@ -840,6 +871,11 @@ type openAIWSConnPool struct {
 
 	metrics openAIWSPoolMetrics
 
+	lifecycleMu  sync.RWMutex
+	closed       atomic.Bool
+	poolCtx      context.Context
+	poolCancel   context.CancelFunc
+	prewarmWg    sync.WaitGroup
 	workerStopCh chan struct{}
 	workerWg     sync.WaitGroup
 	closeOnce    sync.Once
@@ -856,13 +892,35 @@ func newOpenAIWSConnPoolWithHTTPClient(cfg *config.Config, client *http.Client) 
 	} else {
 		dialer = newOpenAIWSClientDialerWithHTTPClient(client)
 	}
+	poolCtx, poolCancel := context.WithCancel(context.Background())
 	pool := &openAIWSConnPool{
 		cfg:          cfg,
 		clientDialer: dialer,
+		poolCtx:      poolCtx,
+		poolCancel:   poolCancel,
 		workerStopCh: make(chan struct{}),
 	}
 	pool.startBackgroundWorkers()
 	return pool
+}
+
+func (p *openAIWSConnPool) isClosed() bool {
+	return p != nil && p.closed.Load()
+}
+
+func (p *openAIWSConnPool) ensurePoolContext() context.Context {
+	if p == nil {
+		return context.Background()
+	}
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+	if p.poolCtx == nil {
+		p.poolCtx, p.poolCancel = context.WithCancel(context.Background())
+		if p.closed.Load() {
+			p.poolCancel()
+		}
+	}
+	return p.poolCtx
 }
 
 func (p *openAIWSConnPool) SnapshotMetrics() OpenAIWSPoolMetricsSnapshot {
@@ -899,31 +957,67 @@ func (p *openAIWSConnPool) setClientDialerForTest(dialer openAIWSClientDialer) {
 	p.clientDialer = dialer
 }
 
-// Close 停止后台 worker 并关闭所有空闲连接，应在优雅关闭时调用。
+// Close 停止后台 worker、取消并等待在途 prewarm，分离所有连接池状态并在锁外关闭所有空闲连接；
+// 仍在借用中的连接在后续 Release 时由池立即关闭，不再归还到已停止的池。
 func (p *openAIWSConnPool) Close() {
 	if p == nil {
 		return
 	}
 	p.closeOnce.Do(func() {
+		p.lifecycleMu.Lock()
+		p.closed.Store(true)
+		if p.poolCancel != nil {
+			p.poolCancel()
+		}
+		p.lifecycleMu.Unlock()
+
 		if p.workerStopCh != nil {
 			close(p.workerStopCh)
 		}
-		p.workerWg.Wait()
-		// 遍历所有账户池，关闭全部空闲连接。
-		p.accounts.Range(func(key, value any) bool {
+		// 先唤醒所有排队等待者，避免 worker/caller 阻塞。
+		p.accounts.Range(func(_ any, value any) bool {
 			ap, ok := value.(*openAIWSAccountPool)
 			if !ok || ap == nil {
 				return true
 			}
 			ap.mu.Lock()
-			for _, conn := range ap.conns {
-				if conn != nil && !conn.isLeased() {
-					conn.close()
-				}
-			}
+			ap.generation++
+			ap.lastAcquire = nil
+			ap.signalChangedLocked()
 			ap.mu.Unlock()
 			return true
 		})
+
+		p.workerWg.Wait()
+		p.prewarmWg.Wait()
+
+		// 遍历所有账户池，在锁内分离全部连接，锁外关闭所有空闲连接。
+		var toClose []*openAIWSConn
+		p.accounts.Range(func(_ any, value any) bool {
+			ap, ok := value.(*openAIWSAccountPool)
+			if !ok || ap == nil {
+				return true
+			}
+			ap.mu.Lock()
+			ap.generation++
+			ap.lastAcquire = nil
+			for id, conn := range ap.conns {
+				delete(ap.conns, id)
+				delete(ap.pinnedConns, id)
+				if conn != nil && !conn.isLeased() {
+					toClose = append(toClose, conn)
+				}
+			}
+			ap.signalChangedLocked()
+			ap.mu.Unlock()
+			return true
+		})
+		closeOpenAIWSConns(toClose)
+		for _, conn := range toClose {
+			if conn != nil && conn.readerLoopDone != nil {
+				<-conn.readerLoopDone
+			}
+		}
 	})
 }
 
@@ -1104,14 +1198,27 @@ func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireReque
 	if p != nil {
 		p.metrics.acquireTotal.Add(1)
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p.isClosed() {
+		return nil, errOpenAIWSPoolClosed
+	}
 	queueWait := &openAIWSAcquireQueueWait{}
 	lease, err := p.acquire(ctx, cloneOpenAIWSAcquireRequest(req), 0, queueWait)
-	if lease != nil && queueWait.rewoken {
-		// 广播重选经 tryAcquire 拿令牌，不像排队分支那样在取得令牌后检查取消，
-		// 这里补上复查：上下文已取消就归还令牌并按取消返回。
+	if lease != nil {
+		// 统一复查上下文取消与池关闭状态：无论来自立即复用、新建拨号还是排队唤醒，
+		// 已取消的请求绝不返回有效租约。
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			lease.Release()
 			return nil, ctxErr
+		}
+		if p.isClosed() {
+			lease.Release()
+			return nil, errOpenAIWSPoolClosed
 		}
 	}
 	if lease != nil && queueWait.total > 0 {
@@ -1130,6 +1237,9 @@ func (p *openAIWSConnPool) acquire(ctx context.Context, req openAIWSAcquireReque
 	if p == nil || req.Account == nil || req.Account.ID <= 0 {
 		return nil, errors.New("invalid ws acquire request")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if stringsTrim(req.WSURL) == "" {
 		return nil, errors.New("ws url is empty")
 	}
@@ -1138,6 +1248,12 @@ func (p *openAIWSConnPool) acquire(ctx context.Context, req openAIWSAcquireReque
 	}
 
 retryAcquire:
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p.isClosed() {
+		return nil, errOpenAIWSPoolClosed
+	}
 	accountID := req.Account.ID
 	routingAffinity := normalizeOpenAIWSRoutingAffinity(req.Headers)
 	effectiveMaxConns := p.effectiveMaxConnsByAccount(req.Account)
@@ -1147,6 +1263,10 @@ retryAcquire:
 	var evicted []*openAIWSConn
 	ap := p.getOrCreateAccountPool(accountID)
 	ap.mu.Lock()
+	if p.isClosed() {
+		ap.mu.Unlock()
+		return nil, errOpenAIWSPoolClosed
+	}
 	acquireGeneration := ap.generation
 	ap.lastAcquire = cloneOpenAIWSAcquireRequestPtr(&req)
 	now := time.Now()
@@ -1366,6 +1486,22 @@ retryAcquire:
 		ap = p.getOrCreateAccountPool(accountID)
 		ap.mu.Lock()
 		ap.creating--
+		if p.isClosed() {
+			ap.signalChangedLocked()
+			ap.mu.Unlock()
+			if conn != nil {
+				conn.close()
+			}
+			return nil, errOpenAIWSPoolClosed
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			ap.signalChangedLocked()
+			ap.mu.Unlock()
+			if conn != nil {
+				conn.close()
+			}
+			return nil, ctxErr
+		}
 		if ap.generation != acquireGeneration {
 			ap.signalChangedLocked()
 			ap.mu.Unlock()
@@ -1773,9 +1909,25 @@ func (p *openAIWSConnPool) AccountPoolLoad(accountID int64) (inflight int, waite
 }
 
 func (p *openAIWSConnPool) ensureTargetIdleAsync(accountID int64) {
-	if p == nil || accountID <= 0 {
+	if p == nil || accountID <= 0 || p.isClosed() {
 		return
 	}
+	poolCtx := p.ensurePoolContext()
+
+	p.lifecycleMu.RLock()
+	if p.closed.Load() {
+		p.lifecycleMu.RUnlock()
+		return
+	}
+	p.prewarmWg.Add(1)
+	p.lifecycleMu.RUnlock()
+
+	spawned := false
+	defer func() {
+		if !spawned {
+			p.prewarmWg.Done()
+		}
+	}()
 
 	var req openAIWSAcquireRequest
 	generation := uint64(0)
@@ -1786,7 +1938,7 @@ func (p *openAIWSConnPool) ensureTargetIdleAsync(accountID int64) {
 	}
 	ap.mu.Lock()
 	defer ap.mu.Unlock()
-	if ap.lastAcquire == nil {
+	if p.isClosed() || ap.lastAcquire == nil {
 		return
 	}
 	if ap.prewarmActive {
@@ -1821,7 +1973,11 @@ func (p *openAIWSConnPool) ensureTargetIdleAsync(accountID int64) {
 	ap.creating += need
 	p.metrics.scaleUpTotal.Add(int64(need))
 
-	go p.prewarmConns(accountID, req, need, generation)
+	spawned = true
+	go func() {
+		defer p.prewarmWg.Done()
+		p.prewarmConnsWithContext(poolCtx, accountID, req, need, generation)
+	}()
 }
 
 func (p *openAIWSConnPool) targetConnCountLocked(ap *openAIWSAccountPool, maxConns int) int {
@@ -1865,13 +2021,28 @@ func (p *openAIWSConnPool) targetConnCountLocked(ap *openAIWSAccountPool, maxCon
 }
 
 func (p *openAIWSConnPool) prewarmConns(accountID int64, req openAIWSAcquireRequest, total int, generations ...uint64) {
+	p.prewarmConnsWithContext(p.ensurePoolContext(), accountID, req, total, generations...)
+}
+
+func (p *openAIWSConnPool) prewarmConnsWithContext(poolCtx context.Context, accountID int64, req openAIWSAcquireRequest, total int, generations ...uint64) {
 	generation := uint64(0)
 	if len(generations) > 0 {
 		generation = generations[0]
 	}
+	if poolCtx == nil {
+		poolCtx = context.Background()
+	}
+	remaining := total
 	defer func() {
 		if ap, ok := p.getAccountPool(accountID); ok && ap != nil {
 			ap.mu.Lock()
+			if remaining > 0 {
+				if ap.creating >= remaining {
+					ap.creating -= remaining
+				} else {
+					ap.creating = 0
+				}
+			}
 			ap.prewarmActive = false
 			ap.signalChangedLocked()
 			ap.mu.Unlock()
@@ -1879,7 +2050,10 @@ func (p *openAIWSConnPool) prewarmConns(accountID int64, req openAIWSAcquireRequ
 	}()
 
 	for i := 0; i < total; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), p.dialTimeout()+openAIWSConnPrewarmExtraDelay)
+		if p.isClosed() || poolCtx.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(poolCtx, p.dialTimeout()+openAIWSConnPrewarmExtraDelay)
 		conn, err := p.dialConn(ctx, req)
 		cancel()
 
@@ -1888,11 +2062,21 @@ func (p *openAIWSConnPool) prewarmConns(accountID int64, req openAIWSAcquireRequ
 			if conn != nil {
 				conn.close()
 			}
+			remaining = 0
 			return
 		}
 		ap.mu.Lock()
 		if ap.creating > 0 {
 			ap.creating--
+		}
+		remaining--
+		if p.isClosed() {
+			ap.signalChangedLocked()
+			ap.mu.Unlock()
+			if conn != nil {
+				conn.close()
+			}
+			return
 		}
 		if err != nil {
 			ap.prewarmFails++
@@ -1902,6 +2086,7 @@ func (p *openAIWSConnPool) prewarmConns(accountID int64, req openAIWSAcquireRequ
 			continue
 		}
 		if ap.generation != generation || ap.lastAcquire == nil {
+			ap.signalChangedLocked()
 			ap.mu.Unlock()
 			conn.close()
 			continue

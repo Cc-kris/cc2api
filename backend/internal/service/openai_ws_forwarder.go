@@ -132,7 +132,14 @@ func IsOpenAIWSSilentRetrySafe(err error) bool {
 	}
 	var turnErr *openAIWSIngressTurnError
 	if errors.As(err, &turnErr) && turnErr != nil {
-		return !turnErr.wroteDownstream && isOpenAIWSSilentRetryStage(turnErr.stage)
+		if turnErr.wroteDownstream {
+			return false
+		}
+		var failoverErr *UpstreamFailoverError
+		if errors.As(turnErr.cause, &failoverErr) && failoverErr != nil {
+			return true
+		}
+		return isOpenAIWSSilentRetryStage(turnErr.stage)
 	}
 	var closeErr *OpenAIWSClientCloseError
 	if errors.As(err, &closeErr) && closeErr != nil {
@@ -3441,7 +3448,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			return clientConn.Write(writeCtx, coderws.MessageText, message)
 		}
 		readBridgeClientMessage := func() ([]byte, error) {
-			msgType, payload, readErr := clientConn.Read(ctx)
+			msgType, payload, readErr := readOpenAIWSIngressClientMessage(
+				ctx,
+				clientConn,
+				s.openAIWSIngressInterTurnIdleTimeout(),
+				coderws.StatusNormalClosure,
+				"websocket idle timeout",
+			)
 			if readErr != nil {
 				return nil, readErr
 			}
@@ -3594,6 +3607,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 
 			nextClientMessage, readErr := readBridgeClientMessage()
 			if readErr != nil {
+				var clientCloseErr *OpenAIWSClientCloseError
+				if errors.As(readErr, &clientCloseErr) {
+					return readErr
+				}
 				if isOpenAIWSClientDisconnectError(readErr) {
 					return nil
 				}
@@ -3783,7 +3800,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 
 	readClientMessage := func() ([]byte, error) {
-		msgType, payload, readErr := clientConn.Read(ctx)
+		msgType, payload, readErr := readOpenAIWSIngressClientMessage(
+			ctx,
+			clientConn,
+			s.openAIWSIngressInterTurnIdleTimeout(),
+			coderws.StatusNormalClosure,
+			"websocket idle timeout",
+		)
 		if readErr != nil {
 			return nil, readErr
 		}
@@ -4690,6 +4713,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			)
 		}
 
+		lastTurnClean = false
 		result, relayErr := sendAndRelay(turn, sessionLease, currentPayload, currentPayloadBytes, currentOriginalModel, currentImageBillingModel, currentImageSizeTier, currentImageInputSize)
 		if relayErr != nil {
 			lastTurnClean = false
@@ -4758,6 +4782,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 
 		nextClientMessage, readErr := readClientMessage()
 		if readErr != nil {
+			var clientCloseErr *OpenAIWSClientCloseError
+			if errors.As(readErr, &clientCloseErr) {
+				return readErr
+			}
 			if isOpenAIWSClientDisconnectError(readErr) {
 				closeStatus, closeReason := summarizeOpenAIWSReadCloseError(readErr)
 				logOpenAIWSModeInfo(

@@ -293,6 +293,31 @@ func TestOpenAIWSStateStore_BindSurvivesCanceledContext(t *testing.T) {
 	require.LessOrEqual(t, probe.setDeadline.Sub(startedAt), openAIWSStateStoreRedisTimeout+100*time.Millisecond)
 }
 
+func TestOpenAIWSStateStore_DetachedRedisTimeoutDoesNotRestartExpiredDeadline(t *testing.T) {
+	expiredAt := time.Now().Add(-50 * time.Millisecond)
+	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), expiredAt)
+	defer cancelExpired()
+
+	detachedExpired, cancel1 := withOpenAIWSStateStoreDetachedRedisTimeout(expiredCtx)
+	defer cancel1()
+	require.ErrorIs(t, detachedExpired.Err(), context.DeadlineExceeded, "expired caller deadline must not be restarted")
+	dl1, ok := detachedExpired.Deadline()
+	require.True(t, ok)
+	require.False(t, dl1.After(expiredAt.Add(time.Millisecond)))
+
+	// Calling detached helper again after an internal budget expires must not renew it.
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelShort()
+	budgetCtx, cancel2 := withOpenAIWSStateStoreDetachedRedisTimeout(shortCtx)
+	defer cancel2()
+	time.Sleep(35 * time.Millisecond)
+	require.ErrorIs(t, budgetCtx.Err(), context.DeadlineExceeded)
+
+	reusedCtx, cancel3 := withOpenAIWSStateStoreDetachedRedisTimeout(budgetCtx)
+	defer cancel3()
+	require.ErrorIs(t, reusedCtx.Err(), context.DeadlineExceeded, "exhausted internal budget must not be renewed")
+}
+
 func TestRemovePreviousResponseIDFromBody_EdgeCases(t *testing.T) {
 	require.Equal(t, []byte{}, RemovePreviousResponseIDFromBody([]byte{}))
 	require.Nil(t, RemovePreviousResponseIDFromBody(nil))

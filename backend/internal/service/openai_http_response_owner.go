@@ -60,13 +60,9 @@ func (s *OpenAIGatewayService) bindHTTPResponseAccount(ctx context.Context, c *g
 	}
 	// The client may close the stream immediately after receiving its terminal
 	// event, canceling the request context before these durable affinity writes
-	// run. Preserve request values, but give all Redis writes one bounded budget
-	// independent of the downstream connection lifecycle.
-	bindBaseCtx := context.Background()
-	if ctx != nil {
-		bindBaseCtx = context.WithoutCancel(ctx)
-	}
-	bindCtx, cancel := context.WithTimeout(bindBaseCtx, openAIWSStateStoreRedisTimeout)
+	// run. Detach cancellation once and share a single absolute deadline across
+	// both account and owner writes so an exhausted budget is never restarted.
+	bindCtx, cancel := withOpenAIWSStateStoreDetachedRedisTimeout(ctx)
 	defer cancel()
 
 	groupID := getOpenAIGroupIDFromContext(c)
@@ -104,11 +100,7 @@ func (s *OpenAIGatewayService) bindHTTPResponseOwnerForContext(ctx context.Conte
 	if !ok || owner.userID <= 0 || owner.apiKeyID <= 0 {
 		return
 	}
-	bindBaseCtx := context.Background()
-	if ctx != nil {
-		bindBaseCtx = context.WithoutCancel(ctx)
-	}
-	bindCtx, cancel := context.WithTimeout(bindBaseCtx, openAIWSStateStoreRedisTimeout)
+	bindCtx, cancel := withOpenAIWSStateStoreDetachedRedisTimeout(ctx)
 	defer cancel()
 	if err := s.BindOpenAIHTTPResponseOwner(bindCtx, getOpenAIGroupIDFromContext(c), responseID, owner.userID, owner.apiKeyID); err != nil {
 		// Owner write failure must not turn a completed upstream response into a

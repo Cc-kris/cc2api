@@ -41,11 +41,14 @@ func (s *OpenAIGatewayService) openAIFirstOutputTimeout(ctx context.Context) tim
 	if high, _ := ctx.Value(openAIHighEffortContextKey{}).(bool); high && s.cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds > 0 {
 		seconds = s.cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds
 	}
+	if seconds <= 0 {
+		return 0
+	}
 	return time.Duration(seconds) * time.Second
 }
 
 func (s *OpenAIGatewayService) openAIFirstOutputTimeoutForEffort(reasoningEffort string) time.Duration {
-	if s == nil || s.cfg == nil || s.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds <= 0 {
+	if s == nil || s.cfg == nil {
 		return 0
 	}
 	seconds := s.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds
@@ -54,6 +57,9 @@ func (s *OpenAIGatewayService) openAIFirstOutputTimeoutForEffort(reasoningEffort
 		if override := s.cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds; override > 0 {
 			seconds = override
 		}
+	}
+	if seconds <= 0 {
+		return 0
 	}
 	return time.Duration(seconds) * time.Second
 }

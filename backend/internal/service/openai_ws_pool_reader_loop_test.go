@@ -792,3 +792,194 @@ func TestOpenAIWSConnPool_AcquireSkipsDirtyIdleConn(t *testing.T) {
 	require.Len(t, dialer.dialed(), 2)
 	requireConnClosed(t, first.conn)
 }
+
+type poolShutdownHookConn struct {
+	*openAIWSReaderLoopFakeConn
+	onClose func()
+}
+
+func (c *poolShutdownHookConn) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return c.openAIWSReaderLoopFakeConn.Close()
+}
+
+type poolShutdownTestDialer struct {
+	mu             sync.Mutex
+	dialFn         func(ctx context.Context, call int) (openAIWSClientConn, error)
+	calls          int
+	prewarmStarted chan struct{}
+	prewarmCtxErr  chan error
+}
+
+func (d *poolShutdownTestDialer) Dial(ctx context.Context, _ string, _ http.Header, _ string) (openAIWSClientConn, int, http.Header, error) {
+	d.mu.Lock()
+	d.calls++
+	call := d.calls
+	fn := d.dialFn
+	d.mu.Unlock()
+	conn, err := fn(ctx, call)
+	return conn, 0, http.Header{}, err
+}
+
+func TestOpenAIWSConnPool_CloseShutsDownActiveLeaseReturnInFlightPrewarmAndReaders(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 4
+	cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 4
+	cfg.Gateway.OpenAIWS.MinIdlePerAccount = 3
+	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 5
+	pool := newOpenAIWSConnPool(cfg)
+
+	account := &Account{ID: 909, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	req := openAIWSAcquireRequest{Account: account, WSURL: "wss://example.com/v1/responses"}
+
+	var (
+		idleFake   *poolShutdownHookConn
+		activeFake *poolShutdownHookConn
+		closeCount atomic.Int32
+	)
+	prewarmStarted := make(chan struct{}, 2)
+	prewarmCanceled := make(chan error, 2)
+
+	dialer := &poolShutdownTestDialer{
+		prewarmStarted: prewarmStarted,
+		prewarmCtxErr:  prewarmCanceled,
+		dialFn: func(ctx context.Context, call int) (openAIWSClientConn, error) {
+			if call <= 2 {
+				fc := &poolShutdownHookConn{
+					openAIWSReaderLoopFakeConn: newOpenAIWSReaderLoopFakeConn(),
+					onClose: func() {
+						// Verify Close runs outside ap.mu (no deadlock inspecting AccountPoolLoad).
+						_, _, _ = pool.AccountPoolLoad(account.ID)
+						closeCount.Add(1)
+					},
+				}
+				if call == 1 {
+					activeFake = fc
+				} else {
+					idleFake = fc
+				}
+				return fc, nil
+			}
+			// Call 3+: in-flight prewarm that blocks until pool.Close() cancels poolCtx.
+			select {
+			case prewarmStarted <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			prewarmCanceled <- ctx.Err()
+			return nil, ctx.Err()
+		},
+	}
+	pool.setClientDialerForTest(dialer)
+
+	// Acquire two connections: keep lease1 active, release lease2 as idle.
+	lease1, err := pool.Acquire(context.Background(), req)
+	require.NoError(t, err)
+	lease2, err := pool.Acquire(context.Background(), req)
+	require.NoError(t, err)
+	lease2.Release()
+
+	// Wait for background prewarm to be in flight.
+	select {
+	case <-prewarmStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background prewarm did not start")
+	}
+	require.NotNil(t, idleFake)
+	require.NotNil(t, activeFake)
+
+	// Close pool while lease1 is active and prewarm is in flight.
+	pool.Close()
+
+	// In-flight prewarm must have been canceled and joined.
+	select {
+	case prewarmErr := <-prewarmCanceled:
+		require.ErrorIs(t, prewarmErr, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("in-flight prewarm was not canceled by pool.Close()")
+	}
+
+	// Idle connection and its resident reader must be closed immediately.
+	requireConnClosed(t, lease2.conn)
+	require.Equal(t, int32(0), idleFake.readers.Load(), "idle resident reader must exit on pool.Close()")
+
+	// New acquisitions after Close must be rejected.
+	rejected, err := pool.Acquire(context.Background(), req)
+	require.Nil(t, rejected)
+	require.ErrorIs(t, err, errOpenAIWSPoolClosed)
+
+	// Releasing the active lease after Close must immediately close it and stop its resident reader.
+	lease1.Release()
+	requireConnClosed(t, lease1.conn)
+	require.Eventually(t, func() bool { return activeFake.readers.Load() == 0 }, time.Second, 5*time.Millisecond, "returning lease resident reader must exit after Release on closed pool")
+	_, _, remainingConns := pool.AccountPoolLoad(account.ID)
+	require.Zero(t, remainingConns)
+	require.GreaterOrEqual(t, closeCount.Load(), int32(2))
+}
+
+func TestOpenAIWSConnPool_CanceledAcquireNeverReturnsLease(t *testing.T) {
+	t.Run("immediate reuse rejects already-canceled context", func(t *testing.T) {
+		cfg := &config.Config{}
+		cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 2
+		cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 2
+		pool := newOpenAIWSConnPool(cfg)
+		defer pool.Close()
+		dialer := &openAIWSReaderLoopFakeDialer{}
+		pool.setClientDialerForTest(dialer)
+
+		account := &Account{ID: 910, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+		req := openAIWSAcquireRequest{Account: account, WSURL: "wss://example.com/v1/responses"}
+
+		first, err := pool.Acquire(context.Background(), req)
+		require.NoError(t, err)
+		first.Release()
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		lease, err := pool.Acquire(canceledCtx, req)
+		require.Nil(t, lease, "canceled Acquire must never return a lease on immediate reuse path")
+		require.ErrorIs(t, err, context.Canceled)
+
+		// Pooled connection must remain idle and reusable for a live caller.
+		inflight, _, conns := pool.AccountPoolLoad(account.ID)
+		require.Equal(t, 0, inflight)
+		require.Equal(t, 1, conns)
+		reused, err := pool.Acquire(context.Background(), req)
+		require.NoError(t, err)
+		require.True(t, reused.Reused())
+		reused.Release()
+	})
+
+	t.Run("dial path closes connection and returns canceled error when ctx cancels during dial", func(t *testing.T) {
+		cfg := &config.Config{}
+		cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 2
+		cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 2
+		pool := newOpenAIWSConnPool(cfg)
+		defer pool.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var dialedConn *openAIWSReaderLoopFakeConn
+		dialer := &poolShutdownTestDialer{
+			dialFn: func(_ context.Context, _ int) (openAIWSClientConn, error) {
+				// Simulate cancellation racing right as dial returns a live connection.
+				cancel()
+				dialedConn = newOpenAIWSReaderLoopFakeConn()
+				return dialedConn, nil
+			},
+		}
+		pool.setClientDialerForTest(dialer)
+
+		account := &Account{ID: 911, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+		req := openAIWSAcquireRequest{Account: account, WSURL: "wss://example.com/v1/responses"}
+
+		lease, err := pool.Acquire(ctx, req)
+		require.Nil(t, lease, "canceled Acquire must never return a lease on dial path")
+		require.ErrorIs(t, err, context.Canceled)
+		require.NotNil(t, dialedConn)
+		require.Eventually(t, func() bool { return dialedConn.readers.Load() == 0 }, time.Second, 5*time.Millisecond, "unreturned dialed connection must be closed cleanly")
+		_, _, conns := pool.AccountPoolLoad(account.ID)
+		require.Zero(t, conns)
+	})
+}

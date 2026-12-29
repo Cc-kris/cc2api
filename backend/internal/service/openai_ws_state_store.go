@@ -655,16 +655,26 @@ func withOpenAIWSStateStoreRedisTimeout(ctx context.Context) (context.Context, c
 	return context.WithTimeout(ctx, openAIWSStateStoreRedisTimeout)
 }
 
+type openAIWSStateStoreDetachedBudgetKey struct{}
+
 // withOpenAIWSStateStoreDetachedRedisTimeout detaches downstream request
-// cancellation while preserving request values and bounding durable Redis
-// writes with openAIWSStateStoreRedisTimeout. If the caller already passed a
-// non-canceled bounded budget, that shorter deadline is respected.
+// cancellation once while preserving request values and bounding durable Redis
+// writes with a single absolute deadline. An already-detached internal budget
+// (including one whose deadline has already expired) or an earlier caller
+// deadline is preserved as-is and never restarted.
 func withOpenAIWSStateStoreDetachedRedisTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
-		return context.WithTimeout(context.Background(), openAIWSStateStoreRedisTimeout)
+		base := context.WithValue(context.Background(), openAIWSStateStoreDetachedBudgetKey{}, true)
+		return context.WithTimeout(base, openAIWSStateStoreRedisTimeout)
 	}
-	if _, hasDeadline := ctx.Deadline(); hasDeadline && ctx.Err() == nil {
-		return context.WithTimeout(ctx, openAIWSStateStoreRedisTimeout)
+	if detached, _ := ctx.Value(openAIWSStateStoreDetachedBudgetKey{}).(bool); detached {
+		return ctx, func() {}
 	}
-	return context.WithTimeout(context.WithoutCancel(ctx), openAIWSStateStoreRedisTimeout)
+	maxDeadline := time.Now().Add(openAIWSStateStoreRedisTimeout)
+	deadline := maxDeadline
+	if existingDeadline, hasDeadline := ctx.Deadline(); hasDeadline && existingDeadline.Before(maxDeadline) {
+		deadline = existingDeadline
+	}
+	detachedCtx := context.WithValue(context.WithoutCancel(ctx), openAIWSStateStoreDetachedBudgetKey{}, true)
+	return context.WithDeadline(detachedCtx, deadline)
 }

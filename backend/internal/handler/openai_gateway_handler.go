@@ -27,6 +27,7 @@ import (
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
@@ -2452,20 +2453,42 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 		return string(service.ClassifyCodexImageRequest(model, route.Mapping.MappedModel, payload).Execution)
 	}
 
+	var slotMu sync.Mutex
 	var currentUserRelease func()
 	var currentAccountRelease func()
-	releaseTurnSlots := func() {
-		if currentAccountRelease != nil {
-			currentAccountRelease()
-			currentAccountRelease = nil
+	releaseAccountSlot := func() {
+		slotMu.Lock()
+		release := currentAccountRelease
+		currentAccountRelease = nil
+		slotMu.Unlock()
+		if release != nil {
+			release()
 		}
-		if currentUserRelease != nil {
-			currentUserRelease()
-			currentUserRelease = nil
+	}
+	releaseTurnSlots := func() {
+		slotMu.Lock()
+		accountRelease := currentAccountRelease
+		currentAccountRelease = nil
+		userRelease := currentUserRelease
+		currentUserRelease = nil
+		slotMu.Unlock()
+		if accountRelease != nil {
+			accountRelease()
+		}
+		if userRelease != nil {
+			userRelease()
 		}
 	}
 	// 必须尽早注册，确保任何 early return 都能释放已获取的并发槽位。
 	defer releaseTurnSlots()
+
+	clientReader := service.NewOpenAIWSClientReader(wsConn)
+	defer func() {
+		_ = wsConn.CloseNow()
+		clientReader.Wait()
+	}()
+	ctx = service.WithOpenAIWSClientReader(ctx, clientReader)
+	c.Request = c.Request.WithContext(ctx)
 
 	userReleaseFunc, userAcquired, err := h.concurrencyHelper.TryAcquireUserSlotForAPIKey(ctx, subject.UserID, subject.Concurrency, apiKey.ID)
 	if err != nil {
@@ -2477,7 +2500,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 		closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "too many concurrent requests, please retry later")
 		return
 	}
+	slotMu.Lock()
 	currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
+	slotMu.Unlock()
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	requestPlatform := openAICompatibleRequestPlatform(apiKey, c.Request.Context())
@@ -2695,13 +2720,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 			}
 			accountReleaseFunc = fastReleaseFunc
 		}
+		slotMu.Lock()
 		currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
+		slotMu.Unlock()
 		token, _, err := h.gatewayService.GetRequestCredential(ctx, c, account)
 		if err != nil {
-			if currentAccountRelease != nil {
-				currentAccountRelease()
-				currentAccountRelease = nil
-			}
+			releaseAccountSlot()
 			if account.IsGrokOAuth() {
 				if ctx.Err() != nil {
 					return
@@ -2738,10 +2762,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 				zap.String("reason", wsProtocolDecision.Reason),
 			)
 			handled, missingTerminal, bridgeFailoverErr := h.tryFallbackOpenAIWebSocketIngressToHTTP(c, wsConn, reqLog, apiKey, account, reqModel, wsFirstMessage, usageChannelMappingWS)
-			if currentAccountRelease != nil {
-				currentAccountRelease()
-				currentAccountRelease = nil
-			}
+			releaseAccountSlot()
 			if missingTerminal && !oauth429FailoverState.GrokOAuth429FollowupPending() &&
 				canSwitchAccountSilently && ctx.Err() == nil && attempt < maxOpenAIWSSilentSwitchAttempts {
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
@@ -2782,8 +2803,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 		// 零值语义（重要）：首轮准入由握手路径完成，passthrough 不调用 BeforeTurn，
 		// 因此首轮保持零值并回退到 TurnStarted 记录的首轮开始时刻。后续 turn 在
 		// response.create 写入上游前调用 BeforeTurn，按当时的利润门复核并冻结定价。
+		type openAIWSTurnPricingSnapshot struct {
+			pricingAt              time.Time
+			upstreamCostMultiplier *decimal.Decimal
+		}
 		var turnPricingMu sync.Mutex
-		turnPricingByTurn := make(map[int]time.Time)
+		turnPricingByTurn := make(map[int]openAIWSTurnPricingSnapshot)
 		turnStartedAt := make(map[int]time.Time)
 		firstTurnStartedAt := time.Now()
 		hooks := &service.OpenAIWSIngressHooks{
@@ -2861,7 +2886,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 				// 长连接跨峰谷/倍率刷新防护：每个 turn 按当前时刻重装利润门并复核
 				// 当前账号，越线即要求客户端重连重选（连接绑定单一上游账号，无法中途换号）。
 				turnCtx, turnAt := h.gatewayService.WithOpenAITurnPricingContext(ctx, apiKey.GroupID)
-				if _, vetoed, reason := h.gatewayService.ProfitControlVetoLatest(turnCtx, account); vetoed {
+				admittedAccount, vetoed, reason := h.gatewayService.ProfitControlVetoLatest(turnCtx, account)
+				if vetoed {
 					reqLog.Info("openai.websocket_turn_profit_vetoed",
 						zap.Int("turn", turn),
 						zap.Int64("account_id", account.ID),
@@ -2869,8 +2895,15 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 					)
 					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is no longer eligible for this connection, please reconnect", nil)
 				}
+				var admittedMultiplier *decimal.Decimal
+				if admittedAccount != nil {
+					admittedMultiplier = service.CloneDecimalSnapshot(admittedAccount.UpstreamCostMultiplier)
+				}
 				turnPricingMu.Lock()
-				turnPricingByTurn[turn] = turnAt
+				turnPricingByTurn[turn] = openAIWSTurnPricingSnapshot{
+					pricingAt:              turnAt,
+					upstreamCostMultiplier: admittedMultiplier,
+				}
 				turnPricingMu.Unlock()
 				if turn == 1 {
 					return nil
@@ -2898,20 +2931,22 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 					}
 					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is busy, please retry later", nil)
 				}
+				slotMu.Lock()
 				currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
 				currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
+				slotMu.Unlock()
 				return nil
 			},
 			AfterTurn: func(turn int, result *service.OpenAIForwardResult, turnErr error) {
 				turnPricingMu.Lock()
-				frozenPricingAt := turnPricingByTurn[turn]
+				frozenPricing, hasFrozenPricing := turnPricingByTurn[turn]
 				delete(turnPricingByTurn, turn)
 				startedAt := turnStartedAt[turn]
 				delete(turnStartedAt, turn)
 				turnPricingMu.Unlock()
 				if result != nil {
-					if !frozenPricingAt.IsZero() {
-						result.RequestStartedAt = frozenPricingAt
+					if hasFrozenPricing && !frozenPricing.pricingAt.IsZero() {
+						result.RequestStartedAt = frozenPricing.pricingAt
 					} else if result.RequestStartedAt.IsZero() && !startedAt.IsZero() {
 						result.RequestStartedAt = startedAt
 					}
@@ -2922,7 +2957,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 				defer func() {
 					clearCyberPolicyAttemptState(c, !cyberBlockPendingAfterFailover)
 				}()
-				releaseTurnSlots()
+				if turn == 1 && turnErr != nil {
+					// Retain the logical first-turn user slot across silent account retries.
+					// If no retry occurs, defer releaseTurnSlots() releases it on handler return.
+					releaseAccountSlot()
+				} else {
+					releaseTurnSlots()
+				}
 				turnRequestedModel := reqModel
 				turnUpstreamModel := ""
 				if result != nil {
@@ -2937,8 +2978,23 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 					turnUpstreamModel = turnRequestedModel
 				}
 				turnUsageFields := usageChannelMappingWS.ToUsageFields(turnRequestedModel, turnUpstreamModel)
+				usageCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+				if hasFrozenPricing {
+					usageCostMultiplier = service.CloneDecimalSnapshot(frozenPricing.upstreamCostMultiplier)
+				}
+				usageAccount := account
+				if hasFrozenPricing || account.IsGrok() {
+					// Keep an immutable per-turn account snapshot so billing uses the
+					// exact profit-admitted UpstreamCostMultiplier (and Grok's turn-local
+					// quota Extra) across sync and async usage recording.
+					turnAccount := *account
+					if hasFrozenPricing {
+						turnAccount.UpstreamCostMultiplier = service.CloneDecimalSnapshot(usageCostMultiplier)
+					}
+					usageAccount = &turnAccount
+				}
 				cyberMarked := service.GetOpsCyberPolicy(c) != nil
-				h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, turnRequestedModel, turnErr != nil, cyberBlockBody, turnUsageFields, service.HashUsageRequestPayload(firstMessage))
+				h.recordCyberPolicyIfMarked(c, apiKey, usageAccount, subscription, turnRequestedModel, turnErr != nil, cyberBlockBody, turnUsageFields, service.HashUsageRequestPayload(firstMessage))
 				cyberBlockedThisConn, cyberBlockPendingAfterFailover = advanceOpenAIWSCyberBlockState(
 					cyberBlockedThisConn,
 					cyberBlockPendingAfterFailover,
@@ -2946,7 +3002,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 					turnErr,
 				)
 				if turnErr != nil {
-					if result == nil || result.ImageCount <= 0 {
+					hasBillableImages := result != nil && result.ImageCount > 0
+					hasBillableTokens := result != nil && (result.Usage.InputTokens > 0 ||
+						result.Usage.ImageInputTokens > 0 ||
+						result.Usage.OutputTokens > 0 ||
+						result.Usage.CacheCreationInputTokens > 0 ||
+						result.Usage.CacheReadInputTokens > 0)
+					if !hasBillableImages && !hasBillableTokens {
 						return
 					}
 					// cyber 命中时该 turn 的用量已由 recordCyberPolicyIfMarked(forwardErrored=true)
@@ -2954,11 +3016,20 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 					if service.GetOpsCyberPolicy(c) != nil {
 						return
 					}
-					reqLog.Warn("openai.websocket_partial_error_with_image_result",
-						zap.Int64("account_id", account.ID),
-						zap.Int("image_count", result.ImageCount),
-						zap.Error(turnErr),
-					)
+					if hasBillableImages {
+						reqLog.Warn("openai.websocket_partial_error_with_image_result",
+							zap.Int64("account_id", account.ID),
+							zap.Int("image_count", result.ImageCount),
+							zap.Error(turnErr),
+						)
+					} else {
+						reqLog.Warn("openai.websocket_partial_error_with_usage_result",
+							zap.Int64("account_id", account.ID),
+							zap.Int("input_tokens", result.Usage.InputTokens),
+							zap.Int("output_tokens", result.Usage.OutputTokens),
+							zap.Error(turnErr),
+						)
+					}
 				}
 				if result == nil {
 					return
@@ -2970,20 +3041,15 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 				if account.Type == service.AccountTypeOAuth {
 					h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(ctx, account.ID, result.ResponseHeaders)
 				}
-				h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, true, result.FirstTokenMs)
+				if turnErr == nil {
+					h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, true, result.FirstTokenMs)
+				}
 				inboundEndpoint := GetInboundEndpoint(c)
 				upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
 				upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
 				// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
 				stampOpenAIUsageAudit(c, result)
 				usageSessionID := service.ExtractClientSessionID(c)
-				usageAccount := account
-				if account.IsGrok() {
-					// A later turn can replace the request-local quota Extra while
-					// billing is queued. Keep the current turn's immutable view.
-					turnAccount := *account
-					usageAccount = &turnAccount
-				}
 				cyberBlocked := service.GetOpsCyberPolicy(c) != nil
 				h.submitOpenAIUsageRecordTask(ctx, result, func(taskCtx context.Context) {
 					if err := h.gatewayService.RecordUsage(taskCtx, &service.OpenAIRecordUsageInput{
@@ -2991,7 +3057,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 						APIKey:                 apiKey,
 						User:                   apiKey.User,
 						Account:                usageAccount,
-						UpstreamCostMultiplier: service.CloneDecimalSnapshot(usageAccount.UpstreamCostMultiplier),
+						UpstreamCostMultiplier: service.CloneDecimalSnapshot(usageCostMultiplier),
 						Subscription:           subscription,
 						InboundEndpoint:        inboundEndpoint,
 						UpstreamEndpoint:       upstreamEndpoint,
@@ -3022,10 +3088,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 			// Image families stay terminal: retrying another account could duplicate
 			// a successful-but-undelivered image, so the third return value is ignored.
 			handled, _, _ := h.tryFallbackOpenAIWebSocketIngressToHTTP(c, wsConn, reqLog, apiKey, account, reqModel, wsFirstMessage, usageChannelMappingWS)
-			if currentAccountRelease != nil {
-				currentAccountRelease()
-				currentAccountRelease = nil
-			}
+			releaseAccountSlot()
 			if !handled {
 				// These request families deliberately use an HTTP upstream. Falling
 				// through to the WebSocket proxy would call the same image account a
@@ -3041,10 +3104,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 				return
 			}
 			if isOpenAIWSClientCancellation(c.Request.Context(), err) {
-				if currentAccountRelease != nil {
-					currentAccountRelease()
-					currentAccountRelease = nil
-				}
+				releaseAccountSlot()
 				reqLog.Info("openai.websocket_ingress_closed_normally", zap.Int64("account_id", account.ID))
 				var clientClose *service.OpenAIWSClientCloseError
 				if errors.As(err, &clientClose) {
@@ -3079,10 +3139,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 				})
 			}
 
-			if currentAccountRelease != nil {
-				currentAccountRelease()
-				currentAccountRelease = nil
-			}
+			releaseAccountSlot()
 
 			teamWorkspaceResolverEnabled := h.gatewayService.IsOpenAITeamLinkedResolverEnabled(c.Request.Context())
 			teamWorkspaceBlocked := isOpenAITeamWorkspaceFailoverForAccount(account, err, teamWorkspaceResolverEnabled)

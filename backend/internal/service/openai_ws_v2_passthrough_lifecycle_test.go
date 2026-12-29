@@ -106,7 +106,7 @@ func (d *stagedPassthroughDialer) Dial(context.Context, string, http.Header, str
 	return d.conn, http.StatusSwitchingProtocols, http.Header{}, nil
 }
 
-func newPassthroughLifecycleService(cfg *config.Config, upstream *stagedPassthroughConn) *OpenAIGatewayService {
+func newPassthroughLifecycleService(cfg *config.Config, upstream openAIWSClientConn) *OpenAIGatewayService {
 	return &OpenAIGatewayService{
 		cfg:                       cfg,
 		httpUpstream:              &httpUpstreamRecorder{},
@@ -870,4 +870,469 @@ func TestOpenAIWSTurnProfitGate_WithOpenAITurnPricingContextAndVetoLatest(t *tes
 	_, vetoed, reason := svc.ProfitControlVetoLatest(turnCtx, unprofitable)
 	require.True(t, vetoed, "U=0.9 > 0.7 must be vetoed")
 	require.Equal(t, "profit_threshold", reason)
+}
+
+type stagedPassthroughConnWithError struct {
+	*stagedPassthroughConn
+	readErrCh chan error
+}
+
+func (c *stagedPassthroughConnWithError) ReadFrame(ctx context.Context) (coderws.MessageType, []byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-ctx.Done():
+		return coderws.MessageText, nil, ctx.Err()
+	case err := <-c.readErrCh:
+		return coderws.MessageText, nil, err
+	case <-c.closed:
+		return coderws.MessageText, nil, errOpenAIWSConnClosed
+	case frame := <-c.frames:
+		return frame.messageType, append([]byte(nil), frame.payload...), nil
+	}
+}
+
+func TestPassthroughLifecycle_ConcurrentSessionUpdateAndRateLimitRaceFree(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	controlCtx, cancelControl := context.WithCancelCause(context.Background())
+	defer cancelControl(context.Canceled)
+	upstream := newStagedPassthroughConn()
+	account := passthroughLifecycleAccount()
+	repo := &openAIWSRateLimitSignalRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+	svc.accountRepo = repo
+	svc.rateLimitService = &RateLimitService{accountRepo: repo}
+
+	server, serverErr := startPassthroughLifecycleServer(t, controlCtx, svc, account)
+	defer server.Close()
+	clientConn := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = clientConn.CloseNow() }()
+	requirePassthroughUpstreamWrite(t, upstream, time.Second)
+
+	// Complete Turn 1 so follow-up frames and Turn 2 run concurrently.
+	upstream.Send(`{"type":"response.completed","response":{"id":"resp_race_1","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`)
+	_, err := readPassthroughLifecycleFrame(t, clientConn, time.Second)
+	require.NoError(t, err)
+
+	// Start Turn 2.
+	writeCtx, cancelWrite := context.WithTimeout(context.Background(), time.Second)
+	require.NoError(t, clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1"}`)))
+	cancelWrite()
+	requirePassthroughUpstreamWrite(t, upstream, time.Second)
+
+	// Concurrently stream session.update frames while upstream emits a pre-output rate-limit error.
+	stopUpdates := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			select {
+			case <-stopUpdates:
+				return
+			default:
+			}
+			wCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			model := "gpt-5.1"
+			if i%2 == 1 {
+				model = "gpt-5.4"
+			}
+			err := clientConn.Write(wCtx, coderws.MessageText, []byte(fmt.Sprintf(`{"type":"session.update","session":{"model":%q}}`, model)))
+			cancel()
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	resetAt := time.Now().Add(30 * time.Minute).Unix()
+	upstream.Send(fmt.Sprintf(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"usage_limit_reached","message":"rate limited","resets_at":%d}}`, resetAt))
+
+	_, closeReadErr := readPassthroughLifecycleFrame(t, clientConn, 2*time.Second)
+	var wsCloseErr coderws.CloseError
+	require.ErrorAs(t, closeReadErr, &wsCloseErr)
+	require.Equal(t, coderws.StatusTryAgainLater, wsCloseErr.Code)
+
+	select {
+	case err := <-serverErr:
+		require.Error(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("passthrough did not terminate on concurrent session.update + rate limit")
+	}
+	close(stopUpdates)
+	wg.Wait()
+	require.Len(t, repo.rateLimitCalls, 1)
+}
+
+func TestPassthroughLifecycle_UncommittedReadUpstreamErrorKeepsClientSocketOpen(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	controlCtx, cancelControl := context.WithCancelCause(context.Background())
+	defer cancelControl(context.Canceled)
+	upstream := &stagedPassthroughConnWithError{
+		stagedPassthroughConn: newStagedPassthroughConn(),
+		readErrCh:             make(chan error, 1),
+	}
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+	account := passthroughLifecycleAccount()
+
+	serverDone := make(chan error, 1)
+	socketStillWritable := make(chan bool, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+
+		_, firstMessage, err := ReadOpenAIWSClientMessage(controlCtx, conn, 3*time.Second, coderws.StatusPolicyViolation, "missing")
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		clientReader := NewOpenAIWSClientReader(conn)
+		defer func() {
+			_ = conn.CloseNow()
+			clientReader.Wait()
+		}()
+		reqCtx := WithOpenAIWSClientReader(controlCtx, clientReader)
+		ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ginCtx.Request = r.Clone(reqCtx)
+
+		proxyErr := svc.ProxyResponsesWebSocketFromClient(reqCtx, ginCtx, conn, account, "sk-test", firstMessage, nil)
+		// Verify downstream client socket was NOT prematurely closed on uncommitted retryable error.
+		wCtx, cancelW := context.WithTimeout(context.Background(), time.Second)
+		writeErr := conn.Write(wCtx, coderws.MessageText, []byte(`{"type":"retry_ok"}`))
+		cancelW()
+		socketStillWritable <- (writeErr == nil)
+		serverDone <- proxyErr
+	}))
+	defer server.Close()
+
+	clientConn := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = clientConn.CloseNow() }()
+	requirePassthroughUpstreamWrite(t, upstream.stagedPassthroughConn, time.Second)
+
+	upstream.readErrCh <- errors.New("upstream TCP reset before first frame")
+
+	frame, err := readPassthroughLifecycleFrame(t, clientConn, 2*time.Second)
+	require.NoError(t, err, "client socket must remain open for silent retry")
+	require.Equal(t, "retry_ok", gjson.GetBytes(frame, "type").String())
+	require.True(t, <-socketStillWritable)
+
+	proxyErr := <-serverDone
+	require.Error(t, proxyErr)
+	require.True(t, IsOpenAIWSSilentRetrySafe(proxyErr), "uncommitted read_upstream error must be silent-retry eligible")
+}
+
+func TestPassthroughLifecycle_FirstTurnRateLimitFailoverIsSilentRetrySafe(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	controlCtx, cancelControl := context.WithCancelCause(context.Background())
+	defer cancelControl(context.Canceled)
+	upstream := newStagedPassthroughConn()
+	account := passthroughLifecycleAccount()
+	repo := &openAIWSRateLimitSignalRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+	svc.accountRepo = repo
+	svc.rateLimitService = &RateLimitService{accountRepo: repo}
+
+	resetAt := time.Now().Add(45 * time.Minute).Unix()
+	upstream.Send(fmt.Sprintf(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"usage_limit_reached","message":"quota hit","resets_at":%d}}`, resetAt))
+
+	server, serverErr := startPassthroughLifecycleServer(t, controlCtx, svc, account)
+	defer server.Close()
+	clientConn := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = clientConn.CloseNow() }()
+
+	select {
+	case err := <-serverErr:
+		require.Error(t, err)
+		require.True(t, IsOpenAIWSSilentRetrySafe(err), "wrapped first-turn UpstreamFailoverError on upstream_message must be silent-retry safe")
+	case <-time.After(2 * time.Second):
+		t.Fatal("first-turn rate limit did not return")
+	}
+
+	// Verify non-failover upstream_message and committed failover remain rejected.
+	require.False(t, IsOpenAIWSSilentRetrySafe(wrapOpenAIWSIngressTurnError("upstream_message", errors.New("generic reject"), false)))
+	require.False(t, IsOpenAIWSSilentRetrySafe(wrapOpenAIWSIngressTurnError("upstream_message", &UpstreamFailoverError{StatusCode: http.StatusTooManyRequests}, true)))
+}
+
+func TestPassthroughLifecycle_ClientDisconnectMidTurnDoesNotReportSuccessAndPreservesUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	controlCtx, cancelControl := context.WithCancelCause(context.Background())
+	defer cancelControl(context.Canceled)
+	upstream := newStagedPassthroughConn()
+	upstream.Send(`{"type":"response.in_progress","response":{"id":"resp_partial_disc","usage":{"input_tokens":12,"output_tokens":4}}}`)
+
+	var (
+		mu             sync.Mutex
+		afterTurnCalls int
+		gotResult      *OpenAIForwardResult
+		gotErr         error
+	)
+	hooks := &OpenAIWSIngressHooks{
+		AfterTurn: func(_ int, res *OpenAIForwardResult, turnErr error) {
+			mu.Lock()
+			afterTurnCalls++
+			gotResult = res
+			gotErr = turnErr
+			mu.Unlock()
+		},
+	}
+
+	server, serverErr := startPassthroughLifecycleServerWithHooks(
+		t,
+		controlCtx,
+		newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream),
+		passthroughLifecycleAccount(),
+		hooks,
+	)
+	defer server.Close()
+	clientConn := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = clientConn.CloseNow() }()
+
+	frame, err := readPassthroughLifecycleFrame(t, clientConn, 2*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "response.in_progress", gjson.GetBytes(frame, "type").String())
+
+	// Graceful client disconnect before any terminal event arrives.
+	require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "client canceled"))
+
+	select {
+	case err := <-serverErr:
+		require.Error(t, err, "unfinished turn client disconnect must not return nil success")
+	case <-time.After(3 * time.Second):
+		t.Fatal("passthrough did not exit after client disconnect")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 1, afterTurnCalls)
+	require.Error(t, gotErr, "AfterTurn must receive an error for unfinished turn")
+	require.NotNil(t, gotResult, "AfterTurn must retain observed billable usage")
+	require.Equal(t, 12, gotResult.Usage.InputTokens)
+	require.Equal(t, 4, gotResult.Usage.OutputTokens)
+}
+
+func TestPassthroughLifecycle_FirstFrameWaitObservesDisconnectAndResponseCancelImmediately(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("disconnect observed immediately without waiting for first-output timeout", func(t *testing.T) {
+		controlCtx, cancelControl := context.WithCancelCause(context.Background())
+		defer cancelControl(context.Canceled)
+		cfg := passthroughLifecycleConfig()
+		cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 5
+		upstream := newStagedPassthroughConn()
+
+		server, serverErr := startPassthroughLifecycleServer(t, controlCtx, newPassthroughLifecycleService(cfg, upstream), passthroughLifecycleAccount())
+		defer server.Close()
+		clientConn := dialPassthroughLifecycleClient(t, server)
+		defer func() { _ = clientConn.CloseNow() }()
+		requirePassthroughUpstreamWrite(t, upstream, time.Second)
+
+		started := time.Now()
+		require.NoError(t, clientConn.CloseNow())
+		select {
+		case err := <-serverErr:
+			require.Error(t, err)
+			require.Less(t, time.Since(started), 2*time.Second, "disconnect must be noticed well before 5s first-output timeout")
+		case <-time.After(2 * time.Second):
+			t.Fatal("client disconnect during first-frame wait timed out")
+		}
+	})
+
+	t.Run("response.cancel forwarded immediately before any upstream frame", func(t *testing.T) {
+		controlCtx, cancelControl := context.WithCancelCause(context.Background())
+		defer cancelControl(context.Canceled)
+		cfg := passthroughLifecycleConfig()
+		cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 5
+		upstream := newStagedPassthroughConn()
+
+		server, serverErr := startPassthroughLifecycleServer(t, controlCtx, newPassthroughLifecycleService(cfg, upstream), passthroughLifecycleAccount())
+		defer server.Close()
+		clientConn := dialPassthroughLifecycleClient(t, server)
+		defer func() { _ = clientConn.CloseNow() }()
+		requirePassthroughUpstreamWrite(t, upstream, time.Second)
+
+		wCtx, cancelW := context.WithTimeout(context.Background(), time.Second)
+		require.NoError(t, clientConn.Write(wCtx, coderws.MessageText, []byte(`{"type":"response.cancel"}`)))
+		cancelW()
+
+		cancelPayload := requirePassthroughUpstreamWrite(t, upstream, 500*time.Millisecond)
+		require.Equal(t, "response.cancel", gjson.GetBytes(cancelPayload, "type").String())
+
+		upstream.Send(`{"type":"response.cancelled","response":{"id":"resp_cancelled_fast","usage":{"input_tokens":1,"output_tokens":0}}}`)
+		cancelled, err := readPassthroughLifecycleFrame(t, clientConn, time.Second)
+		require.NoError(t, err)
+		require.Equal(t, "response.cancelled", gjson.GetBytes(cancelled, "type").String())
+		require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "done"))
+		require.NoError(t, <-serverErr)
+	})
+
+	t.Run("buffered non-cancel frame preserved across uncommitted retry attempt", func(t *testing.T) {
+		controlCtx, cancelControl := context.WithCancelCause(context.Background())
+		defer cancelControl(context.Canceled)
+		cfg := passthroughLifecycleConfig()
+		cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 5
+
+		upstream1 := &stagedPassthroughConnWithError{
+			stagedPassthroughConn: newStagedPassthroughConn(),
+			readErrCh:             make(chan error, 1),
+		}
+		upstream2 := newStagedPassthroughConn()
+		svc1 := newPassthroughLifecycleService(cfg, upstream1)
+		svc2 := newPassthroughLifecycleService(cfg, upstream2)
+		account := passthroughLifecycleAccount()
+
+		serverDone := make(chan error, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := coderws.Accept(w, r, nil)
+			if err != nil {
+				serverDone <- err
+				return
+			}
+			defer func() { _ = conn.CloseNow() }()
+			_, firstMsg, err := ReadOpenAIWSClientMessage(controlCtx, conn, 3*time.Second, coderws.StatusPolicyViolation, "missing")
+			if err != nil {
+				serverDone <- err
+				return
+			}
+			reader := NewOpenAIWSClientReader(conn)
+			defer func() {
+				_ = conn.CloseNow()
+				reader.Wait()
+			}()
+			reqCtx := WithOpenAIWSClientReader(controlCtx, reader)
+			ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ginCtx.Request = r.Clone(reqCtx)
+
+			err1 := svc1.ProxyResponsesWebSocketFromClient(reqCtx, ginCtx, conn, account, "sk-test", firstMsg, nil)
+			if err1 == nil || !IsOpenAIWSSilentRetrySafe(err1) {
+				serverDone <- fmt.Errorf("expected retryable error on attempt 1, got %v", err1)
+				return
+			}
+			serverDone <- svc2.ProxyResponsesWebSocketFromClient(reqCtx, ginCtx, conn, account, "sk-test", firstMsg, nil)
+		}))
+		defer server.Close()
+
+		clientConn := dialPassthroughLifecycleClient(t, server)
+		defer func() { _ = clientConn.CloseNow() }()
+		requirePassthroughUpstreamWrite(t, upstream1.stagedPassthroughConn, time.Second)
+
+		// Client sends session.update while Attempt 1 is still awaiting first downstream frame.
+		wCtx, cancelW := context.WithTimeout(context.Background(), time.Second)
+		require.NoError(t, clientConn.Write(wCtx, coderws.MessageText, []byte(`{"type":"session.update","session":{"model":"gpt-5.4"}}`)))
+		cancelW()
+		time.Sleep(60 * time.Millisecond)
+
+		// Fail Attempt 1 before any downstream write.
+		upstream1.readErrCh <- errors.New("upstream1 abrupt disconnect")
+
+		// Attempt 2 starts and sends response.created; buffered session.update must arrive on Attempt 2.
+		require.Equal(t, "response.create", gjson.GetBytes(requirePassthroughUpstreamWrite(t, upstream2, time.Second), "type").String())
+		upstream2.Send(`{"type":"response.created","response":{"id":"resp_attempt2"}}`)
+		_, err := readPassthroughLifecycleFrame(t, clientConn, time.Second)
+		require.NoError(t, err)
+
+		bufferedFrame := requirePassthroughUpstreamWrite(t, upstream2, time.Second)
+		require.Equal(t, "session.update", gjson.GetBytes(bufferedFrame, "type").String())
+
+		upstream2.Send(`{"type":"response.completed","response":{"id":"resp_attempt2","usage":{"input_tokens":2,"output_tokens":1}}}`)
+		_, err = readPassthroughLifecycleFrame(t, clientConn, time.Second)
+		require.NoError(t, err)
+		require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "done"))
+		require.NoError(t, <-serverDone)
+	})
+}
+
+func TestPassthroughLifecycle_BinaryJSONTerminalDisarmsDeadlineAndUnlocksNextTurn(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	controlCtx, cancelControl := context.WithCancelCause(context.Background())
+	defer cancelControl(context.Canceled)
+	cfg := passthroughLifecycleConfig()
+	cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 1
+	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 1
+	cfg.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds = 3
+	upstream := newStagedPassthroughConn()
+
+	var (
+		mu          sync.Mutex
+		turnResults []*OpenAIForwardResult
+	)
+	hooks := &OpenAIWSIngressHooks{
+		AfterTurn: func(_ int, res *OpenAIForwardResult, turnErr error) {
+			require.NoError(t, turnErr)
+			mu.Lock()
+			turnResults = append(turnResults, res)
+			mu.Unlock()
+		},
+	}
+
+	server, serverErr := startPassthroughLifecycleServerWithHooks(
+		t,
+		controlCtx,
+		newPassthroughLifecycleService(cfg, upstream),
+		passthroughLifecycleAccount(),
+		hooks,
+	)
+	defer server.Close()
+	clientConn := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = clientConn.CloseNow() }()
+	requirePassthroughUpstreamWrite(t, upstream, time.Second)
+
+	// Send Turn 1 terminal as a binary JSON frame.
+	upstream.frames <- stagedPassthroughFrame{
+		messageType: coderws.MessageBinary,
+		payload:     []byte(`{"type":"response.completed","response":{"id":"resp_bin_1","model":"gpt-5.1","usage":{"input_tokens":9,"output_tokens":4}}}`),
+	}
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 2*time.Second)
+	msgType, payload, err := clientConn.Read(readCtx)
+	cancelRead()
+	require.NoError(t, err)
+	require.Equal(t, coderws.MessageBinary, msgType)
+	require.Equal(t, "resp_bin_1", gjson.GetBytes(payload, "response.id").String())
+
+	// Wait past the 1s first-output/active-read timeout to prove deadline was disarmed.
+	time.Sleep(1200 * time.Millisecond)
+
+	// Turn 2 must NOT be rejected as overlapping response.create.
+	wCtx, cancelW := context.WithTimeout(context.Background(), time.Second)
+	require.NoError(t, clientConn.Write(wCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_bin_1"}`)))
+	cancelW()
+	requirePassthroughUpstreamWrite(t, upstream, time.Second)
+	upstream.Send(`{"type":"response.completed","response":{"id":"resp_bin_2","model":"gpt-5.1","usage":{"input_tokens":3,"output_tokens":2}}}`)
+	completed2, err := readPassthroughLifecycleFrame(t, clientConn, 2*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "resp_bin_2", gjson.GetBytes(completed2, "response.id").String())
+
+	require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "done"))
+	require.NoError(t, <-serverErr)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, turnResults, 2)
+	require.Equal(t, 9, turnResults[0].Usage.InputTokens)
+	require.Equal(t, 4, turnResults[0].Usage.OutputTokens)
+	require.Equal(t, 3, turnResults[1].Usage.InputTokens)
+	require.Equal(t, 2, turnResults[1].Usage.OutputTokens)
+}
+
+func TestOpenAIFirstOutputTimeoutForEffort_HighEffortOnlyConfig(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 0
+	cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds = 90
+	svc := &OpenAIGatewayService{cfg: cfg}
+
+	require.Zero(t, svc.openAIFirstOutputTimeoutForEffort(""))
+	require.Zero(t, svc.openAIFirstOutputTimeoutForEffort("low"))
+	require.Zero(t, svc.openAIFirstOutputTimeoutForEffort("medium"))
+	require.Equal(t, 90*time.Second, svc.openAIFirstOutputTimeoutForEffort("high"))
+	require.Equal(t, 90*time.Second, svc.openAIFirstOutputTimeoutForEffort("xhigh"))
+	require.Equal(t, 90*time.Second, svc.openAIFirstOutputTimeoutForEffort("MAX"))
+
+	// Matches HTTP resolver behavior.
+	highCtx := context.WithValue(context.Background(), openAIHighEffortContextKey{}, true)
+	require.Equal(t, svc.openAIFirstOutputTimeout(highCtx), svc.openAIFirstOutputTimeoutForEffort("high"))
+	require.Equal(t, svc.openAIFirstOutputTimeout(context.Background()), svc.openAIFirstOutputTimeoutForEffort("medium"))
 }
