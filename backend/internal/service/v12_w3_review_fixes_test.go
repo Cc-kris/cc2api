@@ -840,3 +840,138 @@ func TestV12W3_SafeUpstreamURL_SchemeAllowlistAndPortValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestV12W3_QueryAndPlainSecretKeyAlignment_AndHyphenatedNoOverlap(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "authorization_bearer_header",
+			input: "Authorization: Bearer my-secret-token-123",
+			want:  "Authorization: [REDACTED]",
+		},
+		{
+			name:  "proxy_authorization_header",
+			input: "Proxy-Authorization: Basic dXNlcjpwYXNz",
+			want:  "Proxy-Authorization: [REDACTED]",
+		},
+		{
+			name:  "x_api_key_header",
+			input: "x-api-key: secret",
+			want:  "x-api-key: [REDACTED]",
+		},
+		{
+			name:  "x_goog_api_key_header",
+			input: "x-goog-api-key: secret-goog",
+			want:  "x-goog-api-key: [REDACTED]",
+		},
+		{
+			name:  "x_auth_token_header",
+			input: "x-auth-token: secret-auth",
+			want:  "x-auth-token: [REDACTED]",
+		},
+		{
+			name:  "free_text_secret_with_hash",
+			input: "secret=example#suffix",
+			want:  "secret=[REDACTED]",
+		},
+		{
+			name:  "free_text_password_with_ampersand",
+			input: "password=example&suffix",
+			want:  "password=[REDACTED]",
+		},
+		{
+			name:  "free_text_hyphenated_secret_keys",
+			input: "access-token=tok1 refresh-token=tok2 client-secret=sec3 private-key=pk4 secret-key=sk5 passphrase=pp6",
+			want:  "access-token=[REDACTED] refresh-token=[REDACTED] client-secret=[REDACTED] private-key=[REDACTED] secret-key=[REDACTED] passphrase=[REDACTED]",
+		},
+		{
+			name:  "query_access_token_hyphenated_preserves_following_param",
+			input: "?access-token=abc&foo=bar",
+			want:  "?access-token=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_refresh_token_hyphenated_preserves_following_param",
+			input: "?refresh-token=abc&foo=bar",
+			want:  "?refresh-token=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_id_token_and_session_token_hyphenated_preserve_following_param",
+			input: "?id-token=abc&session-token=def&foo=bar",
+			want:  "?id-token=[REDACTED]&session-token=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_x_api_key_preserves_following_param_and_equals",
+			input: "?x-api-key=abc&foo=bar",
+			want:  "?x-api-key=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_x_goog_api_key_and_x_auth_token_preserve_following_param",
+			input: "?x-goog-api-key=abc&x-auth-token=def&foo=bar",
+			want:  "?x-goog-api-key=[REDACTED]&x-auth-token=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_api_key_variants_preserve_following_param",
+			input: "?api-key=a&api_key=b&apikey=c&key=d&foo=bar",
+			want:  "?api-key=[REDACTED]&api_key=[REDACTED]&apikey=[REDACTED]&key=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_client_secret_hyphenated_and_underscored_preserve_following_param",
+			input: "?client-secret=abc&client_secret=def&foo=bar",
+			want:  "?client-secret=[REDACTED]&client_secret=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_private_key_underscored_and_hyphenated_preserve_following_param",
+			input: "?private_key=abc&private-key=def&foo=bar",
+			want:  "?private_key=[REDACTED]&private-key=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_secret_key_underscored_and_hyphenated_preserve_following_param",
+			input: "?secret_key=abc&secret-key=def&foo=bar",
+			want:  "?secret_key=[REDACTED]&secret-key=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_passphrase_and_auth_preserve_following_param",
+			input: "?passphrase=abc&auth=def&foo=bar",
+			want:  "?passphrase=[REDACTED]&auth=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_proxy_authorization_and_set_cookie_preserve_following_param",
+			input: "?proxy-authorization=abc&set-cookie=def&foo=bar",
+			want:  "?proxy-authorization=[REDACTED]&set-cookie=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_empty_hyphenated_values_do_not_consume_following_param",
+			input: "?access-token=&x-api-key=&foo=bar",
+			want:  "?access-token=&x-api-key=&foo=bar",
+		},
+		{
+			name:  "max_tokens_budget_unchanged",
+			input: "max_tokens=4096",
+			want:  "max_tokens=4096",
+		},
+		{
+			name:  "combined_headers_free_text_aligned_query_and_max_tokens",
+			input: "Authorization: Bearer tok123 x-api-key: secret secret=example#suffix password=example&suffix url=https://api.example.com/v1?access-token=abc&x-api-key=def&private_key=ghi&secret_key=jkl&passphrase=mno&foo=bar#frag max_tokens=4096",
+			want:  "Authorization: [REDACTED] x-api-key: [REDACTED] secret=[REDACTED] password=[REDACTED] url=https://api.example.com/v1?access-token=[REDACTED]&x-api-key=[REDACTED]&private_key=[REDACTED]&secret_key=[REDACTED]&passphrase=[REDACTED]&foo=bar#frag max_tokens=4096",
+		},
+		{
+			name:  "non_json_quoted_aligned_keys",
+			input: `err {"private_key":"pk1","secret_key":"sk1","passphrase":"pp1","x-auth-token":"xt1","access-token":"at1"}`,
+			want:  `err {"private_key":"[REDACTED]","secret_key":"[REDACTED]","passphrase":"[REDACTED]","x-auth-token":"[REDACTED]","access-token":"[REDACTED]"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeOpsErrorText(tc.input)
+			require.Equal(t, tc.want, got)
+			// Redaction must remain idempotent on repeated sanitization passes.
+			require.Equal(t, tc.want, SanitizeOpsErrorText(got))
+		})
+	}
+}

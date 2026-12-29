@@ -22,19 +22,29 @@ var geminiCredentialPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`AIza[0-9A-Za-z_-]{35}`),
 }
 
+const (
+	// Shared sensitive key alternations so query-parameter, quoted, and plain-text
+	// key-value redaction stay aligned without drift.
+	opsSecretPlainKeyNames      = `api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd|passphrase|cookie`
+	opsSecretHeaderKeyNames     = `(?:proxy[_-]?)?authorization|x[_-]?api[_-]?key|x[_-]?goog[_-]?api[_-]?key|x[_-]?auth[_-]?token|set[_-]?cookie`
+	opsSecretQueryExtraKeyNames = `key|auth|sig|signature|session(?:[_-]?id)?`
+	opsSecretQuotedKeyNames     = opsSecretPlainKeyNames + `|` + opsSecretHeaderKeyNames
+	opsSecretQueryKeyNames      = opsSecretQuotedKeyNames + `|` + opsSecretQueryExtraKeyNames
+)
+
 var (
 	opsSecretGOCSPXPattern         = regexp.MustCompile(`GOCSPX-[0-9A-Za-z_-]{24,}`)
-	opsSecretAuthHeaderPattern     = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_?&])((?:proxy-)?authorization)\s*[:=]\s*(?:(?:bearer|basic|token|digest|apikey)\s+)?[^\s,"';\r\n\}]+`)
+	opsSecretAuthHeaderPattern     = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_?&-])((?:proxy[_-])?authorization)\s*[:=]\s*(?:(?:bearer|basic|token|digest|apikey)\s+)?[^\s,"';\r\n\}]+`)
 	opsSecretBearerPattern         = regexp.MustCompile(`(?i)\bbearer\s+[^\s,"';\r\n\}]+`)
 	opsSecretCookieHeaderPattern   = regexp.MustCompile(`(?i)\b((?:set-)?cookie)\s*:\s*[^\r\n"]+`)
-	opsSecretAPIKeyHeaderPattern   = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_?&])(x-api-key|x-goog-api-key|api-key|x-auth-token)\s*[:=]\s*[^\s,"';\r\n\}]+`)
+	opsSecretAPIKeyHeaderPattern   = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_?&-])(x[_-]api[_-]key|x[_-]goog[_-]api[_-]key|api-key|x[_-]auth[_-]token)\s*[:=]\s*[^\s,"';\r\n\}]+`)
 	opsSecretTokenPrefixPattern    = regexp.MustCompile(`(?i)\b(?:sk|ak|pk|rk|ya29|ghp|gho|ghu|ghs|github_pat|xox[baprs])[-_.A-Za-z0-9]{8,}\b`)
 	opsSecretAWSKeyPattern         = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
 	opsSecretJWTPattern            = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{5,})?\b`)
 	opsSecretURLUserinfoPattern    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@"'<>]+@)`)
-	opsSecretQueryParamPattern     = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|x[_-]?api[_-]?key|x[_-]?goog[_-]?api[_-]?key|x[_-]?auth[_-]?token|key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|secret|client[_-]?secret|password|passwd|auth|authorization|sig|signature|session(?:[_-]?id|[_-]?token)?|cookie)=)([^&#\s,"'<>]+)`)
-	opsSecretKeyValueQuotedPattern = regexp.MustCompile(`(?i)("(?:api_key|apikey|token|access_token|refresh_token|id_token|session_token|secret|client_secret|private_key|password|passwd|passphrase|secret_key|authorization|proxy-authorization|x-api-key|x-goog-api-key|cookie|set-cookie)"\s*:\s*")([^"]*)(")`)
-	opsSecretKeyValuePlainPattern  = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_?&])(api_key|apikey|token|access_token|refresh_token|id_token|session_token|secret|client_secret|private_key|password|passwd|passphrase|secret_key|cookie)\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,"';\r\n\}]+)`)
+	opsSecretQueryParamPattern     = regexp.MustCompile(`(?i)([?&](?:` + opsSecretQueryKeyNames + `)=)([^&#\s,"'<>]+)`)
+	opsSecretKeyValueQuotedPattern = regexp.MustCompile(`(?i)("(?:` + opsSecretQuotedKeyNames + `)"\s*:\s*")([^"]*)(")`)
+	opsSecretKeyValuePlainPattern  = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_?&-])(` + opsSecretPlainKeyNames + `)\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,"';\r\n\}]+)`)
 	proxyNameCredentialPattern     = regexp.MustCompile(`(?i)\b(?:user(?:name)?|pass(?:word|wd)?|pwd|auth|cred(?:ential)?|secret|token|api[_-]?key|cookie)\s*[:=]`)
 )
 
