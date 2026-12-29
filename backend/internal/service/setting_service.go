@@ -193,6 +193,19 @@ type DefaultSubscriptionGroupReader interface {
 // proxyURLs maps proxy ID to resolved URL for provider-level proxy support.
 type WebSearchManagerBuilder func(cfg *WebSearchEmulationConfig, proxyURLs map[int64]string)
 
+type cachedOpenAIQuotaAutoPauseSettings struct {
+	settings  OpsOpenAIAccountQuotaAutoPauseSettings
+	expiresAt int64
+	known     bool
+}
+
+const (
+	openAIQuotaAutoPauseSettingsCacheTTL   = 60 * time.Second
+	openAIQuotaAutoPauseSettingsErrorTTL   = 5 * time.Second
+	openAIQuotaAutoPauseSettingsDBTimeout  = 5 * time.Second
+	openAIQuotaAutoPauseSettingsRefreshKey = "openai_quota_auto_pause_settings"
+)
+
 // SettingService 系统设置服务
 type SettingService struct {
 	scopedAdminKeyRepo             ScopedAdminKeyRepository
@@ -236,6 +249,12 @@ type SettingService struct {
 	// 面板每个认证请求都会读取，禁止在热路径上直接访问 DB。
 	panelRateLimitCache atomic.Value
 	panelRateLimitSF    singleflight.Group
+
+	// openAIQuotaAutoPauseSettingsCache 缓存全局 OpenAI 配额自动暂停阈值（SWR 模式）。
+	// 调度热路径非阻塞读取 atomic.Value，过期时通过 singleflight 后台刷新；
+	// Ops 写入成功后通过 SetOpenAIQuotaAutoPauseSettings 写穿透，存储错误绝不伪造关闭默认值。
+	openAIQuotaAutoPauseSettingsCache atomic.Value // *cachedOpenAIQuotaAutoPauseSettings
+	openAIQuotaAutoPauseSettingsSF    singleflight.Group
 }
 
 type cachedGroupUsageRollupRuntime struct {
@@ -2814,6 +2833,15 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 		enabled:   settings.OpenAIAdvancedSchedulerEnabled,
 		expiresAt: time.Now().Add(openAIAdvancedSchedulerSettingCacheTTL).UnixNano(),
 	})
+	// 标记配额自动暂停缓存过期以触发下次后台刷新，同时保留已确认的旧值，绝不清空伪造关闭态。
+	s.openAIQuotaAutoPauseSettingsSF.Forget(openAIQuotaAutoPauseSettingsRefreshKey)
+	if cached, _ := s.openAIQuotaAutoPauseSettingsCache.Load().(*cachedOpenAIQuotaAutoPauseSettings); cached != nil && cached.known {
+		s.openAIQuotaAutoPauseSettingsCache.Store(&cachedOpenAIQuotaAutoPauseSettings{
+			settings:  cached.settings,
+			expiresAt: 0,
+			known:     true,
+		})
+	}
 	if s.cfg != nil {
 		s.cfg.SetForwardedClientIPSettings(settings.APIKeyACLTrustForwardedIP, settings.ForwardedClientIPHeaders)
 	}
@@ -5764,6 +5792,129 @@ func (s *SettingService) GetClaudeCodeVersionBounds(ctx context.Context) (min, m
 		return "", ""
 	}
 	return b.min, b.max
+}
+
+// GetOpenAIQuotaAutoPauseSettings 返回全局默认的 OpenAI 账号配额自动暂停阈值。
+// 该方法位于调度热路径，采用 SWR（stale-while-revalidate）非阻塞设计：
+//   - 命中新鲜缓存：立即返回；
+//   - 缓存过期或尚未预热：返回最近一次确认值（冷缓存返回零值）并通过 singleflight 后台异步刷新。
+// 启动预热或需要同步读取持久化值的调用方请使用 WarmOpenAIQuotaAutoPauseSettings。
+func (s *SettingService) GetOpenAIQuotaAutoPauseSettings(ctx context.Context) OpsOpenAIAccountQuotaAutoPauseSettings {
+	if s == nil {
+		return OpsOpenAIAccountQuotaAutoPauseSettings{}
+	}
+	cached, _ := s.openAIQuotaAutoPauseSettingsCache.Load().(*cachedOpenAIQuotaAutoPauseSettings)
+	now := time.Now().UnixNano()
+	if cached != nil && now < cached.expiresAt {
+		return cached.settings
+	}
+	s.openAIQuotaAutoPauseSettingsSF.DoChan(openAIQuotaAutoPauseSettingsRefreshKey, func() (any, error) {
+		s.refreshOpenAIQuotaAutoPauseSettings(context.Background())
+		return nil, nil
+	})
+	if cached != nil && cached.known {
+		return cached.settings
+	}
+	return OpsOpenAIAccountQuotaAutoPauseSettings{}
+}
+
+// WarmOpenAIQuotaAutoPauseSettings 同步加载全局配额自动暂停阈值到进程内缓存。
+// 供启动装配与测试同步预热使用。
+func (s *SettingService) WarmOpenAIQuotaAutoPauseSettings(ctx context.Context) OpsOpenAIAccountQuotaAutoPauseSettings {
+	if s == nil {
+		return OpsOpenAIAccountQuotaAutoPauseSettings{}
+	}
+	s.refreshOpenAIQuotaAutoPauseSettings(ctx)
+	cached, _ := s.openAIQuotaAutoPauseSettingsCache.Load().(*cachedOpenAIQuotaAutoPauseSettings)
+	if cached == nil || !cached.known {
+		return OpsOpenAIAccountQuotaAutoPauseSettings{}
+	}
+	return cached.settings
+}
+
+// refreshOpenAIQuotaAutoPauseSettings 从存储加载最新配置并更新内存缓存。
+// 任何存储读取或 JSON 解析失败都不得伪造“关闭”默认值覆盖已确认配置：
+//   - 若存在历史确认值，保留历史确认值并以短 error TTL 重试；
+//   - 若尚无历史确认值，记录 known=false 并以短 error TTL 限流重试，不把错误伪装为已确认关闭。
+func (s *SettingService) refreshOpenAIQuotaAutoPauseSettings(ctx context.Context) {
+	if s == nil || s.settingRepo == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openAIQuotaAutoPauseSettingsDBTimeout)
+	defer cancel()
+
+	prior, _ := s.openAIQuotaAutoPauseSettingsCache.Load().(*cachedOpenAIQuotaAutoPauseSettings)
+	raw, err := s.settingRepo.GetValue(dbCtx, SettingKeyOpsAdvancedSettings)
+	if err == nil {
+		cfg := defaultOpsAdvancedSettings()
+		trimmed := strings.TrimSpace(raw)
+		if trimmed != "" {
+			if jsonErr := json.Unmarshal([]byte(trimmed), cfg); jsonErr != nil {
+				// JSON 损坏按读取错误处理：保留先前确认值并以短 TTL 重试，不伪造关闭默认值。
+				if prior != nil && prior.known {
+					s.openAIQuotaAutoPauseSettingsCache.Store(&cachedOpenAIQuotaAutoPauseSettings{
+						settings:  prior.settings,
+						expiresAt: time.Now().Add(openAIQuotaAutoPauseSettingsErrorTTL).UnixNano(),
+						known:     true,
+					})
+				} else {
+					s.openAIQuotaAutoPauseSettingsCache.Store(&cachedOpenAIQuotaAutoPauseSettings{
+						expiresAt: time.Now().Add(openAIQuotaAutoPauseSettingsErrorTTL).UnixNano(),
+						known:     false,
+					})
+				}
+				return
+			}
+			normalizeOpsAdvancedSettings(cfg)
+		}
+		s.openAIQuotaAutoPauseSettingsCache.Store(&cachedOpenAIQuotaAutoPauseSettings{
+			settings:  cfg.OpenAIAccountQuotaAutoPause,
+			expiresAt: time.Now().Add(openAIQuotaAutoPauseSettingsCacheTTL).UnixNano(),
+			known:     true,
+		})
+		return
+	}
+
+	if errors.Is(err, ErrSettingNotFound) {
+		s.openAIQuotaAutoPauseSettingsCache.Store(&cachedOpenAIQuotaAutoPauseSettings{
+			settings:  OpsOpenAIAccountQuotaAutoPauseSettings{},
+			expiresAt: time.Now().Add(openAIQuotaAutoPauseSettingsCacheTTL).UnixNano(),
+			known:     true,
+		})
+		return
+	}
+
+	// 真实存储失败：绝不伪造关闭默认值。
+	if prior != nil && prior.known {
+		s.openAIQuotaAutoPauseSettingsCache.Store(&cachedOpenAIQuotaAutoPauseSettings{
+			settings:  prior.settings,
+			expiresAt: time.Now().Add(openAIQuotaAutoPauseSettingsErrorTTL).UnixNano(),
+			known:     true,
+		})
+		return
+	}
+	s.openAIQuotaAutoPauseSettingsCache.Store(&cachedOpenAIQuotaAutoPauseSettings{
+		expiresAt: time.Now().Add(openAIQuotaAutoPauseSettingsErrorTTL).UnixNano(),
+		known:     false,
+	})
+}
+
+// SetOpenAIQuotaAutoPauseSettings 将已持久化的最新阈值直接写穿透到进程内缓存。
+func (s *SettingService) SetOpenAIQuotaAutoPauseSettings(settings OpsOpenAIAccountQuotaAutoPauseSettings) {
+	if s == nil {
+		return
+	}
+	settings.DefaultThreshold5h = clampOpsQuotaAutoPauseThreshold(settings.DefaultThreshold5h)
+	settings.DefaultThreshold7d = clampOpsQuotaAutoPauseThreshold(settings.DefaultThreshold7d)
+	s.openAIQuotaAutoPauseSettingsSF.Forget(openAIQuotaAutoPauseSettingsRefreshKey)
+	s.openAIQuotaAutoPauseSettingsCache.Store(&cachedOpenAIQuotaAutoPauseSettings{
+		settings:  settings,
+		expiresAt: time.Now().Add(openAIQuotaAutoPauseSettingsCacheTTL).UnixNano(),
+		known:     true,
+	})
 }
 
 // GetRectifierSettings 获取请求整流器配置

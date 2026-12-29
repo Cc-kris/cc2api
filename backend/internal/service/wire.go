@@ -863,7 +863,7 @@ func ProvideAPIKeyService(
 	return svc
 }
 
-// ProvideOpsService creates OpsService and injects optional secret encryption dependencies.
+// ProvideOpsService creates OpsService and injects optional secret encryption and quota cache sink dependencies.
 func ProvideOpsService(
 	opsRepo OpsRepository,
 	settingRepo SettingRepository,
@@ -879,10 +879,15 @@ func ProvideOpsService(
 	encryptor SecretEncryptor,
 	authCacheInvalidationWorker *AuthCacheInvalidationWorker,
 	apiKeyService *APIKeyService,
+	settingService *SettingService,
 ) *OpsService {
 	svc := NewOpsService(opsRepo, settingRepo, cfg, accountRepo, userRepo, concurrencyService, gatewayService, openAIGatewayService, geminiCompatService, antigravityGatewayService, systemLogSink)
 	svc.SetSecretEncryptor(encryptor)
 	svc.SetAuthCacheInvalidationHealthDeps(authCacheInvalidationWorker, apiKeyService)
+	if settingService != nil {
+		svc.SetOpenAIQuotaAutoPauseSettingsSink(settingService.SetOpenAIQuotaAutoPauseSettings)
+		settingService.WarmOpenAIQuotaAutoPauseSettings(context.Background())
+	}
 	svc.StartAIAnalysisWorker()
 	return svc
 }

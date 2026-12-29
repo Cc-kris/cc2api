@@ -1052,6 +1052,8 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		service.GrokModelQuotaClearGenerationExtraKey,
 		"codex_primary_used_percent",
 		"codex_secondary_used_percent",
+		"codex_primary_window_minutes",
+		"codex_secondary_window_minutes",
 		"codex_primary_reset_at",
 		"codex_secondary_reset_at",
 		"codex_primary_reset_after_seconds",

@@ -74,7 +74,7 @@ func (s *RateLimitService) PreviewOpenAISchedulerScores(ctx context.Context, pag
 		}
 	}
 	gateway := &OpenAIGatewayService{cfg: s.cfg, rateLimitService: s}
-	controls := OpenAISchedulerSettings{}
+	controls := defaultOpenAISchedulerSettings()
 	advanced := gateway.isOpenAIAdvancedSchedulerEnabled(ctx)
 	if advanced {
 		controls = gateway.schedulerControls(ctx)

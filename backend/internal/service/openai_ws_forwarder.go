@@ -5194,6 +5194,8 @@ func (s *OpenAIGatewayService) SelectAccountByPreviousResponseID(
 	if s == nil {
 		return nil, nil
 	}
+	ctx = s.withOpenAIQuotaAutoPauseContext(ctx)
+	ctx = s.withOpenAIGroupPrivacyRequirement(ctx, groupID)
 	responseID := strings.TrimSpace(previousResponseID)
 	if responseID == "" {
 		return nil, nil
@@ -5227,15 +5229,61 @@ func (s *OpenAIGatewayService) SelectAccountByPreviousResponseID(
 		_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
 		return nil, nil
 	}
+	if !s.openAIAccountMatchesCurrentGroup(ctx, account, groupID) {
+		return nil, nil
+	}
+	if s.openAIGroupRequiresPrivacySet(ctx, groupID) && !account.IsPrivacySet() {
+		return nil, nil
+	}
 	// previous_response_id 粘连到的账号同样要过退役判定，否则 OAuth 账号上的 gpt-5.5 会话
 	// 会一直粘在被上游拒绝的账号上（V02-T18）。
 	if requestedModel != "" && !supportsOpenAIRequestModel(account, requestedModel, requireCompact) {
 		return nil, nil
 	}
-	account = s.recheckSelectedOpenAIAccountFromDB(ctx, account, requestedModel, requireCompact)
-	if account == nil {
-		_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
+	// Quota auto-pause must gate previous_response_id at both the snapshot and
+	// DB-recheck stages; auto-pause is transient, so preserve the response binding.
+	if paused, reason := shouldAutoPauseOpenAIAccountByQuota(ctx, account); paused {
+		logOpenAIAccountAutoPausedByQuota(ctx, account, reason)
 		return nil, nil
+	}
+	if s.schedulerSnapshot != nil && s.accountRepo != nil {
+		if err := reserveOpenAISelectionAttempt(ctx, true); err != nil {
+			rememberOpenAISelectionFailure(ctx, err)
+			return nil, nil
+		}
+		latest, latestErr := s.accountRepo.GetByID(ctx, account.ID)
+		if latestErr != nil || latest == nil || latest.ID != account.ID {
+			_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
+			return nil, nil
+		}
+		if shouldClearStickySession(latest, requestedModel) || !latest.IsOpenAI() || !latest.IsSchedulable() {
+			_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
+			return nil, nil
+		}
+		if !s.openAIAccountMatchesCurrentGroup(ctx, latest, groupID) {
+			return nil, nil
+		}
+		if s.openAIGroupRequiresPrivacySet(ctx, groupID) && !latest.IsPrivacySet() {
+			return nil, nil
+		}
+		if requestedModel != "" && !supportsOpenAIRequestModel(latest, requestedModel, requireCompact) {
+			return nil, nil
+		}
+		if paused, reason := shouldAutoPauseOpenAIAccountByQuota(ctx, latest); paused {
+			logOpenAIAccountAutoPausedByQuota(ctx, latest, reason)
+			return nil, nil
+		}
+		account = s.validateOpenAIDBAccount(ctx, latest, requestedModel, requireCompact)
+		if account == nil {
+			_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
+			return nil, nil
+		}
+	} else {
+		account = s.recheckSelectedOpenAIAccountFromDB(ctx, account, requestedModel, requireCompact)
+		if account == nil {
+			_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
+			return nil, nil
+		}
 	}
 	// 兜底：若上游 compact 能力刚被探测为不支持，但 sticky 还在，需要主动放弃。
 	if requireCompact && openAICompactSupportTier(account) == 0 {
