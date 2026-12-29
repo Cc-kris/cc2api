@@ -1460,8 +1460,165 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_ForwardDirect_UpstreamRequest
 	result, err := svc.forwardAnthropicAPIKeyPassthrough(context.Background(), c, account, []byte(`{"model":"x"}`), "x", "x", false, time.Now())
 	require.Nil(t, result)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "upstream request failed")
-	require.Equal(t, http.StatusBadGateway, rec.Code)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+	require.True(t, failoverErr.ShouldRetryNextAccount())
+	// 传输层错误交给 handler failover，service 不得写响应。
+	require.False(t, c.Writer.Written())
+}
+
+func TestGatewayService_AnthropicPassthrough_NonStreamingNonJSON2xxFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("invalid_json_2xx_triggers_502_failover_and_single_handle_upstream_error", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			statusCode  int
+			body        string
+			poolMode    bool
+			retryCodes  []any
+			wantRetry   bool
+			wantEvicts  int
+		}{
+			{
+				name:       "non_pool_plain_text_200",
+				statusCode: http.StatusOK,
+				body:       "(upstream request failed)",
+				wantRetry:  false,
+				wantEvicts: 1,
+			},
+			{
+				name:       "non_pool_trailing_garbage_200",
+				statusCode: http.StatusOK,
+				body:       `{"id":"msg_1"} trailing`,
+				wantRetry:  false,
+				wantEvicts: 1,
+			},
+			{
+				name:       "pool_default_retryable_includes_502",
+				statusCode: http.StatusCreated,
+				body:       "<html>Bad Gateway</html>",
+				poolMode:   true,
+				wantRetry:  true,
+				wantEvicts: 0, // pool mode skips local temp-unsched writes
+			},
+			{
+				name:       "pool_custom_retryable_excludes_502",
+				statusCode: http.StatusOK,
+				body:       "<html>Bad Gateway</html>",
+				poolMode:   true,
+				retryCodes: []any{float64(http.StatusTooManyRequests), float64(http.StatusServiceUnavailable)},
+				wantRetry:  false,
+				wantEvicts: 0,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+				creds := map[string]any{
+					"api_key":                    "sk-ant-test",
+					"temp_unschedulable_enabled": true,
+					"temp_unschedulable_rules": []any{
+						map[string]any{
+							"error_code":       float64(http.StatusBadGateway),
+							"keywords":         []any{"upstream request failed", "trailing", "Bad Gateway"},
+							"duration_minutes": float64(5),
+						},
+					},
+				}
+				if tc.poolMode {
+					creds["pool_mode"] = true
+					if tc.retryCodes != nil {
+						creds["pool_mode_retry_status_codes"] = tc.retryCodes
+					}
+				}
+				account := &Account{
+					ID:          5101,
+					Name:        "anth-pass-nonjson",
+					Platform:    PlatformAnthropic,
+					Type:        AccountTypeAPIKey,
+					Status:      StatusActive,
+					Schedulable: true,
+					Credentials: creds,
+				}
+				repo := &ac150NonJSONAccountRepoStub{}
+				svc := &GatewayService{
+					cfg:              &config.Config{},
+					rateLimitService: NewRateLimitService(repo, nil, &config.Config{}, nil, nil),
+				}
+				resp := &http.Response{
+					StatusCode: tc.statusCode,
+					Header: http.Header{
+						"Content-Type": []string{"text/plain; charset=utf-8"},
+						"X-Request-Id": []string{"rid-pass-nonjson"},
+						"Retry-After":  []string{"12"},
+					},
+					Body: io.NopCloser(strings.NewReader(tc.body)),
+				}
+
+				usage, rawBody, contentType, err := svc.handleNonStreamingResponseAnthropicAPIKeyPassthrough(context.Background(), resp, c, account)
+				require.Nil(t, usage)
+				require.Nil(t, rawBody)
+				require.Empty(t, contentType)
+
+				var failoverErr *UpstreamFailoverError
+				require.ErrorAs(t, err, &failoverErr)
+				require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+				require.Equal(t, tc.body, string(failoverErr.ResponseBody))
+				require.Equal(t, "text/plain; charset=utf-8", failoverErr.ResponseHeaders.Get("Content-Type"))
+				require.Equal(t, "rid-pass-nonjson", failoverErr.ResponseHeaders.Get("X-Request-Id"))
+				require.Equal(t, "12", failoverErr.ResponseHeaders.Get("Retry-After"))
+				require.Equal(t, tc.wantRetry, failoverErr.RetryableOnSameAccount)
+				require.False(t, c.Writer.Written())
+				require.Empty(t, rec.Body.String())
+				require.Len(t, repo.tempUnschedIDs, tc.wantEvicts, "HandleUpstreamError must execute once")
+			})
+		}
+	})
+
+	t.Run("valid_json_200_unchanged", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+		body := `{"id":"msg_ok","type":"message","usage":{"input_tokens":7,"output_tokens":4}}`
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+		svc := &GatewayService{cfg: &config.Config{}}
+		usage, rawBody, contentType, err := svc.handleNonStreamingResponseAnthropicAPIKeyPassthrough(context.Background(), resp, c, &Account{ID: 5102, Platform: PlatformAnthropic, Type: AccountTypeAPIKey})
+		require.NoError(t, err)
+		require.NotNil(t, usage)
+		require.Equal(t, 7, usage.InputTokens)
+		require.Equal(t, 4, usage.OutputTokens)
+		require.Equal(t, "application/json", contentType)
+		require.JSONEq(t, body, string(rawBody))
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.JSONEq(t, body, rec.Body.String())
+	})
+
+	t.Run("non_2xx_skips_json_failover_validation", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+		resp := &http.Response{
+			StatusCode: http.StatusNotModified,
+			Header:     http.Header{"Content-Type": []string{"text/plain"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}
+		svc := &GatewayService{cfg: &config.Config{}}
+		usage, rawBody, _, err := svc.handleNonStreamingResponseAnthropicAPIKeyPassthrough(context.Background(), resp, c, &Account{ID: 5103, Platform: PlatformAnthropic, Type: AccountTypeAPIKey})
+		require.NoError(t, err)
+		require.NotNil(t, usage)
+		require.Empty(t, rawBody)
+		require.Equal(t, http.StatusNotModified, rec.Code)
+	})
 }
 
 func TestGatewayService_AnthropicAPIKeyPassthrough_ForwardDirect_EmptyResponseBody(t *testing.T) {

@@ -214,6 +214,17 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		fs = NewFailoverState(h.maxAccountSwitchesGemini, false).WithAnyErrorFailover(c.Request.Context(), h.cfg)
 	}
 
+	sessionSlotAccounts := make(map[int64]*service.Account)
+	upstreamServedSession := false
+	defer func() {
+		if upstreamServedSession {
+			return
+		}
+		for _, acc := range sessionSlotAccounts {
+			h.gatewayService.ReleaseAccountSession(context.Background(), acc, selectionSessionHash)
+		}
+	}()
+
 	for {
 		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, selectionSessionHash, selectionModel, fs.FailedAccountIDs, "", int64(0))
 		if err != nil {
@@ -239,6 +250,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			}
 		}
 		account := selection.Account
+		sessionSlotAccounts[account.ID] = account
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		// 4. Acquire account concurrency slot
@@ -269,6 +281,8 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}
+			h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+			delete(sessionSlotAccounts, account.ID)
 			fs.FailedAccountIDs[account.ID] = struct{}{}
 			continue
 		}
@@ -337,6 +351,8 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, failoverErr, account)
 				switch action {
 				case FailoverContinue:
+					h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+					delete(sessionSlotAccounts, account.ID)
 					continue
 				case FailoverExhausted:
 					h.handleCCFailoverExhausted(c, fs.LastFailoverErr, streamStarted)
@@ -356,6 +372,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 
 		// 6. Record usage
+		upstreamServedSession = true
 		userAgent := c.GetHeader("User-Agent")
 		clientIP := middleware2.SecurityClientIP(c)
 		requestPayloadHash := service.HashUsageRequestPayload(body)

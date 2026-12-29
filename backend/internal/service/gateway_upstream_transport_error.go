@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
 
@@ -16,6 +18,12 @@ import (
 // unscheduled after a durable transport failure (matches the OpenAI-side
 // openAITransportErrorTempUnschedDuration).
 const gatewayTransportErrorTempUnschedDuration = 10 * time.Minute
+
+// gatewayTransportFailoverBody is the Anthropic-format error body attached to
+// the failover error for a transport-level failure. Kept identical to the
+// legacy inline 502 body so the client-visible payload is unchanged if
+// failover is ultimately exhausted.
+var gatewayTransportFailoverBody = []byte(`{"type":"error","error":{"type":"upstream_error","message":"Upstream request failed"}}`)
 
 // upstreamTransportErrorClass describes how to react to a transport-level upstream
 // failure — i.e. the HTTP round-trip never completed (proxy / DNS / TCP / TLS
@@ -110,4 +118,62 @@ func tempUnscheduleAccountForTransportError(ctx context.Context, repo AccountRep
 		zap.Time("until", until),
 		zap.String("reason", reason),
 	)
+}
+
+// handleUpstreamTransportError handles a transport-level upstream failure on
+// the Anthropic/Bedrock/compat forward paths (Do/DoWithTLS returned a non-HTTP
+// error: proxy / DNS / TCP / TLS). It:
+//  1. short-circuits client cancellation (context.Canceled) before Ops
+//     recording, failover, or eviction — the upstream never had a chance to
+//     exhibit a fault;
+//  2. records the failure in Ops error logs (status 0, kind=request_error),
+//     preserving caller-supplied path fields (UpstreamURL, Passthrough) and
+//     attaching account identity and proxy attribution;
+//  3. returns the original error without failover or eviction if the caller's
+//     own deadline expired, while treating an upstream-side DeadlineExceeded on
+//     a live request as a transient failover;
+//  4. for durable faults (expired/rejected proxy creds, dead proxy,
+//     DNS/routing) temporarily unschedules the account for 10 minutes via
+//     tempUnscheduleAccountForTransportError (independent of OpenAI's
+//     V12-R03 disable_openai_transport_error_cooldown toggle);
+//  5. returns *UpstreamFailoverError (502) without writing to the response so
+//     the handler owns failover or protocol-correct final error rendering.
+func (s *GatewayService) handleUpstreamTransportError(ctx context.Context, c *gin.Context, account *Account, err error, event OpsUpstreamErrorEvent) error {
+	if isClientCanceledTransportError(ctx, err) || errors.Is(err, context.Canceled) ||
+		(ctx != nil && errors.Is(ctx.Err(), context.Canceled)) ||
+		(c != nil && c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled)) {
+		return err
+	}
+
+	safeErr := sanitizeUpstreamErrorMessage(err.Error())
+	setOpsUpstreamError(c, 0, safeErr, "")
+	if account != nil {
+		event.Platform = account.Platform
+		event.AccountID = account.ID
+		event.AccountName = account.Name
+		event.ProxyID, event.ProxyName = opsUpstreamProxyAttribution(account)
+	}
+	event.UpstreamStatusCode = 0
+	event.Kind = "request_error"
+	event.Message = safeErr
+	appendOpsUpstreamError(c, event)
+
+	if errors.Is(err, context.DeadlineExceeded) &&
+		((ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) ||
+			(c != nil && c.Request != nil && errors.Is(c.Request.Context().Err(), context.DeadlineExceeded))) {
+		return err
+	}
+
+	if s != nil && ctx != nil {
+		s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
+	}
+
+	if classifyUpstreamTransportError(err).Persistent && s != nil {
+		tempUnscheduleAccountForTransportError(ctx, s.accountRepo, account, safeErr)
+	}
+
+	return &UpstreamFailoverError{
+		StatusCode:   http.StatusBadGateway,
+		ResponseBody: gatewayTransportFailoverBody,
+	}
 }

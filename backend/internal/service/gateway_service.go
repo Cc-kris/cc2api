@@ -3049,6 +3049,37 @@ func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *A
 	return allowed
 }
 
+const sessionLimitReleaseTimeout = 5 * time.Second
+
+// ReleaseAccountSession 立即释放会话槽（不等待空闲超时）
+// 供 handler 在请求最终失败（选号成功但转发失败/客户端中断）时调用：
+// 上游从未真正服务该会话，若继续占槽，max_sessions 受限的账号会被失败请求的
+// session hash 卡满整个空闲窗口，后续新会话全部被拒。
+// 适用条件与 checkAndRegisterSession 对齐；不适用账号为 no-op，幂等可安全重复调用。
+// 释放操作使用由 context.Background() 派生的有界超时上下文，避免客户端已断开导致释放失败或无限阻塞。
+func (s *GatewayService) ReleaseAccountSession(ctx context.Context, account *Account, sessionID string) {
+	if s == nil || s.sessionLimitCache == nil || account == nil || sessionID == "" {
+		return
+	}
+	if !account.IsAnthropicOAuthOrSetupToken() {
+		return
+	}
+	if account.GetMaxSessions() <= 0 {
+		return
+	}
+	baseCtx := context.Background()
+	if ctx != nil && ctx.Err() == nil {
+		baseCtx = ctx
+	}
+	releaseCtx, cancel := context.WithTimeout(baseCtx, sessionLimitReleaseTimeout)
+	defer cancel()
+	if err := s.sessionLimitCache.UnregisterSession(releaseCtx, account.ID, sessionID); err != nil {
+		slog.Debug("session_limit.release_failed",
+			"account_id", account.ID,
+			"error", err)
+	}
+}
+
 func (s *GatewayService) getSchedulableAccount(ctx context.Context, accountID int64) (*Account, error) {
 	if s.schedulerSnapshot != nil {
 		return s.schedulerSnapshot.GetAccount(ctx, accountID)
@@ -5418,32 +5449,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			// Ensure the client receives an error response (handlers assume Forward writes on non-failover errors).
-			safeErr := sanitizeUpstreamErrorMessage(err.Error())
-			setOpsUpstreamError(c, 0, safeErr, "")
-			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-				ProxyID:            opsUpstreamProxyID(account),
-				ProxyName:          opsUpstreamProxyName(account),
-				Platform:           account.Platform,
-				AccountID:          account.ID,
-				AccountName:        account.Name,
-				UpstreamStatusCode: 0,
-				UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
-				Kind:               "request_error",
-				Message:            safeErr,
+			return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
+				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
 			})
-			s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
-			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
-				return nil, foErr
-			}
-			c.JSON(http.StatusBadGateway, gin.H{
-				"type": "error",
-				"error": gin.H{
-					"type":    "upstream_error",
-					"message": "Upstream request failed",
-				},
-			})
-			return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 		}
 		acceptedWireBody = wireBody
 
@@ -5984,32 +5992,10 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			safeErr := sanitizeUpstreamErrorMessage(err.Error())
-			setOpsUpstreamError(c, 0, safeErr, "")
-			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-				ProxyID:            opsUpstreamProxyID(account),
-				ProxyName:          opsUpstreamProxyName(account),
-				Platform:           account.Platform,
-				AccountID:          account.ID,
-				AccountName:        account.Name,
-				UpstreamStatusCode: 0,
-				UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
-				Passthrough:        true,
-				Kind:               "request_error",
-				Message:            safeErr,
+			return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
+				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
+				Passthrough: true,
 			})
-			s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
-			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
-				return nil, foErr
-			}
-			c.JSON(http.StatusBadGateway, gin.H{
-				"type": "error",
-				"error": gin.H{
-					"type":    "upstream_error",
-					"message": "Upstream request failed",
-				},
-			})
-			return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 		}
 
 		// 透传分支禁止 400 请求体降级重试（该重试会改写请求体）
@@ -6832,8 +6818,11 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 		return nil, nil, "", err
 	}
 	observeAnthropicResponseModel(c, body) // V03-R11 审计：只读观测
-	if !gjson.ValidBytes(body) {
-		return nil, nil, "", s.handleNonStreamingNonJSONFailover(ctx, resp, c, account, body, true)
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		var raw json.RawMessage
+		if err := json.Unmarshal(body, &raw); err != nil {
+			return nil, nil, "", s.handleNonStreamingNonJSONFailover(ctx, resp, c, account, body, true, err)
+		}
 	}
 
 	usage := parseClaudeUsageFromResponseBody(body)
@@ -7057,31 +7046,9 @@ func (s *GatewayService) executeBedrockUpstream(
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			safeErr := sanitizeUpstreamErrorMessage(err.Error())
-			setOpsUpstreamError(c, 0, safeErr, "")
-			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-				ProxyID:            opsUpstreamProxyID(account),
-				ProxyName:          opsUpstreamProxyName(account),
-				Platform:           account.Platform,
-				AccountID:          account.ID,
-				AccountName:        account.Name,
-				UpstreamStatusCode: 0,
-				UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
-				Kind:               "request_error",
-				Message:            safeErr,
+			return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
+				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
 			})
-			s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
-			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
-				return nil, foErr
-			}
-			c.JSON(http.StatusBadGateway, gin.H{
-				"type": "error",
-				"error": gin.H{
-					"type":    "upstream_error",
-					"message": "Upstream request failed",
-				},
-			})
-			return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 		}
 
 		if account.IsPoolMode() && resp.StatusCode >= 400 && account.IsPoolModeRetryableStatus(resp.StatusCode) && !peekUserContentRejection(resp) {
@@ -9477,8 +9444,11 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	observeAnthropicResponseModel(c, body) // V03-R11 审计：只读观测
 
 	// 解析usage
-	if !gjson.ValidBytes(body) {
-		return nil, nil, s.handleNonStreamingNonJSONFailover(ctx, resp, c, account, body, false)
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		var raw json.RawMessage
+		if err := json.Unmarshal(body, &raw); err != nil {
+			return nil, nil, s.handleNonStreamingNonJSONFailover(ctx, resp, c, account, body, false, err, mappedModel)
+		}
 	}
 	var response struct {
 		Usage ClaudeUsage `json:"usage"`
@@ -9552,10 +9522,33 @@ func (s *GatewayService) handleNonStreamingNonJSONFailover(
 	account *Account,
 	body []byte,
 	passthrough bool,
+	parseErr error,
+	requestedModel ...string,
 ) error {
 	const message = "Upstream returned an invalid non-streaming response"
+	var platform string
+	var accountID int64
+	var accountName string
+	if account != nil {
+		platform = account.Platform
+		accountID = account.ID
+		accountName = account.Name
+	}
+	logger.LegacyPrintf(
+		"service.gateway",
+		"Account %d(%s): upstream returned non-JSON 2xx response, attempting failover: status=%d request_id=%s error=%v",
+		accountID,
+		accountName,
+		resp.StatusCode,
+		resp.Header.Get("x-request-id"),
+		parseErr,
+	)
 	if s.rateLimitService != nil && account != nil {
-		s.rateLimitService.HandleUpstreamError(ctx, account, http.StatusBadGateway, resp.Header, body)
+		if len(requestedModel) > 0 && requestedModel[0] != "" {
+			s.rateLimitService.HandleUpstreamError(ctx, account, http.StatusBadGateway, resp.Header, body, requestedModel[0])
+		} else {
+			s.rateLimitService.HandleUpstreamError(ctx, account, http.StatusBadGateway, resp.Header, body)
+		}
 	}
 	upstreamDetail := ""
 	if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
@@ -9564,14 +9557,6 @@ func (s *GatewayService) handleNonStreamingNonJSONFailover(
 			maxBytes = 2048
 		}
 		upstreamDetail = truncateString(string(body), maxBytes)
-	}
-	var platform string
-	var accountID int64
-	var accountName string
-	if account != nil {
-		platform = account.Platform
-		accountID = account.ID
-		accountName = account.Name
 	}
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 		ProxyID:            opsUpstreamProxyID(account),
@@ -9586,9 +9571,14 @@ func (s *GatewayService) handleNonStreamingNonJSONFailover(
 		Message:            message,
 		Detail:             upstreamDetail,
 	})
+	var respBody []byte
+	if body != nil {
+		respBody = make([]byte, len(body))
+		copy(respBody, body)
+	}
 	return &UpstreamFailoverError{
 		StatusCode:             http.StatusBadGateway,
-		ResponseBody:           append([]byte(nil), body...),
+		ResponseBody:           respBody,
 		ResponseHeaders:        resp.Header.Clone(),
 		RetryableOnSameAccount: account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(http.StatusBadGateway),
 	}

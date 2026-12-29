@@ -67,3 +67,63 @@ func TestSessionLimitCache_LuaTimeScriptsAndLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, active)
 }
+
+func TestSessionLimitCache_UnregisterSession_FreesSlotForNewSession(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	cache := NewSessionLimitCache(rdb, 5)
+	const accountID = int64(201)
+	idleTimeout := 5 * time.Minute
+
+	allowed, err := cache.RegisterSession(ctx, accountID, "session-A", 1, idleTimeout)
+	require.NoError(t, err)
+	require.True(t, allowed)
+
+	allowed, err = cache.RegisterSession(ctx, accountID, "session-B", 1, idleTimeout)
+	require.NoError(t, err)
+	require.False(t, allowed)
+
+	require.NoError(t, cache.UnregisterSession(ctx, accountID, "session-A"))
+
+	allowed, err = cache.RegisterSession(ctx, accountID, "session-B", 1, idleTimeout)
+	require.NoError(t, err)
+	require.True(t, allowed)
+
+	count, err := cache.GetActiveSessionCount(ctx, accountID)
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+}
+
+func TestSessionLimitCache_UnregisterSession_IdempotentAndIsolated(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	cache := NewSessionLimitCache(rdb, 5)
+	const accountID = int64(202)
+	idleTimeout := 5 * time.Minute
+
+	require.NoError(t, cache.UnregisterSession(ctx, accountID, "missing"))
+	require.NoError(t, cache.UnregisterSession(ctx, accountID, "missing"))
+	require.NoError(t, cache.UnregisterSession(ctx, accountID, ""))
+
+	for _, sid := range []string{"session-A", "session-B"} {
+		allowed, err := cache.RegisterSession(ctx, accountID, sid, 2, idleTimeout)
+		require.NoError(t, err)
+		require.True(t, allowed)
+	}
+
+	require.NoError(t, cache.UnregisterSession(ctx, accountID, "session-A"))
+
+	active, err := cache.IsSessionActive(ctx, accountID, "session-A")
+	require.NoError(t, err)
+	require.False(t, active)
+
+	active, err = cache.IsSessionActive(ctx, accountID, "session-B")
+	require.NoError(t, err)
+	require.True(t, active)
+}

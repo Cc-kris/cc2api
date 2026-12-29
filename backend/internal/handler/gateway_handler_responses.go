@@ -249,6 +249,17 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 	}
 
+	sessionSlotAccounts := make(map[int64]*service.Account)
+	upstreamServedSession := false
+	defer func() {
+		if upstreamServedSession {
+			return
+		}
+		for _, acc := range sessionSlotAccounts {
+			h.gatewayService.ReleaseAccountSession(context.Background(), acc, sessionHash)
+		}
+	}()
+
 	for {
 		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, sessionHash, selectionModel, fs.FailedAccountIDs, "", int64(0))
 		if err != nil {
@@ -274,6 +285,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			}
 		}
 		account := selection.Account
+		sessionSlotAccounts[account.ID] = account
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		// 4. Acquire account concurrency slot
@@ -368,6 +380,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				}
 				switch action {
 				case FailoverContinue:
+					h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
+					delete(sessionSlotAccounts, account.ID)
 					if failoverErr.Reason == service.GatewayFailureReasonStreamInterrupted && failoverErr.SafeToFailoverAfterWrite && streamCont.Active() {
 						continuingResponse = true
 					}
@@ -390,6 +404,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 
 		// 6. Record usage
+		upstreamServedSession = true
 		stampForwardUsageAudit(c, result)
 		submitUsageFor(account, result, GetUpstreamEndpoint(c, account.Platform), false)
 		return
