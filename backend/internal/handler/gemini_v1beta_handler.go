@@ -446,7 +446,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	userReleaseFunc, err := geminiConcurrency.AcquireUserSlotWithWait(c, authSubject.UserID, authSubject.Concurrency, stream, &streamStarted)
 	if err != nil {
 		reqLog.Warn("gemini.user_slot_acquire_failed", zap.Error(err))
-		googleErrorWithType(c, http.StatusTooManyRequests, "rate_limit_error", "CONCURRENCY_LIMIT_EXCEEDED", err.Error())
+		googleConcurrencyError(c, err, "user")
 		return
 	}
 	if waitCounted {
@@ -632,6 +632,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		}
 		if err != nil {
 			if failoverClientGone(c) {
+				markGeminiClientCanceledStatus(c)
 				reqLog.Info("gemini.account_select_aborted_client_disconnected", zap.Error(err))
 				return
 			}
@@ -658,6 +659,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				c.Request = c.Request.WithContext(ctx)
 				continue
 			case FailoverCanceled:
+				markGeminiClientCanceledStatus(c)
 				return
 			default: // FailoverExhausted
 				h.handleGeminiFailoverExhausted(c, fs.LastFailoverErr)
@@ -730,7 +732,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			)
 			if err != nil {
 				reqLog.Warn("gemini.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-				googleError(c, http.StatusTooManyRequests, err.Error())
+				googleConcurrencyError(c, err, "account")
 				return
 			}
 			if accountWaitCounted {
@@ -752,6 +754,8 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		if fs.SwitchCount > 0 {
 			requestCtx = service.WithAccountSwitchCount(requestCtx, fs.SwitchCount, h.metadataBridgeEnabled())
 		}
+		// V12-R12 (a01686c63) 预留：待 antigravity_gateway_service.go 补充 ForwardGeminiOption /
+		// service.WithForwardGeminiSession(derefGroupID(apiKey.GroupID), sessionKey) 后直接传入。
 		if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
 			result, err = h.antigravityGatewayService.ForwardGemini(requestCtx, c, account, modelName, action, stream, body, hasBoundSession)
 		} else {
@@ -776,10 +780,14 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 					h.handleGeminiFailoverExhausted(c, fs.LastFailoverErr)
 					return
 				case FailoverCanceled:
+					markGeminiClientCanceledStatus(c)
 					return
 				}
 			}
-			// ForwardNative already wrote the response
+			// 转发层已写出错误响应；客户端断开时转发层不写，响应未提交则标记 499。
+			if failoverClientGone(c) {
+				markGeminiClientCanceledStatus(c)
+			}
 			_ = logGeminiForwardFailed(c, account.ID, err)
 			return
 		}
@@ -970,12 +978,24 @@ func googleCompositeRoutingError(c *gin.Context, err error) {
 }
 
 func writeGoogleError(c *gin.Context, status int, message, reason string) {
-	detail := gin.H{"code": status, "message": message, "status": googleapi.HTTPStatusToGoogleStatus(status)}
+	googleStatus := googleapi.HTTPStatusToGoogleStatus(status)
+	if status == statusClientClosedRequest && googleStatus == "UNKNOWN" {
+		googleStatus = "CANCELLED"
+	}
+	detail := gin.H{"code": status, "message": message, "status": googleStatus}
 	if reason != "" {
 		// Keep Google's numeric code and carry the routing reason in ErrorInfo.
 		detail["details"] = []gin.H{{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason}}
 	}
 	c.JSON(status, gin.H{"error": detail})
+}
+
+// markGeminiClientCanceledStatus 在响应尚未提交时将 HTTP 状态标记为 499（Client Closed Request），
+// 防止客户端在等待上游或换号期间断开后落为默认 200 并被 ops 误记为上游错误。
+func markGeminiClientCanceledStatus(c *gin.Context) {
+	if c != nil && !c.Writer.Written() {
+		c.Status(statusClientClosedRequest)
+	}
 }
 
 // googleClientErrorType 返回客户端请求类 4xx 状态码对应的 ops 错误类型；其余状态码返回空串。
@@ -994,10 +1014,10 @@ func googleClientErrorType(status int) string {
 	}
 }
 
-// googleConcurrencyError 以 Google 错误格式回写并发槽获取失败（客户端断开为 499，其余为 429）。
+// googleConcurrencyError 以 Google 错误格式回写并发槽获取失败（客户端断开为 499/CANCELLED，其余为 429）。
 func googleConcurrencyError(c *gin.Context, err error, slotType string) {
-	if errors.Is(err, context.Canceled) {
-		googleErrorWithType(c, 499, "invalid_request_error", "CLIENT_CLOSED_REQUEST", "Client closed request")
+	if errors.Is(err, context.Canceled) || (c != nil && c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled)) {
+		googleErrorWithType(c, statusClientClosedRequest, "invalid_request_error", "CLIENT_CLOSED_REQUEST", "Client closed request")
 		return
 	}
 	msg := ""

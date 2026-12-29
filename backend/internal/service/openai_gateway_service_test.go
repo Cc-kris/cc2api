@@ -79,6 +79,30 @@ func (r stubOpenAIAccountRepo) ListSchedulableUngroupedByPlatform(ctx context.Co
 	return r.ListSchedulableByPlatform(ctx, platform)
 }
 
+type groupAwareStubOpenAIAccountRepo struct {
+	stubOpenAIAccountRepo
+}
+
+func (r groupAwareStubOpenAIAccountRepo) ListSchedulableByGroupIDAndPlatform(ctx context.Context, groupID int64, platform string) ([]Account, error) {
+	var result []Account
+	for _, acc := range r.accounts {
+		if acc.Platform == platform && openAIStickyAccountMatchesGroup(&acc, &groupID) {
+			result = append(result, acc)
+		}
+	}
+	return result, nil
+}
+
+func (r groupAwareStubOpenAIAccountRepo) ListSchedulableUngroupedByPlatform(ctx context.Context, platform string) ([]Account, error) {
+	var result []Account
+	for _, acc := range r.accounts {
+		if acc.Platform == platform && openAIStickyAccountMatchesGroup(&acc, nil) {
+			result = append(result, acc)
+		}
+	}
+	return result, nil
+}
+
 type stubConcurrencyCache struct {
 	ConcurrencyCache
 	loadBatchErr    error
@@ -542,6 +566,48 @@ func TestOpenAISelectAccountForModelWithExclusions_StickyUnschedulableClearsSess
 	}
 }
 
+func TestOpenAISelectAccountForModelWithExclusions_StickyOutsideGroupClearsSession(t *testing.T) {
+	groupID := int64(1001)
+	repo := groupAwareStubOpenAIAccountRepo{
+		stubOpenAIAccountRepo{
+			accounts: []Account{
+				{ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true, Concurrency: 1},
+				{ID: 2, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true, Concurrency: 1, AccountGroups: []AccountGroup{{GroupID: groupID}}},
+			},
+		},
+	}
+
+	t.Run("grouped request clears ungrouped sticky", func(t *testing.T) {
+		sessionHash := "session-outside-group"
+		cache := &stubGatewayCache{
+			sessionBindings: map[string]int64{"openai:" + sessionHash: 1},
+		}
+		svc := &OpenAIGatewayService{accountRepo: repo, cache: cache}
+
+		acc, err := svc.SelectAccountForModelWithExclusions(context.Background(), &groupID, sessionHash, "gpt-4", nil)
+		require.NoError(t, err)
+		require.NotNil(t, acc)
+		require.Equal(t, int64(2), acc.ID)
+		require.Equal(t, 1, cache.deletedSessions["openai:"+sessionHash])
+		require.Equal(t, int64(2), cache.sessionBindings["openai:"+sessionHash])
+	})
+
+	t.Run("ungrouped request clears grouped sticky and selects ungrouped", func(t *testing.T) {
+		sessionHash := "session-ungrouped-legacy"
+		cache := &stubGatewayCache{
+			sessionBindings: map[string]int64{"openai:" + sessionHash: 2},
+		}
+		svc := &OpenAIGatewayService{accountRepo: repo, cache: cache}
+
+		acc, err := svc.SelectAccountForModelWithExclusions(context.Background(), nil, sessionHash, "gpt-4", nil)
+		require.NoError(t, err)
+		require.NotNil(t, acc)
+		require.Equal(t, int64(1), acc.ID)
+		require.Equal(t, 1, cache.deletedSessions["openai:"+sessionHash])
+		require.Equal(t, int64(1), cache.sessionBindings["openai:"+sessionHash])
+	})
+}
+
 func TestOpenAISelectAccountWithLoadAwareness_StickyUnschedulableClearsSession(t *testing.T) {
 	sessionHash := "session-2"
 	groupID := int64(1)
@@ -577,6 +643,64 @@ func TestOpenAISelectAccountWithLoadAwareness_StickyUnschedulableClearsSession(t
 	if selection.ReleaseFunc != nil {
 		selection.ReleaseFunc()
 	}
+}
+
+func TestOpenAISelectAccountWithLoadAwareness_StickyOutsideGroupClearsSession(t *testing.T) {
+	groupID := int64(1002)
+	repo := groupAwareStubOpenAIAccountRepo{
+		stubOpenAIAccountRepo{
+			accounts: []Account{
+				{ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true, Concurrency: 1},
+				{ID: 2, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true, Concurrency: 1, AccountGroups: []AccountGroup{{GroupID: groupID}}},
+			},
+		},
+	}
+
+	t.Run("grouped request clears ungrouped sticky", func(t *testing.T) {
+		sessionHash := "session-load-outside-group"
+		cache := &stubGatewayCache{
+			sessionBindings: map[string]int64{"openai:" + sessionHash: 1},
+		}
+		svc := &OpenAIGatewayService{
+			accountRepo:        repo,
+			cache:              cache,
+			concurrencyService: NewConcurrencyService(stubConcurrencyCache{}),
+		}
+
+		selection, err := svc.SelectAccountWithLoadAwareness(context.Background(), &groupID, sessionHash, "gpt-4", nil)
+		require.NoError(t, err)
+		require.NotNil(t, selection)
+		require.NotNil(t, selection.Account)
+		require.Equal(t, int64(2), selection.Account.ID)
+		require.Equal(t, 1, cache.deletedSessions["openai:"+sessionHash])
+		require.Equal(t, int64(2), cache.sessionBindings["openai:"+sessionHash])
+		if selection.ReleaseFunc != nil {
+			selection.ReleaseFunc()
+		}
+	})
+
+	t.Run("ungrouped request clears grouped sticky and selects ungrouped", func(t *testing.T) {
+		sessionHash := "session-load-ungrouped"
+		cache := &stubGatewayCache{
+			sessionBindings: map[string]int64{"openai:" + sessionHash: 2},
+		}
+		svc := &OpenAIGatewayService{
+			accountRepo:        repo,
+			cache:              cache,
+			concurrencyService: NewConcurrencyService(stubConcurrencyCache{}),
+		}
+
+		selection, err := svc.SelectAccountWithLoadAwareness(context.Background(), nil, sessionHash, "gpt-4", nil)
+		require.NoError(t, err)
+		require.NotNil(t, selection)
+		require.NotNil(t, selection.Account)
+		require.Equal(t, int64(1), selection.Account.ID)
+		require.Equal(t, 1, cache.deletedSessions["openai:"+sessionHash])
+		require.Equal(t, int64(1), cache.sessionBindings["openai:"+sessionHash])
+		if selection.ReleaseFunc != nil {
+			selection.ReleaseFunc()
+		}
+	})
 }
 
 func TestOpenAISelectAccountForModelWithExclusions_NoModelSupport(t *testing.T) {

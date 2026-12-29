@@ -199,8 +199,10 @@ func (s *OpenAIGatewayService) withOpenAIProfitGate(ctx context.Context, groupID
 		return ctx
 	}
 	var group *Group
-	if s.schedulerSnapshot != nil {
-		g, err := s.schedulerSnapshot.GetGroupByID(ctx, *groupID)
+	if ctxGroup, ok := ctx.Value(ctxkey.Group).(*Group); ok && IsGroupContextValid(ctxGroup) && ctxGroup.ID == *groupID {
+		group = ctxGroup
+	} else if s.schedulerSnapshot != nil && s.schedulerSnapshot.groupRepo != nil {
+		g, err := s.schedulerSnapshot.groupRepo.GetByIDLite(ctx, *groupID)
 		if err != nil {
 			slog.Warn("profit_control_group_load_failed", "group_id", *groupID, "error", err)
 			return ctx

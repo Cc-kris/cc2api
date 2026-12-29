@@ -134,3 +134,38 @@ func TestAPIKeyRepository_GetByKeyForAuth_SelectsImageCountBilling_SQLite(t *tes
 	require.True(t, got.Group.ImageCountBilling)
 	require.True(t, groupEntityToService(group).ImageCountBilling)
 }
+
+// V12-R05：require_privacy_set 必须进入鉴权查询投影，否则 OpenAI 选号读取 ctx 分组会漏掉隐私门。
+func TestAPIKeyRepository_GetByKeyForAuth_SelectsRequirePrivacySet_SQLite(t *testing.T) {
+	repo, client := newAPIKeyRepoSQLite(t)
+	ctx := context.Background()
+	user := mustCreateAPIKeyRepoUser(t, ctx, client, "getbykey-auth-privacy-unit@test.com")
+
+	for _, requirePrivacy := range []bool{true, false} {
+		suffix := map[bool]string{true: "on", false: "off"}[requirePrivacy]
+		group, err := client.Group.Create().
+			SetName("g-auth-privacy-" + suffix).
+			SetPlatform(service.PlatformOpenAI).
+			SetStatus(service.StatusActive).
+			SetSubscriptionType(service.SubscriptionTypeStandard).
+			SetRateMultiplier(1).
+			SetRequirePrivacySet(requirePrivacy).
+			Save(ctx)
+		require.NoError(t, err)
+
+		key := &service.APIKey{
+			UserID:  user.ID,
+			Key:     "sk-getbykey-auth-privacy-" + suffix,
+			Name:    "Privacy Key " + suffix,
+			GroupID: &group.ID,
+			Status:  service.StatusActive,
+		}
+		require.NoError(t, repo.Create(ctx, key))
+
+		got, err := repo.GetByKeyForAuth(ctx, key.Key)
+		require.NoError(t, err)
+		require.NotNil(t, got.Group)
+		require.Equal(t, requirePrivacy, got.Group.RequirePrivacySet)
+		require.Equal(t, requirePrivacy, groupEntityToService(group).RequirePrivacySet)
+	}
+}
