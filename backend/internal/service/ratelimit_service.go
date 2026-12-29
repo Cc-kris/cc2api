@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -216,6 +217,12 @@ func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Accoun
 	if account.IsPoolMode() {
 		return ErrorPolicySkipped
 	}
+	// Antigravity OAuth 401 必须进入 HandleUpstreamError 的 OAuth 401 恢复/禁用路径
+	// （有 refresh_token 失效缓存+强制刷新+临时停调；无 refresh_token 走 SetError），
+	// 不得被普通本地 401 临时停调规则截断。
+	if statusCode == http.StatusUnauthorized && account != nil && account.Platform == PlatformAntigravity && account.Type == AccountTypeOAuth {
+		return ErrorPolicyNone
+	}
 	if s.tryTempUnschedulable(ctx, account, statusCode, responseBody) {
 		return ErrorPolicyTempUnscheduled
 	}
@@ -273,6 +280,10 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		return false
 	}
 
+	if reqModel := upstreamErrorRequestedModel(ctx); reqModel != "" && s.HandleUpstreamModelNotFound(ctx, account, reqModel, statusCode, responseBody) {
+		return true
+	}
+
 	if s.handleModelScopedUpstreamError(ctx, account, statusCode, responseBody) {
 		return true
 	}
@@ -282,8 +293,13 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		s.samplePassiveUsageFromHeaders(ctx, account, headers)
 		// Fable 专属的 credits_required 与 7d_oi 只限流 claude-fable-5 家族，账号对其他模型仍可调度。
 		// 必须先于本地临时不可调度规则判断，否则关键词规则会把整个账号暂停。
-		fableCreditsLimited := s.persistAnthropicFableCreditsRequired(ctx, account, headers, responseBody)
+		fableCreditsLimited := s.persistAnthropicFableCreditsRequired(ctx, account, headers, responseBody, firstRequestedModel(requestedModel))
 		fableWindowLimited := s.persistAnthropicFableWindowLimit(ctx, account, headers)
+		// Anthropic 官方 5h / 7d 窗口耗尽是硬账号限流，必须优先于用户配置的 429 临时不可调度规则，
+		// 避免宽泛的 "rate limit" 关键词规则将多小时冷却缩短为本地短暂停调。
+		if s.persistAnthropicExhaustedWindowLimit(ctx, account, headers) {
+			return false
+		}
 		if (fableCreditsLimited || fableWindowLimited) && !anthropicAccountWindowExhausted(headers) {
 			return false
 		}
@@ -368,8 +384,8 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			shouldDisable = true
 			break
 		}
-		// OAuth 账号在 401 错误时临时不可调度（给 token 刷新窗口）；非 OAuth 账号保持原有 SetError 行为。
-		// Antigravity 除外：其 401 由 applyErrorPolicy 的 temp_unschedulable_rules 自行控制。
+		// OAuth 账号在 401 错误时临时不可调度（给 token 刷新窗口），保持 status=active 让刷新服务自愈；
+		// 非 OAuth 账号保持原有 SetError 行为。
 		if account.Type == AccountTypeOAuth {
 			// 1. 失效缓存
 			if s.tokenCacheInvalidator != nil {
@@ -390,12 +406,14 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			}
 			// Antigravity 通过专属 extra 标记强制刷新，其他 OAuth 平台通过 expires_at。
 			if account.Platform != PlatformAntigravity {
-				// 2. 设置 expires_at 为当前时间，强制下次请求刷新 token
-				if account.Credentials == nil {
-					account.Credentials = make(map[string]any)
+				// 2. 设置 expires_at 为当前时间，强制下次请求刷新 token（写时复制，避免原地修改共享快照 map）
+				creds := cloneCredentials(account.Credentials)
+				if creds == nil {
+					creds = make(map[string]any, 1)
 				}
-				account.Credentials["expires_at"] = time.Now().Format(time.RFC3339)
-				if err := persistAccountCredentials(ctx, s.accountRepo, account, account.Credentials); err != nil {
+				creds["expires_at"] = time.Now().Format(time.RFC3339)
+				account.Credentials = creds
+				if err := persistAccountCredentials(ctx, s.accountRepo, account, creds); err != nil {
 					slog.Warn("oauth_401_force_refresh_update_failed", "account_id", account.ID, "error", err)
 				} else {
 					slog.Info("oauth_401_force_refresh_set", "account_id", account.ID, "platform", account.Platform)
@@ -411,18 +429,17 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 				if err := s.accountRepo.UpdateExtra(ctx, account.ID, extraUpdates); err != nil {
 					slog.Warn("antigravity_401_force_refresh_mark_failed", "account_id", account.ID, "error", err)
 				} else {
-					if account.Extra == nil {
-						account.Extra = make(map[string]any, len(extraUpdates))
-					}
-					for k, v := range extraUpdates {
-						account.Extra[k] = v
-					}
+					// 写时复制更新内存中的 account.Extra，禁止原地修改共享快照 map
+					extra := make(map[string]any, len(account.Extra)+len(extraUpdates))
+					maps.Copy(extra, account.Extra)
+					maps.Copy(extra, extraUpdates)
+					account.Extra = extra
 					slog.Info("antigravity_401_force_refresh_marked", "account_id", account.ID)
 				}
 			}
-			cooldownMinutes := s.cfg.RateLimit.OAuth401CooldownMinutes
-			if cooldownMinutes <= 0 {
-				cooldownMinutes = 10
+			cooldownMinutes := 10
+			if s.cfg != nil && s.cfg.RateLimit.OAuth401CooldownMinutes > 0 {
+				cooldownMinutes = s.cfg.RateLimit.OAuth401CooldownMinutes
 			}
 			until := time.Now().Add(time.Duration(cooldownMinutes) * time.Minute)
 			s.notifyAccountSchedulingBlocked(account, until, "oauth_401")
@@ -431,7 +448,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			}
 			shouldDisable = true
 		} else {
-			// 非 OAuth / Antigravity OAuth：保持 SetError 行为
+			// 非 OAuth：保持 SetError 行为
 			msg := "Authentication failed (401): invalid or expired credentials"
 			if upstreamMsg != "" {
 				msg = "Authentication failed (401): " + upstreamMsg
@@ -1248,7 +1265,7 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 	// 2b. Anthropic 平台：尝试解析 per-window 头（5h / 7d），选择实际触发的窗口
 	if result := calculateAnthropic429ResetTime(headers); result != nil {
 		s.notifyAccountSchedulingBlocked(account, result.resetAt, "429")
-		if err := s.accountRepo.SetRateLimited(ctx, account.ID, result.resetAt); err != nil {
+		if err := s.setRateLimitedIfLater(ctx, account, result.resetAt); err != nil {
 			slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
 			return
 		}
@@ -1300,12 +1317,15 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 		}
 
 		// Anthropic 平台：没有限流重置时间的 429 可能是非真实限流（如 Extra usage required），
-		// 不标记账号限流状态，直接透传错误给客户端
+		// 不适合按 5h/7d 窗口长时间封禁；但完全不标记会导致账号永不冷却，
+		// 调度器让每个请求反复撞同一批持续 429 的账号（failover 预算被白白烧掉，
+		// 客户端稳定收到 429）。因此同样走可配置的秒级兜底回避，管理端可调大或关闭。
 		if account.Platform == PlatformAnthropic {
-			slog.Warn("rate_limit_429_no_reset_time_skipped",
+			slog.Warn("rate_limit_429_no_reset_time",
 				"account_id", account.ID,
 				"platform", account.Platform,
 				"reason", "no rate limit reset time in headers, likely not a real rate limit")
+			s.apply429FallbackRateLimit(ctx, account, "anthropic_no_reset_time")
 			return
 		}
 
@@ -1326,7 +1346,7 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 
 	// 标记限流状态
 	s.notifyAccountSchedulingBlocked(account, resetAt, "429")
-	if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetAt); err != nil {
+	if err := s.setRateLimitedIfLater(ctx, account, resetAt); err != nil {
 		slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
 		return
 	}
@@ -1379,6 +1399,26 @@ func (s *RateLimitService) handleOllamaCloud429(ctx context.Context, account *Ac
 	}
 }
 
+// rateLimitIfLaterRepo 是可选扩展接口，用于在数据库层以原子条件
+// (rate_limit_reset_at IS NULL OR rate_limit_reset_at < $resetAt) 延长冷却，
+// 防止并发旧快照把更长冷却（例如 7d/72h）缩短为 5h 或秒级兜底。
+type rateLimitIfLaterRepo interface {
+	SetRateLimitedIfLater(ctx context.Context, id int64, resetAt time.Time) error
+}
+
+func (s *RateLimitService) setRateLimitedIfLater(ctx context.Context, account *Account, resetAt time.Time) error {
+	if s == nil || s.accountRepo == nil || account == nil {
+		return nil
+	}
+	if extender, ok := s.accountRepo.(rateLimitIfLaterRepo); ok {
+		return extender.SetRateLimitedIfLater(ctx, account.ID, resetAt)
+	}
+	if account.RateLimitResetAt != nil && !resetAt.After(*account.RateLimitResetAt) {
+		return nil
+	}
+	return s.accountRepo.SetRateLimited(ctx, account.ID, resetAt)
+}
+
 func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, account *Account, reason string) {
 	cooldown, enabled := s.get429FallbackCooldown(ctx, account)
 	if !enabled {
@@ -1387,9 +1427,18 @@ func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, accoun
 	}
 
 	resetAt := time.Now().Add(cooldown)
+	if account.RateLimitResetAt != nil && !resetAt.After(*account.RateLimitResetAt) {
+		slog.Info("rate_limit_429_fallback_kept_later_reset",
+			"account_id", account.ID,
+			"platform", account.Platform,
+			"reason", reason,
+			"fallback_reset_at", resetAt,
+			"existing_reset_at", *account.RateLimitResetAt)
+		return
+	}
 	slog.Warn("rate_limit_429_fallback_used", "account_id", account.ID, "platform", account.Platform, "reason", reason, "using_default", cooldown.String())
 	s.notifyAccountSchedulingBlocked(account, resetAt, "429_fallback")
-	if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetAt); err != nil {
+	if err := s.setRateLimitedIfLater(ctx, account, resetAt); err != nil {
 		slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
 	}
 }
@@ -1482,13 +1531,107 @@ func parseRetryAfterResetTime(headers http.Header, now time.Time) *time.Time {
 	return nil
 }
 
-const anthropicFableWindowReason = "anthropic_7d_oi_window_exhausted"
+const (
+	anthropicFableWindowReason          = "anthropic_7d_oi_window_exhausted"
+	anthropicFableCreditsRequiredReason = "anthropic_fable_credits_required"
+)
 
 // anthropicWindowLimit describes one Anthropic window that triggered a 429.
 type anthropicWindowLimit struct {
 	window  string
 	resetAt time.Time
 	reason  string
+}
+
+func selectAnthropicExhaustedWindow(headers http.Header, now time.Time) *anthropicWindowLimit {
+	reset5h, ok5hReset := parseAnthropicWindowReset(headers, "5h", now)
+	reset7d, ok7dReset := parseAnthropicWindowReset(headers, "7d", now)
+
+	exceeded5h := isAnthropicWindowRejected(headers, "5h") || isAnthropicWindowExceeded(headers, "5h")
+	exceeded7d := isAnthropicWindowRejected(headers, "7d") || isAnthropicWindowExceeded(headers, "7d")
+
+	if exceeded7d && ok7dReset {
+		return &anthropicWindowLimit{
+			window:  "7d",
+			resetAt: reset7d,
+			reason:  "anthropic_7d_window_exhausted",
+		}
+	}
+	if exceeded5h && ok5hReset {
+		return &anthropicWindowLimit{
+			window:  "5h",
+			resetAt: reset5h,
+			reason:  "anthropic_5h_window_exhausted",
+		}
+	}
+	return nil
+}
+
+func shouldPersistAnthropicWindowLimit(account *Account, limit *anthropicWindowLimit, now time.Time) bool {
+	if account == nil || limit == nil || !limit.resetAt.After(now) {
+		return false
+	}
+	if account.RateLimitResetAt == nil {
+		return true
+	}
+	if !account.RateLimitResetAt.After(now) {
+		return true
+	}
+	return limit.resetAt.After(*account.RateLimitResetAt)
+}
+
+func (s *RateLimitService) persistAnthropicExhaustedWindowLimit(ctx context.Context, account *Account, headers http.Header) bool {
+	if s == nil || s.accountRepo == nil || account == nil {
+		return false
+	}
+	now := time.Now()
+	limit := selectAnthropicExhaustedWindow(headers, now)
+	if limit == nil {
+		return false
+	}
+	if !shouldPersistAnthropicWindowLimit(account, limit, now) {
+		slog.Info("anthropic_window_rate_limit_kept",
+			"account_id", account.ID,
+			"window", limit.window,
+			"reset_at", limit.resetAt,
+			"existing_reset_at", account.RateLimitResetAt)
+		return true
+	}
+
+	s.notifyAccountSchedulingBlocked(account, limit.resetAt, limit.reason)
+	if err := s.setRateLimitedIfLater(ctx, account, limit.resetAt); err != nil {
+		slog.Warn("anthropic_window_rate_limit_set_failed",
+			"account_id", account.ID,
+			"window", limit.window,
+			"reset_at", limit.resetAt,
+			"error", err)
+		return true
+	}
+
+	// 同步保留原有 UpdateSessionWindow(..., "rejected") 更新：
+	// 优先使用 5h-reset 头精确计算，否则从 limit.resetAt 反推（不缩短账号冷却）。
+	windowEnd := limit.resetAt
+	if reset5h, ok := parseAnthropicWindowReset(headers, "5h", now); ok {
+		windowEnd = reset5h
+	}
+	windowStart := windowEnd.Add(-5 * time.Hour)
+	if err := s.accountRepo.UpdateSessionWindow(ctx, account.ID, &windowStart, &windowEnd, "rejected"); err != nil {
+		slog.Warn("rate_limit_update_session_window_failed", "account_id", account.ID, "error", err)
+	}
+
+	slog.Info("anthropic_window_rate_limited",
+		"account_id", account.ID,
+		"window", limit.window,
+		"reset_at", limit.resetAt,
+		"reset_in", time.Until(limit.resetAt).Truncate(time.Second))
+	return true
+}
+
+func firstRequestedModel(requestedModel []string) string {
+	if len(requestedModel) == 0 {
+		return ""
+	}
+	return requestedModel[0]
 }
 
 // anthropicAccountWindowExhausted reports whether the shared 5h or 7d window is exhausted.
@@ -1574,7 +1717,7 @@ func (s *RateLimitService) persistAnthropicFableWindowLimit(ctx context.Context,
 	// The 429 headers carry the latest 7d_oi usage (utilization=1.0). Sample it here,
 	// otherwise the 7d F usage bar freezes at its pre-limit value until the window resets.
 	s.sampleAnthropicFableUsageFromHeaders(ctx, account, headers)
-	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, anthropicFableRateLimitKey, limit.resetAt); err != nil {
+	if err := persistAccountModelRateLimit(ctx, s.accountRepo, account.ID, anthropicFableRateLimitKey, limit.resetAt, anthropicFableWindowReason); err != nil {
 		slog.Warn("anthropic_fable_window_rate_limit_set_failed",
 			"account_id", account.ID,
 			"scope", anthropicFableRateLimitKey,
@@ -1669,7 +1812,7 @@ func (s *RateLimitService) sampleAnthropicFableUsageFromHeaders(ctx context.Cont
 // persistAnthropicFableCreditsRequired handles Fable's credits_required 429. The
 // organization cannot use Fable, which is a model entitlement failure, so only the
 // claude-fable-5 family is limited. Other models stay schedulable.
-func (s *RateLimitService) persistAnthropicFableCreditsRequired(ctx context.Context, account *Account, headers http.Header, responseBody []byte) bool {
+func (s *RateLimitService) persistAnthropicFableCreditsRequired(ctx context.Context, account *Account, headers http.Header, responseBody []byte, requestedModel string) bool {
 	if s == nil || s.accountRepo == nil || account == nil {
 		return false
 	}
@@ -1678,7 +1821,10 @@ func (s *RateLimitService) persistAnthropicFableCreditsRequired(ctx context.Cont
 	}
 	model := strings.TrimSpace(gjson.GetBytes(responseBody, "error.details.model").String())
 	if model == "" {
-		model = upstreamErrorModel(ctx, account)
+		model = strings.TrimSpace(requestedModel)
+		if !isAnthropicFableModel(model) {
+			model = upstreamErrorModel(ctx, account)
+		}
 	}
 	if !isAnthropicFableModel(model) {
 		return false
@@ -1694,7 +1840,7 @@ func (s *RateLimitService) persistAnthropicFableCreditsRequired(ctx context.Cont
 		}
 		resetAt = now.Add(cooldown)
 	}
-	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, anthropicFableRateLimitKey, resetAt); err != nil {
+	if err := persistAccountModelRateLimit(ctx, s.accountRepo, account.ID, anthropicFableRateLimitKey, resetAt, anthropicFableCreditsRequiredReason); err != nil {
 		slog.Warn("anthropic_fable_credits_required_rate_limit_set_failed",
 			"account_id", account.ID,
 			"scope", anthropicFableRateLimitKey,
@@ -2007,10 +2153,12 @@ func persistOpenAI429PlanType(ctx context.Context, repo AccountRepository, accou
 		return
 	}
 
-	if account.Credentials == nil {
-		account.Credentials = make(map[string]any, 1)
+	creds := cloneCredentials(account.Credentials)
+	if creds == nil {
+		creds = make(map[string]any, 1)
 	}
-	account.Credentials["plan_type"] = planType
+	creds["plan_type"] = planType
+	account.Credentials = creds
 	slog.Info("openai_429_plan_type_synced", "account_id", account.ID, "previous_plan_type", current, "plan_type", planType)
 }
 
@@ -2492,10 +2640,14 @@ func (s *RateLimitService) tryTempUnschedulable(ctx context.Context, account *Ac
 	if !account.IsTempUnschedulableEnabled() {
 		return false
 	}
+	// Antigravity OAuth 401 必须进入 HandleUpstreamError 的 OAuth 401 恢复/禁用路径，
+	// 不能被普通本地 401 临时停调规则截断。
+	if statusCode == http.StatusUnauthorized && account.Platform == PlatformAntigravity && account.Type == AccountTypeOAuth {
+		return false
+	}
 	// 401 首次命中可临时不可调度（给 token 刷新窗口）；
 	// 若历史上已因 401 进入过临时不可调度，则本次应升级为 error（返回 false 交由默认错误逻辑处理）。
-	// Antigravity 跳过：其 401 由 applyErrorPolicy 的 temp_unschedulable_rules 自行控制，无需升级逻辑。
-	if statusCode == http.StatusUnauthorized && account.Platform != PlatformAntigravity {
+	if statusCode == http.StatusUnauthorized {
 		reason := account.TempUnschedulableReason
 		// 缓存可能没有 reason，从 DB 回退读取
 		if reason == "" {
@@ -2813,6 +2965,101 @@ func (s *RateLimitService) openAIImageCapabilityLossCooldownDuration(ctx context
 		return openAIImageCapabilityLossCooldown
 	}
 	return time.Duration(settings.CooldownMinutes) * time.Minute
+}
+
+const (
+	upstreamModelNotFoundCooldown       = 30 * time.Minute
+	upstreamModelNotFoundReason         = "upstream_404_model_not_found"
+	upstreamModelNotFound401Reason      = "upstream_401_model_not_found"
+	upstreamCodexPlanGatedModelCooldown = 30 * time.Minute
+	upstreamCodexPlanGatedModelReason   = "upstream_400_codex_plan_gated_model"
+)
+
+// HandleUpstreamModelNotFound marks the requested model as temporarily
+// unavailable on the account when the upstream deterministically reports it
+// cannot serve that model: a strict 404 model-not-found, an OpenAI-compatible
+// API-key 401 unknown-model error, or the Codex 400 rejecting a plan-gated
+// model on a ChatGPT OAuth account. Returning true tells the caller to fail
+// the current attempt over to another account; the scheduler skips the
+// (account, model) pair via IsSchedulableForModelWithContext until the
+// cooldown expires, without disabling the whole account.
+func (s *RateLimitService) HandleUpstreamModelNotFound(ctx context.Context, account *Account, requestedModel string, statusCode int, responseBody []byte) bool {
+	if s == nil || account == nil || s.accountRepo == nil {
+		return false
+	}
+	if !account.ShouldHandleErrorCode(statusCode) {
+		return false
+	}
+	var cooldown time.Duration
+	var reason string
+	switch {
+	case isUpstreamModelNotFoundError(statusCode, responseBody):
+		cooldown, reason = upstreamModelNotFoundCooldown, upstreamModelNotFoundReason
+	case statusCode == http.StatusUnauthorized && account.Type == AccountTypeAPIKey && account.IsOpenAICompatible() && isOpenAICompatibleModelNotFoundBody(responseBody):
+		cooldown, reason = upstreamModelNotFoundCooldown, upstreamModelNotFound401Reason
+	case isOpenAIOAuthAccount(account) && isOpenAICodexPlanGatedModelError(statusCode, responseBody):
+		cooldown, reason = upstreamCodexPlanGatedModelCooldown, upstreamCodexPlanGatedModelReason
+	default:
+		return false
+	}
+	modelKey := modelRateLimitKeyForUpstreamModelNotFound(ctx, account, requestedModel)
+	if modelKey == "" {
+		return false
+	}
+	if outcome, _ := ctx.Value(upstreamErrorOutcomeKey{}).(*upstreamErrorOutcome); outcome != nil {
+		outcome.modelOnly = true
+	}
+	if shouldSkipCodexPlanGatedImageModelCooldown(ctx, reason, requestedModel, modelKey) {
+		return true
+	}
+	resetAt := time.Now().Add(cooldown)
+	if err := persistAccountModelRateLimit(ctx, s.accountRepo, account.ID, modelKey, resetAt, reason); err != nil {
+		slog.Warn("upstream_model_not_found_set_model_rate_limit_failed", "account_id", account.ID, "model", modelKey, "reason", reason, "error", err)
+		return true
+	}
+	s.notifyModelCooldownPersisted(ctx, account.ID)
+	slog.Info("upstream_model_not_found_model_rate_limited", "account_id", account.ID, "model", modelKey, "reason", reason, "reset_at", resetAt)
+	return true
+}
+
+// shouldSkipCodexPlanGatedImageModelCooldown 判断这次 Codex plan-gated 400 是否
+// 属于"图片模型被文本端点拒绝"。
+//
+// 这类错误是确定性的端点错配，不是账号能力缺失：同一账号通过 /v1/images/* 依然
+// 能出图。在这里写 per-model 冷却，会让一次用错端点的请求把整个号池对正确的生图
+// 端点下线（#4828）。
+//
+// 但请求本身就从 /v1/images/* 入站时不适用——那种情况下被拒说明账号确实不具备
+// 该模型能力，冷却是必要的刹车：没有它，每个生图请求都会完整走一遍号池，对上游
+// 形成无上界的 400 放大。
+//
+// 请求模型与最终冷却键都要判：冷却键走的是 account.GetMappedModel，账号可能把
+// 文本别名映射到 gpt-image-*，只判请求模型会漏掉这种形态。
+func shouldSkipCodexPlanGatedImageModelCooldown(ctx context.Context, reason, requestedModel, modelKey string) bool {
+	if reason != upstreamCodexPlanGatedModelReason {
+		return false
+	}
+	if OpenAIImagesEndpointFromContext(ctx) {
+		return false
+	}
+	return IsGPTImageGenerationModel(requestedModel) || IsGPTImageGenerationModel(modelKey)
+}
+
+func modelRateLimitKeyForUpstreamModelNotFound(ctx context.Context, account *Account, requestedModel string) string {
+	modelKey := strings.TrimSpace(requestedModel)
+	if account == nil || modelKey == "" {
+		return modelKey
+	}
+	if account.Platform == PlatformAntigravity {
+		if resolved := strings.TrimSpace(resolveFinalAntigravityModelKey(ctx, account, modelKey)); resolved != "" {
+			return resolved
+		}
+		return modelKey
+	}
+	if mapped := strings.TrimSpace(account.GetMappedModel(modelKey)); mapped != "" {
+		return mapped
+	}
+	return modelKey
 }
 
 // isOpenAIImageCapabilityLossError reports whether upstream rejected the

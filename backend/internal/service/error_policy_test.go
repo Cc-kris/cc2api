@@ -93,7 +93,7 @@ func TestCheckErrorPolicy(t *testing.T) {
 			account: &Account{
 				ID:       14,
 				Type:     AccountTypeOAuth,
-				Platform: PlatformAntigravity,
+				Platform: PlatformGemini,
 				Credentials: map[string]any{
 					"temp_unschedulable_enabled": true,
 					"temp_unschedulable_rules": []any{
@@ -110,9 +110,9 @@ func TestCheckErrorPolicy(t *testing.T) {
 			expected:   ErrorPolicyTempUnscheduled,
 		},
 		{
-			// Antigravity 401 不走升级逻辑（由 applyErrorPolicy 的 temp_unschedulable_rules 自行控制），
-			// second hit 仍然返回 TempUnscheduled。
-			name: "temp_unschedulable_401_second_hit_antigravity_stays_temp",
+			// P1-02: Antigravity OAuth 401 必须走 HandleUpstreamError 的恢复/禁用路径，
+			// 不能被普通本地 401 临时停调规则截断。
+			name: "antigravity_oauth_401_bypasses_temp_unschedulable_rule",
 			account: &Account{
 				ID:                      15,
 				Type:                    AccountTypeOAuth,
@@ -131,7 +131,7 @@ func TestCheckErrorPolicy(t *testing.T) {
 			},
 			statusCode: 401,
 			body:       []byte(`unauthorized`),
-			expected:   ErrorPolicyTempUnscheduled,
+			expected:   ErrorPolicyNone,
 		},
 		{
 			name: "temp_unschedulable_body_miss_returns_none",
@@ -416,6 +416,63 @@ func TestApplyErrorPolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestApplyErrorPolicy_GeminiRateLimitBypassesCustomSkip(t *testing.T) {
+	repo := &stubAntigravityAccountRepo{}
+	cache := &stubSmartRetryCache{}
+	rlSvc := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+	svc := &AntigravityGatewayService{
+		rateLimitService: rlSvc,
+		accountRepo:      repo,
+		cache:            cache,
+	}
+
+	account := &Account{
+		ID:       31,
+		Type:     AccountTypeAPIKey,
+		Platform: PlatformAntigravity,
+		Credentials: map[string]any{
+			"custom_error_codes_enabled": true,
+			"custom_error_codes":         []any{float64(500)},
+		},
+	}
+	body := []byte(`{
+		"error": {
+			"status": "RESOURCE_EXHAUSTED",
+			"details": [
+				{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "metadata": {"model": "gemini-3-flash"}, "reason": "RATE_LIMIT_EXCEEDED"},
+				{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "15s"}
+			]
+		}
+	}`)
+	p := antigravityRetryLoopParams{
+		ctx:         context.Background(),
+		prefix:      "[test]",
+		account:     account,
+		accountRepo: repo,
+		groupID:     42,
+		sessionHash: "gemini:sticky",
+		handleError: func(context.Context, string, *Account, int, http.Header, []byte, string, int64, string, bool) *handleModelRateLimitResult {
+			t.Fatal("model rate limit should be handled before custom error fallback")
+			return nil
+		},
+	}
+
+	handled, outStatus, retErr := svc.applyErrorPolicy(p, http.StatusTooManyRequests, http.Header{}, body)
+
+	require.True(t, handled)
+	require.Equal(t, http.StatusTooManyRequests, outStatus)
+	var switchErr *AntigravityAccountSwitchError
+	require.ErrorAs(t, retErr, &switchErr)
+	require.Equal(t, int64(31), switchErr.OriginalAccountID)
+	require.Equal(t, "gemini-3-flash", switchErr.RateLimitedModel)
+	require.Len(t, repo.modelRateLimitCalls, 2)
+	require.Equal(t, "gemini-3-flash", repo.modelRateLimitCalls[0].modelKey)
+	require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+	require.Len(t, cache.deleteCalls, 1)
+	require.Equal(t, int64(42), cache.deleteCalls[0].groupID)
+	require.Equal(t, "gemini:sticky", cache.deleteCalls[0].sessionHash)
 }
 
 // ---------------------------------------------------------------------------

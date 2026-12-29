@@ -754,10 +754,11 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		if fs.SwitchCount > 0 {
 			requestCtx = service.WithAccountSwitchCount(requestCtx, fs.SwitchCount, h.metadataBridgeEnabled())
 		}
-		// V12-R12 (a01686c63) 预留：待 antigravity_gateway_service.go 补充 ForwardGeminiOption /
-		// service.WithForwardGeminiSession(derefGroupID(apiKey.GroupID), sessionKey) 后直接传入。
 		if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
-			result, err = h.antigravityGatewayService.ForwardGemini(requestCtx, c, account, modelName, action, stream, body, hasBoundSession)
+			result, err = h.antigravityGatewayService.ForwardGemini(
+				requestCtx, c, account, modelName, action, stream, body, hasBoundSession,
+				service.WithForwardGeminiSession(derefGroupID(apiKey.GroupID), sessionKey),
+			)
 		} else {
 			result, err = h.geminiCompatService.ForwardNative(requestCtx, c, account, modelName, action, stream, body)
 		}

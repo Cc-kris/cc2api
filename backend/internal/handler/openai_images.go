@@ -20,7 +20,7 @@ import (
 // POST /v1/images/generations
 // POST /v1/images/edits
 func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
-	c.Request = c.Request.WithContext(service.WithProfitControlSuppressed(c.Request.Context()))
+	c.Request = c.Request.WithContext(service.WithOpenAIImagesEndpoint(service.WithProfitControlSuppressed(c.Request.Context())))
 	streamStarted := false
 	defer h.recoverResponsesPanic(c, &streamStarted)
 
