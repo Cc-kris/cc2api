@@ -23,30 +23,7 @@ const (
 	openAIImageGenerationRateLimitKey = "openai_image_generation"
 	openAIImageRateLimitReason        = "rate_limit_exceeded"
 	openAIImageCapabilityLossReason   = "capability_loss"
-	openAICodexPlanGatedModelPhrase   = "model is not supported when using codex"
 )
-
-// isOpenAICodexPlanGatedModelError reports whether the upstream response is the
-// deterministic Codex rejection of a plan-gated model on a ChatGPT account.
-func isOpenAICodexPlanGatedModelError(statusCode int, body []byte) bool {
-	if statusCode != 400 {
-		return false
-	}
-	normalized := normalizeModelNotFoundBody(body)
-	if normalized == "" {
-		return false
-	}
-	return strings.Contains(normalized, openAICodexPlanGatedModelPhrase)
-}
-
-func normalizeModelNotFoundBody(body []byte) string {
-	if len(body) == 0 {
-		return ""
-	}
-	normalized := strings.ToLower(string(body))
-	normalized = strings.NewReplacer("_", " ", "-", " ", "\n", " ", "\r", " ", "\t", " ").Replace(normalized)
-	return strings.Join(strings.Fields(normalized), " ")
-}
 
 // 适配层：本地网关与上游 Images 实现的差异桥接
 // 注：本地已有 shouldFailoverOpenAIUpstreamResponse(ctx, statusCode, msg, body)，直接使用

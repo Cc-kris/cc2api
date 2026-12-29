@@ -16,8 +16,16 @@ func upstreamErrorModelContext(ctx context.Context, models []string) context.Con
 	}
 	return ctx
 }
-func upstreamErrorModel(ctx context.Context, account *Account) string {
+func upstreamErrorRequestedModel(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
 	model, _ := ctx.Value(upstreamErrorModelKey{}).(string)
+	return strings.TrimSpace(model)
+}
+
+func upstreamErrorModel(ctx context.Context, account *Account) string {
+	model := upstreamErrorRequestedModel(ctx)
 	if account != nil && model != "" {
 		model = account.GetMappedModel(model)
 	}
@@ -27,6 +35,9 @@ func upstreamErrorModel(ctx context.Context, account *Account) string {
 // Only explicit model-scoped evidence may isolate a model automatically. Generic
 // permission failures still use the existing account policy.
 func (s *RateLimitService) handleModelScopedUpstreamError(ctx context.Context, account *Account, status int, body []byte) bool {
+	if isOpenAICodexPlanGatedModelError(status, body) {
+		return false
+	}
 	model := upstreamErrorModel(ctx, account)
 	if model == "" {
 		return false
