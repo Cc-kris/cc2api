@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
@@ -101,6 +102,8 @@ func TestAccountListLite_DoesNotSelectCredentials(t *testing.T) {
 	require.Nil(t, liteRows[0].Credentials, "lite rows carry no credentials")
 	require.False(t, liteRows[0].OllamaCloudUsageEligible, "OAuth accounts are ineligible")
 	require.False(t, liteRows[0].OllamaCloudSessionConfigured)
+	require.NotNil(t, liteRows[0].OpenCodeGoUsageEligible)
+	require.False(t, *liteRows[0].OpenCodeGoUsageEligible)
 
 	*statements = nil
 	fullRows, _, err := repo.ListWithFilters(ctx, params, "", "", "", "", 0, "")
@@ -110,6 +113,7 @@ func TestAccountListLite_DoesNotSelectCredentials(t *testing.T) {
 	require.Contains(t, fullCols[0], "`accounts`.`credentials`", "full list keeps selecting credentials")
 	require.Len(t, fullRows, 1)
 	require.Equal(t, "synthetic-secret", fullRows[0].Credentials["access_token"])
+	require.Nil(t, fullRows[0].OpenCodeGoUsageEligible, "full rows leave lite projection unset")
 }
 
 func TestAccountListLite_ProjectsOllamaCloudMetadataWithoutCredentials(t *testing.T) {
@@ -182,6 +186,263 @@ func TestAccountListLite_OllamaMetadataMatchesFullCredentials(t *testing.T) {
 	metadata, err := repo.loadOllamaCloudListMetadata(dbent.NewTxContext(ctx, tx), []int64{pending.ID})
 	require.NoError(t, err)
 	require.Equal(t, ollamaCloudListMetadata{eligible: true, sessionConfigured: true}, metadata[pending.ID])
+}
+
+func TestAccountListLite_OpenCodeGoMetadataMatchesFullCredentials(t *testing.T) {
+	repo, client, statements := newLiteProjectionRepo(t)
+	ctx := context.Background()
+	now := time.Date(2026, time.December, 29, 1, 30, 0, 0, time.UTC)
+	usageExtra := map[string]any{
+		service.OpenCodeGoUsageAutoRefreshExtraKey: true,
+		service.OpenCodeGoUsageSnapshotExtraKey: map[string]any{
+			"status":          service.OpenCodeGoUsageStatusOK,
+			"last_attempt_at": now.Format(time.RFC3339),
+			"next_refresh_at": now.Add(time.Hour).Format(time.RFC3339),
+			"data": map[string]any{
+				"rolling": map[string]any{"status": "ok", "percent": 18.5},
+			},
+		},
+	}
+
+	type testCase struct {
+		name         string
+		platform     string
+		accountType  string
+		credentials  map[string]any
+		wantEligible bool
+	}
+
+	cases := []testCase{
+		{
+			name:         "opencode_go default empty mode",
+			platform:     service.PlatformOpenCodeGo,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-go-default"},
+			wantEligible: true,
+		},
+		{
+			name:         "opencode_go explicit go mode",
+			platform:     service.PlatformOpenCodeGo,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-go", "account_mode": service.AccountModeGo},
+			wantEligible: true,
+		},
+		{
+			name:         "opencode_go zen mode",
+			platform:     service.PlatformOpenCodeGo,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-zen", "account_mode": service.AccountModeZen},
+			wantEligible: false,
+		},
+		{
+			name:         "opencode_go zen mode with whitespace",
+			platform:     service.PlatformOpenCodeGo,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-zen-ws", "account_mode": " \tzen\n "},
+			wantEligible: false,
+		},
+		{
+			name:         "opencode_go oauth ineligible",
+			platform:     service.PlatformOpenCodeGo,
+			accountType:  service.AccountTypeOAuth,
+			credentials:  map[string]any{"access_token": "synthetic-oauth", "account_mode": service.AccountModeGo},
+			wantEligible: false,
+		},
+		{
+			name:         "opencode_go non-string account_mode number",
+			platform:     service.PlatformOpenCodeGo,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-num", "account_mode": 123},
+			wantEligible: true,
+		},
+		{
+			name:         "opencode_go non-string account_mode object",
+			platform:     service.PlatformOpenCodeGo,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-obj", "account_mode": map[string]any{"mode": "zen"}},
+			wantEligible: true,
+		},
+		{
+			name:         "opencode_go non-string account_mode bool",
+			platform:     service.PlatformOpenCodeGo,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-bool", "account_mode": false},
+			wantEligible: true,
+		},
+		{
+			name:         "opencode_go null account_mode",
+			platform:     service.PlatformOpenCodeGo,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-null", "account_mode": nil},
+			wantEligible: true,
+		},
+		{
+			name:         "mount openai go v1",
+			platform:     service.PlatformOpenAI,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-openai-go", "base_url": "https://opencode.ai/zen/go/v1"},
+			wantEligible: true,
+		},
+		{
+			name:         "mount anthropic go root",
+			platform:     service.PlatformAnthropic,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-anthropic-go", "base_url": "https://opencode.ai/zen/go"},
+			wantEligible: true,
+		},
+		{
+			name:         "mount kimi go port 443",
+			platform:     service.PlatformKimi,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-kimi-go", "base_url": "https://opencode.ai:443/zen/go/v1/"},
+			wantEligible: true,
+		},
+		{
+			name:         "mount zhipu go v1",
+			platform:     service.PlatformZhipu,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-zhipu-go", "base_url": "https://opencode.ai/zen/go/v1"},
+			wantEligible: true,
+		},
+		{
+			name:         "mount deepseek go v1",
+			platform:     service.PlatformDeepSeek,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-deepseek-go", "base_url": "https://opencode.ai/zen/go/v1"},
+			wantEligible: true,
+		},
+		{
+			name:         "mount minimax go v1",
+			platform:     service.PlatformMiniMax,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-minimax-go", "base_url": "https://opencode.ai/zen/go/v1"},
+			wantEligible: true,
+		},
+		{
+			name:         "mount openai zen url rejected",
+			platform:     service.PlatformOpenAI,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-openai-zen", "base_url": "https://opencode.ai/zen/v1"},
+			wantEligible: false,
+		},
+		{
+			name:         "mount openai direct url rejected",
+			platform:     service.PlatformOpenAI,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-openai-direct", "base_url": "https://api.openai.com/v1"},
+			wantEligible: false,
+		},
+		{
+			name:         "mount openai lookalike host rejected",
+			platform:     service.PlatformOpenAI,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-openai-evil", "base_url": "https://opencode.ai.attacker.example/zen/go/v1"},
+			wantEligible: false,
+		},
+		{
+			name:         "mount openai non-string base_url object rejected",
+			platform:     service.PlatformOpenAI,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-openai-badurl", "base_url": map[string]any{"url": "https://opencode.ai/zen/go/v1"}},
+			wantEligible: false,
+		},
+		{
+			name:         "mount openai non-string base_url number rejected",
+			platform:     service.PlatformOpenAI,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-openai-numurl", "base_url": 42},
+			wantEligible: false,
+		},
+		{
+			name:         "mount openai oauth ineligible",
+			platform:     service.PlatformOpenAI,
+			accountType:  service.AccountTypeOAuth,
+			credentials:  map[string]any{"access_token": "synthetic-openai-oauth", "base_url": "https://opencode.ai/zen/go/v1"},
+			wantEligible: false,
+		},
+		{
+			name:         "non-whitelist grok rejected",
+			platform:     service.PlatformGrok,
+			accountType:  service.AccountTypeAPIKey,
+			credentials:  map[string]any{"api_key": "synthetic-grok", "base_url": "https://opencode.ai/zen/go/v1"},
+			wantEligible: false,
+		},
+	}
+
+	wantByID := make(map[int64]testCase, len(cases))
+	for _, tc := range cases {
+		acc, err := client.Account.Create().
+			SetName(tc.name).
+			SetPlatform(tc.platform).
+			SetType(tc.accountType).
+			SetCredentials(tc.credentials).
+			SetExtra(usageExtra).
+			Save(ctx)
+		require.NoError(t, err, tc.name)
+		wantByID[acc.ID] = tc
+	}
+
+	params := pagination.PaginationParams{Page: 1, PageSize: 100}
+	fullRows, _, err := repo.ListWithFilters(ctx, params, "", "", "", "", 0, "")
+	require.NoError(t, err)
+	require.Len(t, fullRows, len(cases))
+	fullByID := make(map[int64]service.Account, len(fullRows))
+	for _, row := range fullRows {
+		fullByID[row.ID] = row
+		require.Nil(t, row.OpenCodeGoUsageEligible, row.Name)
+	}
+
+	*statements = nil
+	liteRows, _, err := repo.ListWithFilters(service.ContextWithAccountListSkipGroups(ctx), params, "", "", "", "", 0, "")
+	require.NoError(t, err)
+	require.Len(t, liteRows, len(cases))
+	for _, cols := range accountSelectColumns(*statements) {
+		require.NotContains(t, cols, "`accounts`.`credentials`", "lite list must not select credentials")
+	}
+
+	for i := range liteRows {
+		liteRow := liteRows[i]
+		fullRow := fullByID[liteRow.ID]
+		tc := wantByID[liteRow.ID]
+
+		require.Nil(t, liteRow.Credentials, "lite row must omit credentials: %s", tc.name)
+		require.NotNil(t, liteRow.OpenCodeGoUsageEligible, "lite row must carry projected OpenCode Go eligibility: %s", tc.name)
+		require.Equal(t, tc.wantEligible, *liteRow.OpenCodeGoUsageEligible, tc.name)
+
+		fullState := service.OpenCodeGoUsageStateFromAccount(&fullRow)
+		liteState := service.OpenCodeGoUsageStateFromAccount(&liteRow)
+		require.Equal(t, tc.wantEligible, fullState.Eligible, "full eligibility mismatch: %s", tc.name)
+		require.Equal(t, fullState, liteState, "lite and full OpenCodeGoUsageState must match 100%%: %s", tc.name)
+	}
+
+	// Repositories built with only an Ent client retain the same contract and never select api_key/credentials.
+	repo.sql = nil
+	*statements = nil
+	clientRows, _, err := repo.ListWithFilters(service.ContextWithAccountListSkipGroups(ctx), params, "", "", "", "", 0, "")
+	require.NoError(t, err)
+	require.Equal(t, liteRows, clientRows)
+	for _, cols := range accountSelectColumns(*statements) {
+		require.NotContains(t, cols, "`accounts`.`credentials`", "lite list via ent client must not select credentials")
+	}
+	for _, stmt := range *statements {
+		require.NotContains(t, stmt, "api_key", "lite list SQL must never project api_key")
+		require.NotContains(t, stmt, "access_token", "lite list SQL must never project access_token")
+	}
+
+	// Transaction-only rows are also resolved accurately.
+	tx, err := client.Tx(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	pendingZen, err := tx.Account.Create().SetName("tx-opencode-zen").SetPlatform(service.PlatformOpenCodeGo).SetType(service.AccountTypeAPIKey).
+		SetCredentials(map[string]any{"api_key": "synthetic-tx-zen", "account_mode": service.AccountModeZen}).Save(ctx)
+	require.NoError(t, err)
+	pendingMount, err := tx.Account.Create().SetName("tx-minimax-go").SetPlatform(service.PlatformMiniMax).SetType(service.AccountTypeAPIKey).
+		SetCredentials(map[string]any{"api_key": "synthetic-tx-mm", "base_url": "https://opencode.ai/zen/go/v1"}).Save(ctx)
+	require.NoError(t, err)
+	txMeta, err := repo.loadOllamaCloudListMetadata(dbent.NewTxContext(ctx, tx), []int64{pendingZen.ID, pendingMount.ID})
+	require.NoError(t, err)
+	require.Equal(t, ollamaCloudListMetadata{openCodeGoEligible: false}, txMeta[pendingZen.ID])
+	require.Equal(t, ollamaCloudListMetadata{openCodeGoEligible: true}, txMeta[pendingMount.ID])
 }
 
 // The compact projection preserves list filtering, stable sorting, and pagination.

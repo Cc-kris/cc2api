@@ -36,6 +36,7 @@ type Account struct {
 	// Compact admin rows carry safe metadata while Credentials remains nil.
 	OllamaCloudUsageEligible     bool
 	OllamaCloudSessionConfigured bool
+	OpenCodeGoUsageEligible      *bool `json:"-"`
 	ProxyID                      *int64
 	// ProxyFallbackOriginID is the proxy the account was moved off by expiry fallback.
 	ProxyFallbackOriginID *int64

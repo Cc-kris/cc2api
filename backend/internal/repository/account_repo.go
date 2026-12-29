@@ -3979,6 +3979,8 @@ func (r *accountRepository) accountsToService(ctx context.Context, accounts []*d
 			if metadata, ok := ollamaCloudListMetadataByAccount[acc.ID]; ok {
 				out.OllamaCloudUsageEligible = metadata.eligible
 				out.OllamaCloudSessionConfigured = metadata.sessionConfigured
+				openCodeGoEligible := metadata.openCodeGoEligible
+				out.OpenCodeGoUsageEligible = &openCodeGoEligible
 			}
 		}
 		if acc.ProxyID != nil {
@@ -4007,12 +4009,15 @@ func (r *accountRepository) accountsToService(ctx context.Context, accounts []*d
 }
 
 type ollamaCloudListMetadata struct {
-	eligible          bool
-	sessionConfigured bool
+	eligible           bool
+	sessionConfigured  bool
+	openCodeGoEligible bool
 }
 
-// loadOllamaCloudListMetadata reads only the two credential subfields needed by
-// the compact admin list. The credentials JSON value itself never leaves SQL.
+// loadOllamaCloudListMetadata reads only the non-secret credential subfields
+// (base_url, account_mode, and session_cookie presence) needed by the compact
+// admin list for Ollama Cloud and OpenCode Go usage eligibility. The
+// credentials JSON value itself never leaves SQL.
 func (r *accountRepository) loadOllamaCloudListMetadata(ctx context.Context, accountIDs []int64) (map[int64]ollamaCloudListMetadata, error) {
 	result := make(map[int64]ollamaCloudListMetadata, len(accountIDs))
 	if len(accountIDs) == 0 {
@@ -4025,14 +4030,16 @@ func (r *accountRepository) loadOllamaCloudListMetadata(ctx context.Context, acc
 		args[i] = id
 	}
 	// CAST of the JSON value preserves its quotes, allowing both PostgreSQL and
-	// SQLite to distinguish a string cookie from malformed non-string values.
+	// SQLite to distinguish string subfields from malformed non-string values.
 	// Match strings.TrimSpace for the credential-presence response contract.
 	const whitespace = " \t\n\r\v\f\u0085  " +
 		"           " +
 		"    　"
 	trimArg := fmt.Sprintf("$%d", len(args)+1)
 	args = append(args, whitespace)
-	query := "SELECT id, platform, type, credentials ->> 'base_url', " +
+	query := "SELECT id, platform, type, " +
+		"CASE WHEN CAST(credentials -> 'base_url' AS TEXT) LIKE '\"%' THEN credentials ->> 'base_url' ELSE NULL END, " +
+		"CASE WHEN CAST(credentials -> 'account_mode' AS TEXT) LIKE '\"%' THEN credentials ->> 'account_mode' ELSE NULL END, " +
 		"CASE WHEN CAST(credentials -> 'session_cookie' AS TEXT) LIKE '\"%' " +
 		"THEN COALESCE(LTRIM(RTRIM(credentials ->> 'session_cookie', " + trimArg + "), " + trimArg + "), '') <> '' ELSE FALSE END " +
 		"FROM accounts WHERE deleted_at IS NULL AND id IN (" + strings.Join(placeholders, ",") + ")"
@@ -4050,23 +4057,27 @@ func (r *accountRepository) loadOllamaCloudListMetadata(ctx context.Context, acc
 	for rows.Next() {
 		var accountID int64
 		var platform, accountType string
-		var baseURL sql.NullString
+		var baseURL, accountMode sql.NullString
 		var sessionConfigured bool
-		if err = rows.Scan(&accountID, &platform, &accountType, &baseURL, &sessionConfigured); err != nil {
+		if err = rows.Scan(&accountID, &platform, &accountType, &baseURL, &accountMode, &sessionConfigured); err != nil {
 			return nil, err
 		}
 		credentials := map[string]any{}
 		if baseURL.Valid {
 			credentials["base_url"] = baseURL.String
 		}
-		eligible := service.IsOllamaCloudUsageAccount(&service.Account{
+		if accountMode.Valid {
+			credentials["account_mode"] = accountMode.String
+		}
+		probe := &service.Account{
 			Platform:    platform,
 			Type:        accountType,
 			Credentials: credentials,
-		})
+		}
 		result[accountID] = ollamaCloudListMetadata{
-			eligible:          eligible,
-			sessionConfigured: sessionConfigured,
+			eligible:           service.IsOllamaCloudUsageAccount(probe),
+			sessionConfigured:  sessionConfigured,
+			openCodeGoEligible: service.IsOpenCodeGoUsageAccount(probe),
 		}
 	}
 	if err = rows.Err(); err != nil {
