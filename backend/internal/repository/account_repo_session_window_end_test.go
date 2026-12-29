@@ -59,6 +59,7 @@ func TestAccountRepo_UpdateSessionWindowEnd_MonotonicUpdateEnqueuesOutboxAndSync
 	require.Contains(t, updateSQL, "SET session_window_end = $1")
 	require.Contains(t, updateSQL, "WHERE id = $2")
 	require.Contains(t, updateSQL, "deleted_at IS NULL")
+	require.Contains(t, updateSQL, "$1 > NOW()")
 	require.Contains(t, updateSQL, "session_window_end IS NULL OR session_window_end < $1")
 }
 

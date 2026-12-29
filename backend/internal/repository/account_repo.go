@@ -2826,6 +2826,7 @@ func (r *accountRepository) UpdateSessionWindowEnd(ctx context.Context, id int64
 			updated_at = NOW()
 		WHERE id = $2
 			AND deleted_at IS NULL
+			AND $1 > NOW()
 			AND (session_window_end IS NULL OR session_window_end < $1)
 	`, end, id)
 	if err != nil {
