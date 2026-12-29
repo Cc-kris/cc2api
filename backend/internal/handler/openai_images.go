@@ -337,7 +337,9 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 					// scheduling failure. Client errors keep their successful
 					// schedule result so the account is not penalized.
 					retryableServerError := service.IsOpenAIImagesRetryableUpstreamError(imageUpstreamErr)
-					h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, !retryableServerError, nil)
+					if !retryableServerError || !service.ShouldSkipOpenAISchedulerFailureReport(err) {
+						h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, scheduleModel, nil), !retryableServerError, nil)
+					}
 					logEvent := "openai.images.upstream_user_error"
 					if retryableServerError {
 						logEvent = "openai.images.upstream_server_error_after_flush"
@@ -361,7 +363,9 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 						markGatewayClientCanceledStatus(c)
 						return
 					}
-					h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
+					if !service.ShouldSkipOpenAISchedulerFailureReport(failoverErr) {
+						h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, scheduleModel, nil), false, nil)
+					}
 					if service.OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
 						reqLog.Warn("openai.images.upstream_failover_skipped_after_flush",
 							zap.Int64("account_id", account.ID),
@@ -416,7 +420,9 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 					markGatewayClientCanceledStatus(c)
 					return
 				}
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
+				if !service.ShouldSkipOpenAISchedulerFailureReport(err) {
+					h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, scheduleModel, result), false, nil)
+				}
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
 				wroteFallback := false
 				if !upstreamErrorAlreadyCommunicated {
@@ -440,9 +446,11 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			if account.Type == service.AccountTypeOAuth {
 				h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(c.Request.Context(), account.ID, result.ResponseHeaders)
 			}
-			h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, true, result.FirstTokenMs)
+			if result.SucceededForScheduling() {
+				h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleReportModel(account, scheduleModel, result), true, result.FirstTokenMs)
+			}
 		} else {
-			h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, true, nil)
+			h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleReportModel(account, scheduleModel, nil), true, nil)
 		}
 
 		userAgent := c.GetHeader("User-Agent")

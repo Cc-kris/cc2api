@@ -1638,7 +1638,11 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResultForAccountWithMo
 		return false
 	}
 	if success && s != nil {
-		s.clearOpenAIAccountModelTransientState(account.ID, normalizeOpenAIAccountModelTransientModel(model))
+		canonicalModel := canonicalOpenAIAccountSchedulingModel(account, model)
+		s.clearOpenAIAccountModelTransientState(account.ID, normalizeOpenAIAccountModelTransientModel(canonicalModel))
+		if normalizedRaw := normalizeOpenAIAccountModelTransientModel(model); normalizedRaw != "" && normalizedRaw != normalizeOpenAIAccountModelTransientModel(canonicalModel) {
+			s.clearOpenAIAccountModelTransientState(account.ID, normalizedRaw)
+		}
 	}
 	return s.ReportOpenAIAccountScheduleResultForAccount(account, success, firstTokenMs, observedErr...)
 }

@@ -1245,7 +1245,11 @@ func (c *UserMessageQueueConfig) GetEffectiveMode() string {
 }
 
 // DefaultOpenAIWSClientFirstMessageTimeoutSeconds preserves the legacy ingress deadline.
-const DefaultOpenAIWSClientFirstMessageTimeoutSeconds = 30
+const (
+	DefaultOpenAIWSClientFirstMessageTimeoutSeconds   = 30
+	DefaultOpenAIWSIngressInterTurnIdleTimeoutSeconds = 300
+	DefaultOpenAIWSMaxIngressConnectionsPerAPIKey     = 64
+)
 
 // GatewayOpenAIWSConfig OpenAI Responses WebSocket 配置。
 // 注意：默认全局开启；如需回滚可使用 force_http 或关闭 enabled。
@@ -1278,8 +1282,10 @@ type GatewayOpenAIWSConfig struct {
 	PrewarmGenerateEnabled bool `mapstructure:"prewarm_generate_enabled"`
 	// ClientFirstMessageTimeoutSeconds: 客户端首个 response.create 等待秒数。
 	ClientFirstMessageTimeoutSeconds int `mapstructure:"client_first_message_timeout_seconds"`
-	// IngressInterTurnIdleTimeoutSeconds: 入站 WS 轮次间空闲超时秒数（0 表示不启用）。
+	// IngressInterTurnIdleTimeoutSeconds: 入站 WS 轮次间空闲超时秒数（0 表示不启用，默认 300）。
 	IngressInterTurnIdleTimeoutSeconds int `mapstructure:"ingress_inter_turn_idle_timeout_seconds"`
+	// MaxIngressConnectionsPerAPIKey: 单个 API Key 允许同时保持的入站 WS 连接上限（0 表示不限制，默认 64）。
+	MaxIngressConnectionsPerAPIKey int `mapstructure:"max_ingress_connections_per_api_key"`
 	// ClientReadLimitBytes: 入站客户端 WS 单帧读取上限。
 	ClientReadLimitBytes int64 `mapstructure:"client_read_limit_bytes"`
 	// HTTPBridgeEnabled: 首包过大时，保持客户端 WS，改用 HTTP Responses 上游。
@@ -2328,7 +2334,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_ws.store_disabled_force_new_conn", true)
 	viper.SetDefault("gateway.openai_ws.prewarm_generate_enabled", false)
 	viper.SetDefault("gateway.openai_ws.client_first_message_timeout_seconds", DefaultOpenAIWSClientFirstMessageTimeoutSeconds)
-	viper.SetDefault("gateway.openai_ws.ingress_inter_turn_idle_timeout_seconds", 300)
+	viper.SetDefault("gateway.openai_ws.ingress_inter_turn_idle_timeout_seconds", DefaultOpenAIWSIngressInterTurnIdleTimeoutSeconds)
+	viper.SetDefault("gateway.openai_ws.max_ingress_connections_per_api_key", DefaultOpenAIWSMaxIngressConnectionsPerAPIKey)
 	viper.SetDefault("gateway.openai_ws.client_read_limit_bytes", int64(64*1024*1024))
 	viper.SetDefault("gateway.openai_ws.http_bridge_enabled", true)
 	viper.SetDefault("gateway.openai_ws.http_bridge_threshold_bytes", int64(15*1024*1024))
@@ -3281,6 +3288,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds < 0 {
 		return fmt.Errorf("gateway.openai_ws.ingress_inter_turn_idle_timeout_seconds must be non-negative")
+	}
+	if c.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey < 0 {
+		return fmt.Errorf("gateway.openai_ws.max_ingress_connections_per_api_key must be non-negative")
 	}
 	if c.Gateway.OpenAIWS.ClientReadLimitBytes <= 0 {
 		return fmt.Errorf("gateway.openai_ws.client_read_limit_bytes must be positive")

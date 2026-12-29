@@ -224,7 +224,8 @@ func (s *OpenAIGatewayService) sendNativeAnthropicUpstreamRequest(
 			return nil, poolModeStatusFailover(resp, account)
 		}
 		if s.shouldFailoverOpenAIUpstreamResponse(ctx, resp.StatusCode, upstreamMsg, respBody) {
-			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
+			canonicalModel := canonicalOpenAIAccountSchedulingModel(account, strings.TrimSpace(gjson.GetBytes(payload, "model").String()))
+			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, canonicalModel)
 			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, ResponseHeaders: resp.Header.Clone()}
 		}
 		return nil, writeNativeAnthropicOpenAIErrorResponse(c, resp.StatusCode, respBody, isResponses)

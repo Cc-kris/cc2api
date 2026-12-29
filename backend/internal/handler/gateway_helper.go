@@ -243,6 +243,18 @@ func (h *ConcurrencyHelper) TryAcquireAccountSlot(ctx context.Context, accountID
 	return result.ReleaseFunc, true, nil
 }
 
+// AcquireOpenAIWSIngressLease acquires a per-API-key WebSocket ingress capacity
+// lease (V12-R65). Returns (leaseCtx, releaseFunc, acquired, err).
+func (h *ConcurrencyHelper) AcquireOpenAIWSIngressLease(ctx context.Context, apiKeyID int64, maxConns int) (context.Context, func(), bool, error) {
+	if h == nil || h.concurrencyService == nil {
+		if maxConns <= 0 {
+			return ctx, func() {}, true, nil
+		}
+		return nil, nil, false, service.ErrWSIngressLeaseUnsupported
+	}
+	return h.concurrencyService.AcquireWSIngressLease(ctx, apiKeyID, maxConns)
+}
+
 // AcquireUserSlotWithWait acquires a user concurrency slot, waiting if necessary.
 // For streaming requests, sends ping events during the wait.
 // streamStarted is updated if streaming response has begun.

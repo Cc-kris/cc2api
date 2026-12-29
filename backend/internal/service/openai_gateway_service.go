@@ -386,6 +386,7 @@ type OpenAIForwardResult struct {
 	ReasoningEffort        *string
 	Stream                 bool
 	OpenAIWSMode           bool
+	ClientDisconnect       bool
 	UpstreamTerminalEvent  string
 	UpstreamBillingPayload []byte
 	ResponseHeaders        http.Header
@@ -423,11 +424,11 @@ type OpenAIForwardResult struct {
 // an upstream terminal failure event so model-scoped transient failure streaks
 // are only cleared on genuine success.
 func (r *OpenAIForwardResult) SucceededForScheduling() bool {
-	if r == nil {
+	if r == nil || r.ClientDisconnect {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(r.UpstreamTerminalEvent)) {
-	case "response.failed", "error":
+	case "response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error":
 		return false
 	default:
 		return true
@@ -6924,7 +6925,11 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	requestBody []byte,
 	canonicalModel ...string,
 ) (*OpenAIForwardResult, error) {
-	_ = canonicalModel
+	modelForError := firstRequestedModel(canonicalModel)
+	if modelForError == "" && len(requestBody) > 0 {
+		modelForError = strings.TrimSpace(gjson.GetBytes(requestBody, "model").String())
+	}
+	modelForError = canonicalOpenAIAccountSchedulingModel(account, modelForError)
 	scheduleOpenCodeGoUsageActivity(s.deferredService, account)
 	body, _ := s.readUpstreamErrorBodyWithError(resp)
 	body = s.redactAgentIdentitySensitiveBody(ctx, account, body)
@@ -7032,7 +7037,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	}
 
 	// Handle upstream error (mark account status)
-	shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body)
+	shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, modelForError)
 	kind := "http_error"
 	if shouldDisable {
 		kind = "failover"
@@ -7136,7 +7141,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	writeError compatErrorWriter,
 	requestedModel ...string,
 ) (*OpenAIForwardResult, error) {
-	_ = requestedModel
+	modelForError := canonicalOpenAIAccountSchedulingModel(account, firstRequestedModel(requestedModel))
 	body, _ := s.readUpstreamErrorBodyWithError(resp)
 	body = s.redactAgentIdentitySensitiveBody(context.Background(), account, body)
 	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
@@ -7224,7 +7229,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 
 	// Track rate limits and decide whether to trigger secondary failover.
 	shouldDisable := s.handleOpenAIAccountUpstreamError(
-		c.Request.Context(), account, resp.StatusCode, resp.Header, body,
+		c.Request.Context(), account, resp.StatusCode, resp.Header, body, modelForError,
 	)
 	kind := "http_error"
 	if shouldDisable {
@@ -8523,7 +8528,16 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 	if cacheReadTokens == 0 {
 		cacheReadTokens = value.Get("prompt_tokens_details.cached_tokens").Int()
 	}
+	if cacheReadTokens == 0 {
+		cacheReadTokens = value.Get("cache_read_input_tokens").Int()
+	}
+	if cacheReadTokens == 0 {
+		cacheReadTokens = value.Get("cache_read_tokens").Int()
+	}
 	cacheCreationTokens := value.Get("cache_creation_input_tokens").Int()
+	if cacheCreationTokens == 0 {
+		cacheCreationTokens = value.Get("cache_creation_tokens").Int()
+	}
 	if cacheCreationTokens == 0 {
 		cacheCreationTokens = value.Get("cache_write_tokens").Int()
 	}

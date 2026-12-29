@@ -202,7 +202,9 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 					)
 					return
 				}
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
+				if !service.ShouldSkipOpenAISchedulerFailureReport(failoverErr) {
+					h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, routingModel, nil), false, nil)
+				}
 				h.gatewayService.RecordOpenAIAccountSwitch()
 				failedAccountIDs[account.ID] = struct{}{}
 				lastFailoverErr = failoverErr
@@ -220,7 +222,9 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 				reqLog.Warn("openai_embeddings.upstream_failover_switching", failoverSwitchFields...)
 				continue
 			}
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
+			if !service.ShouldSkipOpenAISchedulerFailureReport(err) {
+				h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, routingModel, result), false, nil)
+			}
 			if clientDisconnectedBeforeCommit(c) {
 				reqLog.Info("openai_embeddings.forward_aborted_client_disconnected",
 					zap.Int64("account_id", account.ID),
@@ -238,7 +242,9 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 			return
 		}
 
-		h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, true, nil)
+		if result == nil || result.SucceededForScheduling() {
+			h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleReportModel(account, routingModel, result), true, nil)
+		}
 		userAgent := c.GetHeader("User-Agent")
 		clientIP := middleware2.SecurityClientIP(c)
 		inboundEndpoint := GetInboundEndpoint(c)

@@ -259,6 +259,12 @@ func canonicalOpenAIAccountSchedulingModel(account *Account, requestedModel stri
 	return model
 }
 
+// CanonicalOpenAIAccountSchedulingModel returns the canonical model key used
+// for account+model transient failure tracking and scheduling (V12-R107).
+func CanonicalOpenAIAccountSchedulingModel(account *Account, requestedModel string) string {
+	return canonicalOpenAIAccountSchedulingModel(account, requestedModel)
+}
+
 func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context, account *Account, headers http.Header, responseBody []byte) {
 	if s == nil || !isOpenAIOAuthAccount(account) || account.IsShadow() {
 		return
