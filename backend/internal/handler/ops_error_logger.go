@@ -30,7 +30,7 @@ const (
 	opsAccountIDKey              = "ops_account_id"
 	opsRoutingCapacityLimitedKey = "ops_routing_capacity_limited"
 
-	opsUpstreamModelKey = "ops_upstream_model"
+	opsUpstreamModelKey = service.OpsUpstreamModelKey
 	opsRequestTypeKey   = "ops_request_type"
 
 	// 错误过滤匹配常量 — shouldSkipOpsErrorLog 和错误分类共用
@@ -401,6 +401,7 @@ func setOpsSelectedAccount(c *gin.Context, accountID int64, platform ...string) 
 	if c == nil || accountID <= 0 {
 		return
 	}
+	service.ClearOpsUpstreamModel(c)
 	c.Set(opsAccountIDKey, accountID)
 	if c.Request != nil {
 		ctx := context.WithValue(c.Request.Context(), ctxkey.AccountID, accountID)
@@ -458,14 +459,28 @@ type opsCaptureWriter struct {
 }
 
 type opsCaptureWriterState struct {
-	mu         sync.Mutex
-	pending    sync.WaitGroup
-	generation uint64
-	delegate   gin.ResponseWriter
-	buf        bytes.Buffer
+	mu             sync.Mutex
+	pending        sync.WaitGroup
+	generation     uint64
+	delegate       gin.ResponseWriter
+	limit          int
+	buf            bytes.Buffer
+	probe          []byte
+	lineProbe      []byte
+	frameLineLen   int
+	frameTruncated bool
+	lineTruncated  bool
+	skipLF         bool
+	sseCapturing   bool
+	terminalError  parsedOpsError
+	terminalFound  bool
 }
 
-const opsCaptureWriterLimit = 64 * 1024
+const (
+	opsCaptureWriterLimit                   = 64 * 1024
+	opsCaptureWriterPoolMaxRetainedCapacity = opsCaptureWriterLimit
+	opsTerminalSSEFrameProbeLimit           = 16 * 1024
+)
 
 type opsCaptureStatePool interface {
 	Get() any
@@ -481,12 +496,27 @@ func acquireOpsCaptureWriter(rw gin.ResponseWriter) *opsCaptureWriter {
 }
 
 func acquireOpsCaptureWriterFromPool(pool opsCaptureStatePool, rw gin.ResponseWriter) *opsCaptureWriter {
-	state, _ := pool.Get().(*opsCaptureWriterState)
+	var pooled any
+	if pool != nil {
+		pooled = pool.Get()
+	}
+	state, _ := pooled.(*opsCaptureWriterState)
 	if state == nil {
 		state = &opsCaptureWriterState{}
 	}
 	state.mu.Lock()
 	state.delegate = rw
+	state.limit = opsCaptureWriterLimit
+	state.buf.Reset()
+	state.probe = state.probe[:0]
+	state.lineProbe = state.lineProbe[:0]
+	state.frameLineLen = 0
+	state.frameTruncated = false
+	state.lineTruncated = false
+	state.skipLF = false
+	state.sseCapturing = false
+	state.terminalError = parsedOpsError{}
+	state.terminalFound = false
 	w := &opsCaptureWriter{state: state, generation: state.generation, pool: pool}
 	state.mu.Unlock()
 	return w
@@ -509,9 +539,27 @@ func releaseOpsCaptureWriter(w *opsCaptureWriter) {
 	s.mu.Unlock()
 	s.pending.Wait()
 	s.mu.Lock()
+	s.limit = opsCaptureWriterLimit
+	s.probe = s.probe[:0]
+	s.lineProbe = s.lineProbe[:0]
+	s.frameLineLen = 0
+	s.frameTruncated = false
+	s.lineTruncated = false
+	s.skipLF = false
+	s.sseCapturing = false
+	s.terminalError = parsedOpsError{}
+	s.terminalFound = false
+	poolable := shouldPoolOpsCaptureWriterState(s)
 	s.buf.Reset()
 	s.mu.Unlock()
-	w.pool.Put(s)
+	if poolable && w.pool != nil {
+		w.pool.Put(s)
+	}
+}
+
+func shouldPoolOpsCaptureWriterState(state *opsCaptureWriterState) bool {
+	return state != nil && state.buf.Cap() <= opsCaptureWriterPoolMaxRetainedCapacity &&
+		cap(state.probe) <= opsTerminalSSEFrameProbeLimit && cap(state.lineProbe) <= 256
 }
 
 func (w *opsCaptureWriter) begin() (gin.ResponseWriter, *opsCaptureWriterState) {
@@ -541,17 +589,42 @@ func (w *opsCaptureWriter) capturedBytes() []byte {
 	return bytes.Clone(s.buf.Bytes())
 }
 
+func (w *opsCaptureWriter) capturedTerminalError() (parsedOpsError, bool) {
+	if w == nil || w.state == nil {
+		return parsedOpsError{}, false
+	}
+	s := w.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.generation != w.generation || s.delegate == nil {
+		return parsedOpsError{}, false
+	}
+	return s.terminalError, s.terminalFound
+}
+
+func (w *opsCaptureWriter) finalizeCapture() {
+	if w == nil || w.state == nil {
+		return
+	}
+	s := w.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.generation != w.generation || s.delegate == nil {
+		return
+	}
+	s.finalizeResponseCapture()
+}
+
 func (w *opsCaptureWriter) Write(b []byte) (int, error) {
 	rw, s := w.begin()
 	if rw == nil {
 		return 0, errOpsWriterReleased
 	}
 	defer s.pending.Done()
-	if rw.Status() >= 400 {
-		s.mu.Lock()
-		_, _ = s.buf.Write(b[:min(len(b), opsCaptureWriterLimit-s.buf.Len())])
-		s.mu.Unlock()
-	}
+	status := rw.Status()
+	s.mu.Lock()
+	s.captureResponseChunk(b, status)
+	s.mu.Unlock()
 	return rw.Write(b)
 }
 
@@ -561,12 +634,236 @@ func (w *opsCaptureWriter) WriteString(text string) (int, error) {
 		return 0, errOpsWriterReleased
 	}
 	defer s.pending.Done()
-	if rw.Status() >= 400 {
-		s.mu.Lock()
-		_, _ = s.buf.WriteString(text[:min(len(text), opsCaptureWriterLimit-s.buf.Len())])
-		s.mu.Unlock()
-	}
+	status := rw.Status()
+	s.mu.Lock()
+	s.captureResponseChunk([]byte(text), status)
+	s.mu.Unlock()
 	return rw.WriteString(text)
+}
+
+func isOpsTerminalSSEFrame(frame []byte) bool {
+	eventType, payload := parseOpsSSEFrameEnvelope(frame)
+	if bytes.Equal(eventType, []byte("response.failed")) || bytes.Equal(eventType, []byte("error")) {
+		return true
+	}
+	if len(payload) == 0 {
+		return false
+	}
+	// Most successful frames cannot be terminal. Avoid JSON decoding on this
+	// hot path while still validating any plausible terminal payload below.
+	if !bytes.Contains(payload, []byte("response.failed")) && !bytes.Contains(payload, []byte(`"error"`)) {
+		return false
+	}
+	var event struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(payload, &event) == nil &&
+		(event.Type == "response.failed" || event.Type == "error")
+}
+
+func parseOpsSSEFrameEnvelope(frame []byte) ([]byte, []byte) {
+	var eventType []byte
+	var data []byte
+	dataOwned := false
+	dataSeen := false
+	for len(frame) > 0 {
+		line := frame
+		lf := bytes.IndexByte(frame, '\n')
+		cr := bytes.IndexByte(frame, '\r')
+		idx := lf
+		if idx < 0 || (cr >= 0 && cr < idx) {
+			idx = cr
+		}
+		if idx >= 0 {
+			line = frame[:idx]
+			consume := idx + 1
+			if frame[idx] == '\r' && consume < len(frame) && frame[consume] == '\n' {
+				consume++
+			}
+			frame = frame[consume:]
+		} else {
+			frame = nil
+		}
+		if len(line) == 0 || line[0] == ':' {
+			continue
+		}
+		field, value, found := bytes.Cut(line, []byte{':'})
+		if !found {
+			value = nil
+		}
+		field = bytes.TrimSpace(field)
+		value = bytes.TrimSpace(value)
+		switch {
+		case bytes.Equal(field, []byte("event")):
+			eventType = value
+		case bytes.Equal(field, []byte("data")):
+			if !dataSeen {
+				data = value
+				dataSeen = true
+				continue
+			}
+			if !dataOwned {
+				data = append([]byte(nil), data...)
+				dataOwned = true
+			}
+			data = append(data, '\n')
+			data = append(data, value...)
+		}
+	}
+	return bytes.TrimSpace(eventType), data
+}
+
+func (state *opsCaptureWriterState) captureResponseChunk(chunk []byte, status int) {
+	if state == nil || state.limit <= 0 || len(chunk) == 0 {
+		return
+	}
+	if status >= 400 {
+		state.appendCapturedResponse(chunk)
+		return
+	}
+	if state.sseCapturing {
+		state.appendTerminalProbe(chunk)
+		state.appendCapturedResponse(chunk)
+		return
+	}
+	// Most stream writes contain one or more complete successful SSE frames.
+	// Skip the byte-wise frame parser when the chunk cannot contain a terminal
+	// event and leaves no split frame to carry into the next write.
+	if len(state.probe) == 0 && len(state.lineProbe) == 0 && endsAtOpsSSEFrameBoundary(chunk) &&
+		!mayContainOpsTerminalSSE(chunk) {
+		return
+	}
+	for i, b := range chunk {
+		if state.skipLF {
+			state.skipLF = false
+			if b == '\n' {
+				continue
+			}
+		}
+		if !state.lineTruncated {
+			if len(state.lineProbe) < 256 {
+				state.lineProbe = append(state.lineProbe, b)
+			} else {
+				state.lineTruncated = true
+			}
+		}
+		if !state.frameTruncated {
+			if len(state.probe) < opsTerminalSSEFrameProbeLimit {
+				state.probe = append(state.probe, b)
+			} else {
+				state.frameTruncated = true
+			}
+		}
+		if b != '\n' && b != '\r' {
+			state.frameLineLen++
+			continue
+		}
+		if b == '\r' {
+			state.skipLF = true
+		}
+		if !state.lineTruncated && isOpsTerminalSSEEventLine(state.lineProbe) {
+			state.sseCapturing = true
+			state.terminalError = parsedOpsError{ErrorType: "upstream_error", StreamFailure: true}
+			state.terminalFound = true
+			state.appendCapturedResponse(state.lineProbe)
+			state.probe = state.probe[:0]
+			state.appendTerminalProbe(state.lineProbe)
+			state.lineProbe = state.lineProbe[:0]
+			state.frameLineLen = 0
+			state.frameTruncated = false
+			state.lineTruncated = false
+			state.skipLF = false
+			state.appendTerminalProbe(chunk[i+1:])
+			state.appendCapturedResponse(chunk[i+1:])
+			return
+		}
+		if state.frameLineLen != 0 {
+			state.frameLineLen = 0
+			state.lineProbe = state.lineProbe[:0]
+			state.lineTruncated = false
+			continue
+		}
+		if !state.frameTruncated && isOpsTerminalSSEFrame(state.probe) {
+			state.sseCapturing = true
+			state.terminalError, state.terminalFound = parseOpsSSEFailure(state.probe)
+			state.appendCapturedResponse(state.probe)
+			state.probe = state.probe[:0]
+			state.appendCapturedResponse(chunk[i+1:])
+			return
+		}
+		state.probe = state.probe[:0]
+		state.lineProbe = state.lineProbe[:0]
+		state.frameTruncated = false
+		state.lineTruncated = false
+	}
+}
+
+func endsAtOpsSSEFrameBoundary(chunk []byte) bool {
+	return bytes.HasSuffix(chunk, []byte("\n\n")) ||
+		bytes.HasSuffix(chunk, []byte("\r\n\r\n")) ||
+		bytes.HasSuffix(chunk, []byte("\r\r"))
+}
+
+func mayContainOpsTerminalSSE(chunk []byte) bool {
+	if bytes.Contains(chunk, []byte("response.failed")) {
+		return true
+	}
+	return bytes.Contains(chunk, []byte("error")) &&
+		(bytes.Contains(chunk, []byte("event")) || bytes.Contains(chunk, []byte(`"type"`)))
+}
+
+func isOpsTerminalSSEEventLine(line []byte) bool {
+	line = bytes.TrimSpace(line)
+	field, value, found := bytes.Cut(line, []byte{':'})
+	return found && bytes.Equal(bytes.TrimSpace(field), []byte("event")) &&
+		(bytes.Equal(bytes.TrimSpace(value), []byte("response.failed")) ||
+			bytes.Equal(bytes.TrimSpace(value), []byte("error")))
+}
+
+func (state *opsCaptureWriterState) appendTerminalProbe(chunk []byte) {
+	remaining := opsTerminalSSEFrameProbeLimit - len(state.probe)
+	if remaining <= 0 {
+		state.frameTruncated = true
+		return
+	}
+	if len(chunk) > remaining {
+		chunk = chunk[:remaining]
+		state.frameTruncated = true
+	}
+	state.probe = append(state.probe, chunk...)
+}
+
+func (state *opsCaptureWriterState) finalizeResponseCapture() {
+	if state == nil {
+		return
+	}
+	if state.terminalFound {
+		if parsed, ok := parseOpsSSEFailure(state.probe); ok {
+			state.terminalError = parsed
+		}
+		return
+	}
+	if state.frameTruncated || len(state.probe) == 0 || !isOpsTerminalSSEFrame(state.probe) {
+		return
+	}
+	state.sseCapturing = true
+	state.appendCapturedResponse(state.probe)
+	state.terminalError, state.terminalFound = parseOpsSSEFailure(state.probe)
+	if !state.terminalFound {
+		state.terminalError = parsedOpsError{ErrorType: "upstream_error", StreamFailure: true}
+		state.terminalFound = true
+	}
+}
+
+func (state *opsCaptureWriterState) appendCapturedResponse(chunk []byte) {
+	remaining := state.limit - state.buf.Len()
+	if remaining <= 0 {
+		return
+	}
+	if len(chunk) > remaining {
+		chunk = chunk[:remaining]
+	}
+	_, _ = state.buf.Write(chunk)
 }
 
 func (w *opsCaptureWriter) Header() http.Header {
@@ -678,6 +975,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		}()
 		c.Writer = w
 		c.Next()
+		w.finalizeCapture()
 
 		if ops == nil {
 			return
@@ -703,10 +1001,23 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 				}
 				return
 			}
+			body := w.capturedBytes()
+			parsed := parseOpsErrorResponse(body)
+			if !parsed.StreamFailure {
+				if terminal, ok := w.capturedTerminalError(); ok {
+					parsed = terminal
+				}
+			}
+			if parsed.StreamFailure {
+				inferredStatus := inferStreamFailureStatus(c, parsed)
+				logOpsResponseErrorParsed(c, ops, inferredStatus, body, parsed)
+				return
+			}
 			logOpsRecoveredUpstream(c, ops, status)
 			return
 		}
-		logOpsResponseError(c, ops, status, w.capturedBytes())
+		body := w.capturedBytes()
+		logOpsResponseErrorParsed(c, ops, status, body, parseOpsErrorResponse(body))
 	}
 }
 
@@ -718,6 +1029,18 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, status int
 		if arr, ok := v.([]*service.OpsUpstreamErrorEvent); ok && len(arr) > 0 {
 			events = arr
 		}
+	}
+	if len(events) > 0 {
+		visibleEvents := make([]*service.OpsUpstreamErrorEvent, 0, len(events))
+		for _, event := range events {
+			if event != nil && !event.SkipMonitoring {
+				visibleEvents = append(visibleEvents, event)
+			}
+		}
+		if len(visibleEvents) == 0 {
+			return
+		}
+		events = visibleEvents
 	}
 	// Also accept single upstream fields set by gateway services (rare for successful requests).
 	hasUpstreamContext := len(events) > 0
@@ -768,11 +1091,16 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, status int
 	// Prefer showing the account that experienced the upstream error (if we have events),
 	// otherwise fall back to the final selected account (best-effort).
 	var accountID *int64
-	if len(events) > 0 {
-		if last := events[len(events)-1]; last != nil && last.AccountID > 0 {
-			v := last.AccountID
-			accountID = &v
+	var lastVisible *service.OpsUpstreamErrorEvent
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i] != nil {
+			lastVisible = events[i]
+			break
 		}
+	}
+	if lastVisible != nil && lastVisible.AccountID > 0 {
+		v := lastVisible.AccountID
+		accountID = &v
 	}
 	if accountID == nil {
 		if v, ok := accountIDV.(int64); ok && v > 0 {
@@ -788,27 +1116,29 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, status int
 		requestID = c.Writer.Header().Get("x-request-id")
 	}
 
-	// Best-effort backfill single upstream fields from the last event (if present).
+	// Best-effort backfill single upstream fields from the last visible event (if present).
 	var upstreamStatusCode *int
 	var upstreamErrorMessage *string
 	var upstreamErrorDetail *string
-	if len(events) > 0 {
-		last := events[len(events)-1]
-		if last != nil {
-			if last.UpstreamStatusCode > 0 {
-				code := last.UpstreamStatusCode
-				upstreamStatusCode = &code
-			}
-			if msg := strings.TrimSpace(last.Message); msg != "" {
-				upstreamErrorMessage = &msg
-			}
-			if detail := strings.TrimSpace(last.Detail); detail != "" {
-				upstreamErrorDetail = &detail
-			}
+	lastStage := ""
+	if lastVisible != nil {
+		lastStage = lastVisible.Stage
+		if lastVisible.Stage == string(service.GatewayFailureStageAccountAuth) {
+			code := 0
+			upstreamStatusCode = &code
+		} else if lastVisible.UpstreamStatusCode > 0 {
+			code := lastVisible.UpstreamStatusCode
+			upstreamStatusCode = &code
+		}
+		if msg := strings.TrimSpace(lastVisible.Message); msg != "" {
+			upstreamErrorMessage = &msg
+		}
+		if detail := strings.TrimSpace(lastVisible.Detail); detail != "" {
+			upstreamErrorDetail = &detail
 		}
 	}
 
-	if upstreamStatusCode == nil {
+	if lastVisible == nil {
 		if v, ok := c.Get(service.OpsUpstreamStatusCodeKey); ok {
 			switch t := v.(type) {
 			case int:
@@ -823,16 +1153,12 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, status int
 				}
 			}
 		}
-	}
-	if upstreamErrorMessage == nil {
 		if v, ok := c.Get(service.OpsUpstreamErrorMessageKey); ok {
 			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
 				msg := strings.TrimSpace(s)
 				upstreamErrorMessage = &msg
 			}
 		}
-	}
-	if upstreamErrorDetail == nil {
 		if v, ok := c.Get(service.OpsUpstreamErrorDetailKey); ok {
 			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
 				detail := strings.TrimSpace(s)
@@ -851,8 +1177,12 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, status int
 		effectiveUpstreamStatus = *upstreamStatusCode
 	}
 
+	errorPhase := "upstream"
 	recoveredMsg := "Recovered upstream error"
-	if effectiveUpstreamStatus > 0 {
+	if lastStage == string(service.GatewayFailureStageAccountAuth) {
+		errorPhase = string(service.GatewayFailureStageAccountAuth)
+		recoveredMsg = "Recovered account authentication failure"
+	} else if effectiveUpstreamStatus > 0 {
 		recoveredMsg += " " + strconvItoa(effectiveUpstreamStatus)
 	}
 	if upstreamErrorMessage != nil && strings.TrimSpace(*upstreamErrorMessage) != "" {
@@ -899,7 +1229,7 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, status int
 		}(),
 		UserAgent: c.GetHeader("User-Agent"),
 
-		ErrorPhase: "upstream",
+		ErrorPhase: errorPhase,
 		ErrorType:  "upstream_error",
 		// Severity should reflect the upstream failure, not the final client status (200).
 		Severity:          classifyOpsSeverity("upstream_error", effectiveUpstreamStatus),
@@ -941,17 +1271,20 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, status int
 }
 
 func logOpsResponseError(c *gin.Context, ops *service.OpsService, status int, body []byte) {
-	parsed := parseOpsErrorResponse(body)
+	logOpsResponseErrorParsed(c, ops, status, body, parseOpsErrorResponse(body))
+}
 
-	// Skip logging if a passthrough rule with skip_monitoring=true matched.
-	if v, ok := c.Get(service.OpsSkipPassthroughKey); ok {
-		if skip, _ := v.(bool); skip {
-			return
-		}
+func logOpsResponseErrorParsed(c *gin.Context, ops *service.OpsService, status int, body []byte, parsed parsedOpsError) {
+	// Skip logging if a passthrough rule with skip_monitoring=true matched on the final failure.
+	if shouldSkipFinalOpsFailure(c) {
+		return
 	}
 
 	// Skip logging if the error should be filtered based on settings
 	if shouldSkipOpsErrorLog(c.Request.Context(), ops, parsed.Message, string(body), c.Request.URL.Path) {
+		return
+	}
+	if shouldSkipOpsClientClosed(c, ops, status) {
 		return
 	}
 
@@ -996,7 +1329,7 @@ func logOpsResponseError(c *gin.Context, ops *service.OpsService, status int, bo
 
 	phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, normalizedType, parsed.Message, parsed.Code, status)
 
-	errorBody := string(body)
+	errorBody := sanitizeOpsSSEDataForPersistence(body)
 	if diagnostics, ok := c.Get(opsRequestBodyDiagnosticsKey); ok {
 		errorBody = requestBodyDiagnosticsErrorBody(errorBody, diagnostics)
 	}
@@ -1093,24 +1426,8 @@ func logOpsResponseError(c *gin.Context, ops *service.OpsService, status int, bo
 		}
 		if v, ok := c.Get(service.OpsUpstreamErrorsKey); ok {
 			if events, ok := v.([]*service.OpsUpstreamErrorEvent); ok && len(events) > 0 {
-				entry.UpstreamErrors = events
+				applyOpsUpstreamErrorEvents(entry, events)
 				fillOpsAccountFromUpstreamEvents(entry, events)
-				// Best-effort backfill the single upstream fields from the last event when missing.
-				last := events[len(events)-1]
-				if last != nil {
-					if entry.UpstreamStatusCode == nil && last.UpstreamStatusCode > 0 {
-						code := last.UpstreamStatusCode
-						entry.UpstreamStatusCode = &code
-					}
-					if entry.UpstreamErrorMessage == nil && strings.TrimSpace(last.Message) != "" {
-						msg := strings.TrimSpace(last.Message)
-						entry.UpstreamErrorMessage = &msg
-					}
-					if entry.UpstreamErrorDetail == nil && strings.TrimSpace(last.Detail) != "" {
-						detail := strings.TrimSpace(last.Detail)
-						entry.UpstreamErrorDetail = &detail
-					}
-				}
 			}
 		}
 		suppressOpsUpstreamAttributionForLocalModelConfiguration(c, entry)
@@ -1150,10 +1467,8 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		return
 	}
 	if _, isWebSocketTurn := c.Get(service.OpsStreamTurnKey); !isWebSocketTurn && !streamErr.RequestScoped {
-		if v, ok := c.Get(service.OpsSkipPassthroughKey); ok {
-			if skip, _ := v.(bool); skip {
-				return
-			}
+		if shouldSkipFinalOpsFailure(c) {
+			return
 		}
 	}
 	if shouldSkipOpsErrorLog(c.Request.Context(), ops, streamErr.Message, streamErr.Message, c.Request.URL.Path) {
@@ -1318,14 +1633,20 @@ func getContextLatencyMs(c *gin.Context, key string) *int64 {
 }
 
 type parsedOpsError struct {
-	ErrorType string
-	Message   string
-	Code      string
+	ErrorType     string
+	Message       string
+	Code          string
+	StatusCode    int
+	StreamFailure bool
 }
 
 func parseOpsErrorResponse(body []byte) parsedOpsError {
 	if len(body) == 0 {
 		return parsedOpsError{}
+	}
+
+	if parsed, ok := parseOpsSSEFailure(body); ok {
+		return parsed
 	}
 
 	// Fast path: attempt to decode into a generic map.
@@ -1348,29 +1669,322 @@ func parseOpsErrorResponse(body []byte) parsedOpsError {
 			// Gemini error does not have "type" field.
 			t = "api_error"
 		}
-		// For gemini error, capture numeric code as string for business-limited mapping if needed.
-		var code string
-		if v, ok := errObj["code"]; ok {
-			switch n := v.(type) {
-			case string:
-				code = strings.TrimSpace(n)
-			case float64:
-				code = strconvItoa(int(n))
-			case int:
-				code = strconvItoa(n)
-			}
+		code := opsJSONScalarString(errObj["code"])
+		return parsedOpsError{ErrorType: t, Message: msg, Code: code}
+	}
+	if errMessage, ok := m["error"].(string); ok && strings.TrimSpace(errMessage) != "" {
+		t, _ := m["type"].(string)
+		if t == "" || t == "error" {
+			t = "api_error"
+		}
+		return parsedOpsError{ErrorType: t, Message: strings.TrimSpace(errMessage), Code: opsJSONScalarString(m["code"])}
+	}
+
+	// APIKeyAuth-style: { code:"INSUFFICIENT_BALANCE", message:"..." }
+	code := opsJSONScalarString(m["code"])
+	msg, _ := m["message"].(string)
+	if code != "" || msg != "" {
+		t, _ := m["type"].(string)
+		if t == "" || t == "error" {
+			t = "api_error"
 		}
 		return parsedOpsError{ErrorType: t, Message: msg, Code: code}
 	}
 
-	// APIKeyAuth-style: { code:"INSUFFICIENT_BALANCE", message:"..." }
-	code, _ := m["code"].(string)
-	msg, _ := m["message"].(string)
-	if code != "" || msg != "" {
-		return parsedOpsError{ErrorType: "api_error", Message: msg, Code: code}
+	return parsedOpsError{Message: truncateString(string(body), 1024)}
+}
+
+func opsJSONScalarString(value any) string {
+	switch value := value.(type) {
+	case string:
+		return strings.TrimSpace(value)
+	case float64:
+		return strconvItoa(int(value))
+	case json.Number:
+		return strings.TrimSpace(value.String())
+	case int:
+		return strconvItoa(value)
+	case int64:
+		return strconv.FormatInt(value, 10)
+	default:
+		return ""
+	}
+}
+
+func opsJSONInt(value any) int {
+	switch value := value.(type) {
+	case float64:
+		return int(value)
+	case json.Number:
+		parsed, _ := strconv.Atoi(value.String())
+		return parsed
+	case string:
+		parsed, _ := strconv.Atoi(strings.TrimSpace(value))
+		return parsed
+	case int:
+		return value
+	case int64:
+		return int(value)
+	default:
+		return 0
+	}
+}
+
+func parseOpsSSEFailure(body []byte) (parsedOpsError, bool) {
+	if !bytes.Contains(body, []byte("event")) && !bytes.Contains(body, []byte("data")) {
+		return parsedOpsError{}, false
+	}
+	normalized := strings.ReplaceAll(string(body), "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	var errorCandidate *parsedOpsError
+	for _, frame := range strings.Split(normalized, "\n\n") {
+		frame = strings.TrimSpace(frame)
+		if frame == "" {
+			continue
+		}
+		eventTypeBytes, payloadBytes := parseOpsSSEFrameEnvelope([]byte(frame))
+		eventType := string(eventTypeBytes)
+		if eventType != "response.failed" && eventType != "error" && len(payloadBytes) == 0 {
+			continue
+		}
+
+		payload := string(payloadBytes)
+		var event map[string]any
+		if err := json.Unmarshal(payloadBytes, &event); err == nil {
+			if eventType == "" {
+				eventType, _ = event["type"].(string)
+			}
+		}
+		if eventType != "response.failed" && eventType != "error" {
+			continue
+		}
+
+		parsed := parsedOpsError{ErrorType: "upstream_error", StreamFailure: true}
+		if eventType == "error" {
+			parsed.ErrorType = "api_error"
+		}
+		errObj := opsSSEErrorObject(event)
+		if errObj == nil && event != nil && (event["message"] != nil || event["code"] != nil) {
+			errObj = event
+		}
+		if errObj != nil {
+			parsed.ErrorType, _ = errObj["type"].(string)
+			if parsed.ErrorType == "error" || parsed.ErrorType == "response.failed" {
+				parsed.ErrorType = ""
+			}
+			parsed.Message, _ = errObj["message"].(string)
+			parsed.Code = opsJSONScalarString(errObj["code"])
+			parsed.StatusCode = opsJSONInt(errObj["status_code"])
+			if parsed.StatusCode == 0 {
+				parsed.StatusCode = opsJSONInt(errObj["status"])
+			}
+			if parsed.StatusCode == 0 {
+				parsed.StatusCode = opsJSONInt(event["status_code"])
+			}
+			if parsed.StatusCode == 0 {
+				parsed.StatusCode = opsJSONInt(event["status"])
+			}
+			if parsed.ErrorType == "" {
+				parsed.ErrorType = inferResponsesFailedOpsErrorType(parsed.Code)
+			}
+			if parsed.ErrorType == "" {
+				if eventType == "error" {
+					parsed.ErrorType = "api_error"
+				} else {
+					parsed.ErrorType = "upstream_error"
+				}
+			}
+		}
+		if strings.TrimSpace(parsed.Message) == "" && payload != "" {
+			trimmedPayload := strings.TrimSpace(payload)
+			if strings.HasPrefix(trimmedPayload, "{") || strings.HasPrefix(trimmedPayload, "[") {
+				parsed.Message = "upstream stream failed"
+			} else {
+				parsed.Message = truncateString(trimmedPayload, 1024)
+			}
+		}
+		if eventType == "response.failed" {
+			return parsed, true
+		}
+		candidate := parsed
+		errorCandidate = &candidate
+	}
+	if errorCandidate != nil {
+		return *errorCandidate, true
+	}
+	return parsedOpsError{}, false
+}
+
+func opsSSEErrorObject(event map[string]any) map[string]any {
+	if event == nil {
+		return nil
+	}
+	if respObj, ok := event["response"].(map[string]any); ok {
+		if errObj, ok := respObj["error"].(map[string]any); ok {
+			return errObj
+		}
+	}
+	if errObj, ok := event["error"].(map[string]any); ok {
+		return errObj
+	}
+	// Some providers flatten error fields onto the terminal event itself:
+	// {"type":"error","code":"service_unavailable","message":"..."}.
+	if eventType, _ := event["type"].(string); eventType == "error" {
+		return event
+	}
+	return nil
+}
+
+func sanitizeOpsSSEDataForPersistence(body []byte) string {
+	if len(body) == 0 || !bytes.Contains(body, []byte("data")) {
+		return string(body)
+	}
+	normalized := bytes.ReplaceAll(body, []byte("\r\n"), []byte{'\n'})
+	normalized = bytes.ReplaceAll(normalized, []byte{'\r'}, []byte{'\n'})
+	frames := bytes.Split(normalized, []byte("\n\n"))
+	var out bytes.Buffer
+	out.Grow(len(body))
+	for frameIndex, frame := range frames {
+		if frameIndex > 0 {
+			out.WriteString("\n\n")
+		}
+		_, payload := parseOpsSSEFrameEnvelope(frame)
+		trimmedPayload := bytes.TrimSpace(payload)
+		replacement := ""
+		if json.Valid(trimmedPayload) {
+			replacement, _ = service.SanitizeOpsErrorBodyForQueue(string(trimmedPayload))
+		} else if len(trimmedPayload) > 0 && (trimmedPayload[0] == '{' || trimmedPayload[0] == '[') {
+			// Captured terminal frames can be truncated at the queue bound. Never
+			// persist a JSON-looking fragment that could contain an unredacted key.
+			replacement = `{"payload_truncated":true}`
+		}
+		if replacement == "" {
+			out.Write(frame)
+			continue
+		}
+		wroteData := false
+		emittedLine := false
+		for _, line := range bytes.Split(frame, []byte{'\n'}) {
+			field, _, found := bytes.Cut(line, []byte{':'})
+			if found && bytes.Equal(bytes.TrimSpace(field), []byte("data")) {
+				if wroteData {
+					continue
+				}
+				line = append([]byte("data: "), replacement...)
+				wroteData = true
+			}
+			if emittedLine {
+				out.WriteByte('\n')
+			}
+			out.Write(line)
+			emittedLine = true
+		}
+	}
+	return out.String()
+}
+
+func inferResponsesFailedOpsErrorType(code string) string {
+	switch strings.TrimSpace(code) {
+	case "rate_limit_exceeded":
+		return "rate_limit_error"
+	case "permission_denied", "permission_error", "insufficient_permissions", "cyber_policy", "content_policy":
+		return "permission_error"
+	case "invalid_request", "context_length_exceeded":
+		return "invalid_request_error"
+	case "server_is_overloaded":
+		return "overloaded_error"
+	case "service_unavailable", "service_unavailable_error", "server_error":
+		return "service_unavailable_error"
+	case "authentication_failed":
+		return "authentication_error"
+	default:
+		return ""
+	}
+}
+
+func inferStreamFailureStatus(_ *gin.Context, parsed parsedOpsError) int {
+	if parsed.StatusCode >= 400 && parsed.StatusCode <= 599 {
+		return parsed.StatusCode
+	}
+	switch strings.TrimSpace(parsed.Code) {
+	case "rate_limit_exceeded":
+		return http.StatusTooManyRequests
+	case "permission_denied", "permission_error", "insufficient_permissions", "cyber_policy", "content_policy":
+		return http.StatusForbidden
+	case "invalid_request", "context_length_exceeded":
+		return http.StatusBadRequest
+	case "server_is_overloaded":
+		return http.StatusServiceUnavailable
+	case "service_unavailable", "service_unavailable_error", "server_error":
+		return http.StatusServiceUnavailable
+	case "authentication_failed":
+		return http.StatusUnauthorized
+	}
+	switch strings.TrimSpace(parsed.ErrorType) {
+	case "rate_limit_error":
+		return http.StatusTooManyRequests
+	case "permission_error", "forbidden_error":
+		return http.StatusForbidden
+	case "invalid_request_error":
+		return http.StatusBadRequest
+	case "authentication_error":
+		return http.StatusUnauthorized
+	case "overloaded_error", "service_unavailable_error", "service_unavailable":
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusBadGateway
+}
+
+func shouldSkipFinalOpsFailure(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	if v, ok := c.Get(service.OpsSkipPassthroughKey); ok {
+		if skip, _ := v.(bool); skip {
+			return true
+		}
+	}
+	if v, ok := c.Get(service.OpsUpstreamErrorsKey); ok {
+		if events, ok := v.([]*service.OpsUpstreamErrorEvent); ok {
+			for i := len(events) - 1; i >= 0; i-- {
+				if events[i] != nil {
+					return events[i].SkipMonitoring
+				}
+			}
+		}
+	}
+	return false
+}
+
+func applyOpsUpstreamErrorEvents(entry *service.OpsInsertErrorLogInput, events []*service.OpsUpstreamErrorEvent) {
+	entry.UpstreamErrors = events
+	var last *service.OpsUpstreamErrorEvent
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i] != nil {
+			last = events[i]
+			break
+		}
+	}
+	if last == nil {
+		return
 	}
 
-	return parsedOpsError{Message: truncateString(string(body), 1024)}
+	entry.UpstreamStatusCode = nil
+	entry.UpstreamErrorMessage = nil
+	entry.UpstreamErrorDetail = nil
+	if last.Stage == string(service.GatewayFailureStageAccountAuth) {
+		code := 0
+		entry.UpstreamStatusCode = &code
+	} else if last.UpstreamStatusCode > 0 {
+		code := last.UpstreamStatusCode
+		entry.UpstreamStatusCode = &code
+	}
+	if message := strings.TrimSpace(last.Message); message != "" {
+		entry.UpstreamErrorMessage = &message
+	}
+	if detail := strings.TrimSpace(last.Detail); detail != "" {
+		entry.UpstreamErrorDetail = &detail
+	}
 }
 
 const maxOpsAPIKeyPrefixLen = 8
@@ -1458,8 +2072,11 @@ func isKnownOpsErrorType(t string) bool {
 		"overloaded_error",
 		"api_error",
 		"not_found_error",
+		"model_not_found",
 		"permission_error",
-		"forbidden_error":
+		"forbidden_error",
+		"service_unavailable",
+		"service_unavailable_error":
 		return true
 	}
 	return false
@@ -1500,7 +2117,7 @@ func classifyOpsPhase(errType, message, code string) string {
 			return "request"
 		}
 		return "upstream"
-	case "invalid_request_error":
+	case "invalid_request_error", "model_not_found":
 		return "request"
 	case "upstream_error", "overloaded_error":
 		return "upstream"
@@ -1753,6 +2370,11 @@ func shouldSkipOpsErrorLog(ctx context.Context, ops *service.OpsService, message
 	if ops == nil {
 		return false
 	}
+	if ctx != nil {
+		ctx = context.WithoutCancel(ctx)
+	} else {
+		ctx = context.Background()
+	}
 
 	// Get advanced settings to check filter configuration
 	settings, err := ops.GetOpsAdvancedSettings(ctx)
@@ -1800,4 +2422,24 @@ func shouldSkipOpsErrorLog(ctx context.Context, ops *service.OpsService, message
 	}
 
 	return false
+}
+
+// shouldSkipOpsClientClosed 按 IgnoreContextCanceled 过滤纯客户端取消的 499。
+// 499 表示客户端在响应提交前断开，通常不带 "context canceled" 文案，
+// shouldSkipOpsErrorLog 的文本过滤命中不了。
+// 本次请求未观察到上游错误时是纯客户端取消；已有上游错误的 499 表示上游失败后
+// 客户端没等到换号结果就离开，仍按上游失败落库。
+func shouldSkipOpsClientClosed(c *gin.Context, ops *service.OpsService, status int) bool {
+	if status != statusClientClosedRequest || ops == nil {
+		return false
+	}
+	ctx := context.Background()
+	if c != nil && c.Request != nil && c.Request.Context() != nil {
+		ctx = context.WithoutCancel(c.Request.Context())
+	}
+	settings, err := ops.GetOpsAdvancedSettings(ctx)
+	if err != nil || settings == nil || !settings.IgnoreContextCanceled {
+		return false
+	}
+	return !hasOpsUpstreamErrorContext(c)
 }

@@ -418,26 +418,6 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	// For Gemini native API, do not send Claude-style ping frames.
 	geminiConcurrency := NewConcurrencyHelper(h.concurrencyHelper.concurrencyService, SSEPingFormatNone, 0)
 
-	// 0) wait queue check
-	maxWait := service.CalculateMaxWait(authSubject.Concurrency)
-	canWait, err := geminiConcurrency.IncrementWaitCount(c.Request.Context(), authSubject.UserID, maxWait)
-	waitCounted := false
-	if err != nil {
-		reqLog.Warn("gemini.user_wait_counter_increment_failed", zap.Error(err))
-	} else if !canWait {
-		reqLog.Info("gemini.user_wait_queue_full", zap.Int("max_wait", maxWait))
-		googleErrorWithType(c, http.StatusTooManyRequests, "rate_limit_error", "CONCURRENCY_LIMIT_EXCEEDED", "Too many pending requests, please retry later")
-		return
-	}
-	if err == nil && canWait {
-		waitCounted = true
-	}
-	defer func() {
-		if waitCounted {
-			geminiConcurrency.DecrementWaitCount(c.Request.Context(), authSubject.UserID)
-		}
-	}()
-
 	// 1) user concurrency slot
 	streamStarted := false
 	if h.errorPassthroughService != nil {
@@ -448,10 +428,6 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		reqLog.Warn("gemini.user_slot_acquire_failed", zap.Error(err))
 		googleConcurrencyError(c, err, "user")
 		return
-	}
-	if waitCounted {
-		geminiConcurrency.DecrementWaitCount(c.Request.Context(), authSubject.UserID)
-		waitCounted = false
 	}
 	// 确保请求取消时也会释放槽位，避免长连接被动中断造成泄漏
 	userReleaseFunc = wrapReleaseOnDone(c.Request.Context(), userReleaseFunc)
@@ -611,14 +587,14 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		fs = fs.WithAnyErrorFailover(c.Request.Context(), h.cfg)
 	}
 
-	// 单账号分组提前设置 SingleAccountRetry 标记，让 Service 层首次 503 就不设模型限流标记。
-	// 避免单账号分组收到 503 (MODEL_CAPACITY_EXHAUSTED) 时设 29s 限流，导致后续请求连续快速失败。
-	if h.gatewayService.IsSingleAntigravityAccountGroup(c.Request.Context(), apiKey.GroupID) {
-		ctx := service.WithSingleAccountRetry(c.Request.Context(), true, h.metadataBridgeEnabled())
-		c.Request = c.Request.WithContext(ctx)
-	}
+	// 单账号分组首次 503 就不设模型限流标记，避免设 29s 限流导致后续请求连续快速失败；
+	// 是否单账号分组在 antigravity 账号遇到 503 或模型限流预检查时才判定。
+	c.Request = c.Request.WithContext(h.gatewayService.WithSingleAntigravityAccountGroupProbe(c.Request.Context(), apiKey.GroupID))
 
 	for {
+		if clientDisconnectedBeforeCommit(c) {
+			return
+		}
 		excludedAccountIDs := fs.FailedAccountIDs
 		if cachedContentExclusions != nil {
 			excludedAccountIDs = mergeAccountIDSets(cachedContentExclusions, fs.FailedAccountIDs)
@@ -710,7 +686,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 					zap.Int64("account_id", account.ID),
 					zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
 				)
-				googleError(c, http.StatusTooManyRequests, "Too many pending requests, please retry later")
+				googleErrorWithType(c, http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "Too many pending requests, please retry later")
 				return
 			}
 			if err == nil && canWait {
@@ -994,8 +970,9 @@ func writeGoogleError(c *gin.Context, status int, message, reason string) {
 // markGeminiClientCanceledStatus 在响应尚未提交时将 HTTP 状态标记为 499（Client Closed Request），
 // 防止客户端在等待上游或换号期间断开后落为默认 200 并被 ops 误记为上游错误。
 func markGeminiClientCanceledStatus(c *gin.Context) {
-	if c != nil && !c.Writer.Written() {
+	if c != nil && c.Writer != nil && !c.Writer.Written() && !service.IsResponseCommitted(c) {
 		c.Status(statusClientClosedRequest)
+		c.Writer.WriteHeaderNow()
 	}
 }
 
@@ -1015,20 +992,14 @@ func googleClientErrorType(status int) string {
 	}
 }
 
-// googleConcurrencyError 以 Google 错误格式回写并发槽获取失败（客户端断开为 499/CANCELLED，其余为 429）。
+// googleConcurrencyError 以 Google 错误格式回写并发槽获取失败，状态码与文案
+// 沿用 concurrencyErrorResponse 的统一映射（客户端断开为 499/CANCELLED）。
 func googleConcurrencyError(c *gin.Context, err error, slotType string) {
-	if errors.Is(err, context.Canceled) || (c != nil && c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled)) {
-		googleErrorWithType(c, statusClientClosedRequest, "invalid_request_error", "CLIENT_CLOSED_REQUEST", "Client closed request")
-		return
+	if c != nil && c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled) {
+		err = context.Canceled
 	}
-	msg := ""
-	if err != nil {
-		msg = err.Error()
-	}
-	if msg == "" {
-		msg = "Concurrency limit exceeded for " + slotType + ", please retry later"
-	}
-	googleErrorWithType(c, http.StatusTooManyRequests, "rate_limit_error", "CONCURRENCY_LIMIT_EXCEEDED", msg)
+	status, errType, code, message := concurrencyErrorResponse(err, slotType)
+	googleErrorWithType(c, status, errType, code, message)
 }
 
 func writeUpstreamResponse(c *gin.Context, res *service.UpstreamHTTPResult) {

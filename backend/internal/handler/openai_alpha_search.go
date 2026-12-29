@@ -113,12 +113,13 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 	maxSwitches := effectiveMaxAccountSwitches(ctx, h.cfg, h.maxAccountSwitches)
 	routingStart := time.Now()
 	for switches := 0; ; switches++ {
-		if failoverClientGone(c) {
+		if clientDisconnectedBeforeCommit(c) {
 			return
 		}
 		selection, err := h.gatewayService.SelectAlphaSearchAccount(ctx, apiKey.GroupID, selectionModel, excluded)
 		if err != nil || selection == nil || selection.Account == nil {
-			if failoverClientGone(c) {
+			if clientDisconnectedBeforeCommit(c) {
+				reqLog.Info("openai_alpha_search.account_select_aborted_client_disconnected", zap.Error(err))
 				return
 			}
 			if lastFailover != nil {
@@ -169,7 +170,11 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			})
 			return
 		}
-		if service.IsResponseCommitted(c) || failoverClientGone(c) {
+		if service.IsResponseCommitted(c) {
+			return
+		}
+		if clientDisconnectedBeforeCommit(c) {
+			reqLog.Info("openai_alpha_search.forward_aborted_client_disconnected", zap.Int64("account_id", account.ID), zap.Error(err))
 			return
 		}
 		var failure *service.UpstreamFailoverError

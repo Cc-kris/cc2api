@@ -608,11 +608,10 @@ func normalizeOpsUpstreamProxyAttribution(ev *OpsUpstreamErrorEvent) {
 	}
 }
 
-// checkSkipMonitoringForUpstreamEvent checks whether the upstream error event
-// matches a passthrough rule with skip_monitoring=true and, if so, sets the
-// OpsSkipPassthroughKey on the context.  This ensures intermediate retry /
-// failover errors (which never go through the final applyErrorPassthroughRule
-// path) can still suppress ops_error_logs recording.
+// checkSkipMonitoringForUpstreamEvent snapshots whether this attempt matches a
+// skip_monitoring passthrough rule. The final failure decides whether the
+// request error is hidden; an intermediate recovered attempt cannot suppress a
+// later client-visible failure.
 func checkSkipMonitoringForUpstreamEvent(c *gin.Context, ev *OpsUpstreamErrorEvent) {
 	if ev.UpstreamStatusCode == 0 {
 		return
@@ -710,6 +709,12 @@ func normalizeOpsUpstreamErrorsJSON(raw string) (string, error) {
 		}
 	}
 	return out, nil
+}
+
+// SanitizeOpsErrorBodyForQueue sanitizes and bounds an error body JSON payload
+// before it enters the async Ops error log queue.
+func SanitizeOpsErrorBodyForQueue(raw string) (string, bool) {
+	return sanitizeErrorBodyForStorage(raw, OpsErrorLogQueueBodyMaxBytes)
 }
 
 // safeUpstreamURL returns scheme + host + path from a URL, stripping query/fragment

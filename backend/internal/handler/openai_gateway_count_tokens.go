@@ -92,6 +92,9 @@ func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
 	account, err := h.gatewayService.SelectAccountForCountTokens(c.Request.Context(), apiKey.GroupID, apiKey.Group, routingModel)
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	if err != nil {
+		if clientDisconnectedBeforeCommit(c) {
+			return
+		}
 		reqLog.Warn("openai_input_tokens.account_select_failed", zap.Error(err))
 		cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, routingModel, reqModel, requestPlatform)
 		if !cls.ModelNotFound {
@@ -246,10 +249,21 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 	account, err := h.gatewayService.SelectAccountForCountTokens(c.Request.Context(), apiKey.GroupID, apiKey.Group, currentRoutingModel)
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	if err != nil {
+		if clientDisconnectedBeforeCommit(c) {
+			return
+		}
 		reqLog.Warn("openai_count_tokens.account_select_failed", zap.Error(err))
 		cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, currentRoutingModel, reqModel, openAICompatibleRequestPlatform(apiKey, c.Request.Context()))
 		if !cls.ModelNotFound {
 			markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+		}
+		h.anthropicErrorResponse(c, cls.Status, cls.ErrType, cls.Message)
+		return
+	}
+	if account == nil {
+		cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, currentRoutingModel, reqModel, openAICompatibleRequestPlatform(apiKey, c.Request.Context()))
+		if !cls.ModelNotFound {
+			markOpsRoutingCapacityLimited(c)
 		}
 		h.anthropicErrorResponse(c, cls.Status, cls.ErrType, cls.Message)
 		return

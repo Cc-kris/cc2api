@@ -138,10 +138,10 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	if channelMapping.Mapped {
 		c.Request = c.Request.WithContext(service.WithChannelRequestedModel(c.Request.Context(), reqModel))
 	}
-	selectionModel := resolveChannelMappedAccountSelectionModel(reqModel, channelMapping, true)
+	forwardModel := openAIChannelForwardModel(channelMapping, reqModel)
 	// A channel may map a text model onto a GPT image model; reject that too
 	// before any account selection or concurrency slot is acquired.
-	if service.IsGPTImageGenerationModel(selectionModel) {
+	if service.IsGPTImageGenerationModel(forwardModel) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", chatCompletionsImageModelUnsupportedMessage)
 		return
 	}
@@ -200,7 +200,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 
 	for {
-		if lastFailoverErr.IsCredentialFailure() && c.Request.Context().Err() != nil {
+		if clientDisconnectedBeforeCommit(c) {
 			return
 		}
 		reqLog.Debug("openai_chat_completions.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
@@ -209,7 +209,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			apiKey.GroupID,
 			"",
 			sessionHash,
-			selectionModel,
+			forwardModel,
 			failedAccountIDs,
 			service.OpenAIUpstreamTransportAny,
 			service.OpenAIEndpointCapabilityChatCompletions,
@@ -219,6 +219,10 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			requestPlatform,
 		)
 		if err != nil {
+			if clientDisconnectedBeforeCommit(c) {
+				reqLog.Info("openai_chat_completions.account_select_aborted_client_disconnected", zap.Error(err))
+				return
+			}
 			reqLog.Warn("openai_chat_completions.account_select_failed",
 				zap.Error(err),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
@@ -226,7 +230,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			if len(failedAccountIDs) == 0 {
 				// 没有账号支持该模型 → 404 model_not_found；其他原因仍 503（V02-T28）。
 				// 永久配置诊断（404）优先于瞬时冷却提示；都未命中时保留 V02 的容量占用标记（V04 AC16）。
-				cls := classifyOpenAINoAccountError(c, h.gatewayService, apiKey.GroupID, selectionModel, reqModel, requestPlatform)
+				cls := classifyOpenAINoAccountError(c, h.gatewayService, apiKey.GroupID, forwardModel, reqModel, requestPlatform)
 				diagnosis := classifySelectionFailureError(err, cls)
 				if !diagnosis.ModelNotFound {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
@@ -247,7 +251,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
 				return
 			}
-			cls := classifyOpenAINoAccountError(c, h.gatewayService, apiKey.GroupID, selectionModel, reqModel, requestPlatform)
+			cls := classifyOpenAINoAccountError(c, h.gatewayService, apiKey.GroupID, forwardModel, reqModel, requestPlatform)
 			if !cls.ModelNotFound {
 				markOpsRoutingCapacityLimited(c)
 			}
@@ -299,6 +303,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		if err != nil {
 			if account.IsGrokOAuth() && c.Request.Context().Err() != nil {
+				markGatewayClientCanceledStatus(c)
 				return
 			}
 			if result != nil && result.ImageCount > 0 {
@@ -313,6 +318,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					appendBillableUsageAttemptFromFailover(c, account, reqModel, failoverErr)
 					if c.Request.Context().Err() != nil {
 						// The client is gone, so nothing can receive a replay. Stop without switching accounts.
+						markGatewayClientCanceledStatus(c)
 						return
 					}
 					if c.Writer.Size() != writerSizeBeforeForward {
@@ -338,6 +344,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 							)
 							select {
 							case <-c.Request.Context().Done():
+								markGatewayClientCanceledStatus(c)
 								return
 							case <-time.After(sameAccountRetryDelay):
 							}
@@ -356,19 +363,25 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						h.handleChatUsageFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
-					reqLog.Warn("openai_chat_completions.upstream_failover_switching",
+					failoverSwitchFields := appendSanitizedProxyLogFields([]zap.Field{
 						zap.Int64("account_id", account.ID),
 						zap.Int("upstream_status", failoverErr.StatusCode),
 						zap.Int("switch_count", switchCount),
 						zap.Int("max_switches", maxAccountSwitches),
-					)
+					}, account)
+					reqLog.Warn("openai_chat_completions.upstream_failover_switching", failoverSwitchFields...)
 					continue
 				}
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
-				wroteFallback := h.ensureForwardErrorResponse(c, streamStarted)
+				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+				wroteFallback := false
+				if !upstreamErrorAlreadyCommunicated {
+					wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
+				}
 				reqLog.Warn("openai_chat_completions.forward_failed",
 					zap.Int64("account_id", account.ID),
 					zap.Bool("fallback_error_response_written", wroteFallback),
+					zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
 					zap.Error(err),
 				)
 				return

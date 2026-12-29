@@ -9,9 +9,11 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // Regression for the production incident on 2026-05-24 around 9:13 CST:
@@ -268,18 +270,164 @@ func TestSynthesizeResponseID_FallbackUUID(t *testing.T) {
 }
 
 func TestMapResponsesErrorCode(t *testing.T) {
-	cases := []struct{ in, out string }{
-		{"rate_limit_error", "rate_limit_exceeded"},
-		{"invalid_request_error", "invalid_request"},
-		{"permission_error", "permission_denied"},
-		{"authentication_error", "authentication_failed"},
-		{"upstream_error", "upstream_error"},
-		{"server_error", "server_error"},
-		{"api_error", "server_error"},
-		{"", "server_error"},
-		{"custom_thing", "custom_thing"},
+	cases := []struct{ in, code, out string }{
+		{"rate_limit_error", "", "rate_limit_exceeded"},
+		{"rate_limit_error", gatewayQueueFullCode, gatewayQueueFullCode},
+		{"rate_limit_error", gatewayConcurrencyLimitCode, gatewayConcurrencyLimitCode},
+		{"invalid_request_error", "", "invalid_request"},
+		{"permission_error", "", "permission_denied"},
+		{"authentication_error", "", "authentication_failed"},
+		{"upstream_error", "", "upstream_error"},
+		{"server_error", "", "server_error"},
+		{"api_error", "", "server_error"},
+		{"", "", "server_error"},
+		{"custom_thing", "", "custom_thing"},
 	}
 	for _, tc := range cases {
-		assert.Equal(t, tc.out, mapResponsesErrorCode(tc.in), "in=%q", tc.in)
+		assert.Equal(t, tc.out, mapResponsesErrorCode(tc.in, tc.code), "in=%q code=%q", tc.in, tc.code)
 	}
+}
+
+func TestStreamError_OpenAIAdmissionCodesAcrossFormats(t *testing.T) {
+	t.Run("sync_chat_includes_code", func(t *testing.T) {
+		c, w := newGinContextForEndpoint(t, EndpointChatCompletions)
+		h := &OpenAIGatewayHandler{}
+		h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error",
+			gatewayQueueFullCode, "Too many pending requests, please retry later", false)
+
+		require.Equal(t, http.StatusTooManyRequests, w.Code)
+		assert.Equal(t, "rate_limit_error", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
+		assert.Equal(t, gatewayQueueFullCode, gjson.GetBytes(w.Body.Bytes(), "error.code").String())
+	})
+
+	t.Run("sync_responses_includes_code", func(t *testing.T) {
+		c, w := newGinContextForEndpoint(t, EndpointResponses)
+		h := &OpenAIGatewayHandler{}
+		h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error",
+			gatewayConcurrencyLimitCode, "Concurrency limit exceeded for account, please retry later", false)
+
+		require.Equal(t, http.StatusTooManyRequests, w.Code)
+		assert.Equal(t, "rate_limit_error", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
+		assert.Equal(t, gatewayConcurrencyLimitCode, gjson.GetBytes(w.Body.Bytes(), "error.code").String())
+	})
+
+	t.Run("stream_responses_failed_includes_explicit_code", func(t *testing.T) {
+		c, w := newGinContextForEndpoint(t, EndpointResponses)
+		h := &OpenAIGatewayHandler{}
+		h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error",
+			gatewayConcurrencyLimitCode, "Concurrency limit exceeded for account, please retry later", true)
+
+		_, errObj := parseResponsesFailedSSE(t, w.Body.String())
+		assert.Equal(t, gatewayConcurrencyLimitCode, errObj["code"])
+		assert.True(t, service.IsResponseCommitted(c))
+	})
+
+	t.Run("stream_chat_sse_includes_code", func(t *testing.T) {
+		c, w := newGinContextForEndpoint(t, EndpointChatCompletions)
+		h := &OpenAIGatewayHandler{}
+		h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error",
+			gatewayQueueFullCode, "Too many pending requests, please retry later", true)
+
+		body := w.Body.String()
+		require.True(t, strings.HasPrefix(body, "event: error\n"))
+		payload := body[strings.Index(body, "{"):]
+		assert.Equal(t, "rate_limit_error", gjson.Get(payload, "error.type").String())
+		assert.Equal(t, gatewayQueueFullCode, gjson.Get(payload, "error.code").String())
+		assert.True(t, service.IsResponseCommitted(c))
+	})
+
+	t.Run("empty_code_omits_code_field", func(t *testing.T) {
+		c, w := newGinContextForEndpoint(t, EndpointChatCompletions)
+		h := &OpenAIGatewayHandler{}
+		h.handleStreamingAwareError(c, http.StatusTooManyRequests, "rate_limit_error", "upstream limited", false)
+
+		assert.Equal(t, "rate_limit_error", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
+		assert.False(t, gjson.GetBytes(w.Body.Bytes(), "error.code").Exists())
+	})
+}
+
+func TestStreamError_GatewayAdmissionCodesAcrossFormats(t *testing.T) {
+	t.Run("sync_messages_includes_code", func(t *testing.T) {
+		c, w := newGinContextForEndpoint(t, EndpointMessages)
+		h := &GatewayHandler{}
+		h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error",
+			gatewayQueueFullCode, "Too many pending requests, please retry later", false)
+
+		require.Equal(t, http.StatusTooManyRequests, w.Code)
+		assert.Equal(t, "error", gjson.GetBytes(w.Body.Bytes(), "type").String())
+		assert.Equal(t, "rate_limit_error", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
+		assert.Equal(t, gatewayQueueFullCode, gjson.GetBytes(w.Body.Bytes(), "error.code").String())
+	})
+
+	t.Run("stream_messages_sse_includes_code", func(t *testing.T) {
+		c, w := newGinContextForEndpoint(t, EndpointMessages)
+		h := &GatewayHandler{}
+		h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error",
+			gatewayConcurrencyLimitCode, "Concurrency limit exceeded for user, please retry later", true)
+
+		body := w.Body.String()
+		require.True(t, strings.HasPrefix(body, "data: "))
+		payload := strings.TrimSpace(strings.TrimPrefix(body, "data: "))
+		assert.Equal(t, "error", gjson.Get(payload, "type").String())
+		assert.Equal(t, "rate_limit_error", gjson.Get(payload, "error.type").String())
+		assert.Equal(t, gatewayConcurrencyLimitCode, gjson.Get(payload, "error.code").String())
+		assert.True(t, service.IsResponseCommitted(c))
+	})
+
+	t.Run("stream_responses_failed_includes_explicit_code", func(t *testing.T) {
+		c, w := newGinContextForEndpoint(t, EndpointResponses)
+		h := &GatewayHandler{}
+		h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error",
+			gatewayQueueFullCode, "Too many pending requests, please retry later", true)
+
+		_, errObj := parseResponsesFailedSSE(t, w.Body.String())
+		assert.Equal(t, gatewayQueueFullCode, errObj["code"])
+		assert.True(t, service.IsResponseCommitted(c))
+	})
+
+	t.Run("empty_code_omits_code_field_in_sync_and_sse", func(t *testing.T) {
+		cSync, wSync := newGinContextForEndpoint(t, EndpointMessages)
+		(&GatewayHandler{}).handleStreamingAwareError(cSync, http.StatusTooManyRequests, "rate_limit_error", "upstream limited", false)
+		assert.False(t, gjson.GetBytes(wSync.Body.Bytes(), "error.code").Exists())
+
+		cSSE, wSSE := newGinContextForEndpoint(t, EndpointMessages)
+		(&GatewayHandler{}).handleStreamingAwareError(cSSE, http.StatusTooManyRequests, "rate_limit_error", "upstream limited", true)
+		payload := strings.TrimSpace(strings.TrimPrefix(wSSE.Body.String(), "data: "))
+		assert.False(t, gjson.Get(payload, "error.code").Exists())
+	})
+}
+
+func TestStreamError_CommittedStreamWritesTerminalOnce(t *testing.T) {
+	t.Run("openai_responses_writes_once", func(t *testing.T) {
+		c, w := newGinContextForEndpoint(t, EndpointResponses)
+		h := &OpenAIGatewayHandler{}
+		h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "first", true)
+		firstBody := w.Body.String()
+		require.NotEmpty(t, firstBody)
+
+		h.handleStreamingAwareErrorWithCode(c, http.StatusBadGateway, "upstream_error", "", "second", true)
+		require.Equal(t, firstBody, w.Body.String())
+	})
+
+	t.Run("openai_chat_writes_once", func(t *testing.T) {
+		c, w := newGinContextForEndpoint(t, EndpointChatCompletions)
+		h := &OpenAIGatewayHandler{}
+		h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", gatewayConcurrencyLimitCode, "first", true)
+		firstBody := w.Body.String()
+		require.NotEmpty(t, firstBody)
+
+		h.handleStreamingAwareErrorWithCode(c, http.StatusBadGateway, "upstream_error", "", "second", true)
+		require.Equal(t, firstBody, w.Body.String())
+	})
+
+	t.Run("gateway_messages_writes_once", func(t *testing.T) {
+		c, w := newGinContextForEndpoint(t, EndpointMessages)
+		h := &GatewayHandler{}
+		h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "first", true)
+		firstBody := w.Body.String()
+		require.NotEmpty(t, firstBody)
+
+		h.handleStreamingAwareErrorWithCode(c, http.StatusBadGateway, "upstream_error", "", "second", true)
+		require.Equal(t, firstBody, w.Body.String())
+	})
 }
