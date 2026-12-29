@@ -65,20 +65,23 @@ func TestConcurrencyCache_APIKeySlot_TrackReleaseBatchAndTTL(t *testing.T) {
 	require.Equal(t, 0, counts[apiKeyID])
 }
 
-func TestConcurrencyCache_CleanupStaleProcessSlots_CleansAPIKeySlots(t *testing.T) {
+func TestConcurrencyCache_CleanupStaleProcessSlots_SkipsStatsOnlyAPIKeySlots(t *testing.T) {
 	ctx := context.Background()
 	cache, _, rdb := newAPIKeyConcurrencyTestCache(t, 15)
 
+	// API Key slots are stats-only and self-heal via score pruning and TTL;
+	// CleanupStaleProcessSlots operates on account/user active indexes rather than scanning concurrency:apikey:*.
 	apiKeyKey := "concurrency:apikey:903"
-	now := float64(time.Now().Unix())
+	now, err := cache.redisUnixSeconds(ctx)
+	require.NoError(t, err)
 	require.NoError(t, rdb.ZAdd(ctx, apiKeyKey,
-		redis.Z{Score: now, Member: "oldproc-3"},
-		redis.Z{Score: now, Member: "keep-3"},
+		redis.Z{Score: float64(now), Member: "oldproc-3"},
+		redis.Z{Score: float64(now), Member: "keep-3"},
 	).Err())
 
 	require.NoError(t, cache.CleanupStaleProcessSlots(ctx, "keep-"))
 
 	members, err := rdb.ZRange(ctx, apiKeyKey, 0, -1).Result()
 	require.NoError(t, err)
-	require.Equal(t, []string{"keep-3"}, members)
+	require.ElementsMatch(t, []string{"keep-3", "oldproc-3"}, members)
 }
