@@ -113,14 +113,6 @@ func mapCompactResponsesErrorCode(errType, code string) string {
 	switch strings.TrimSpace(errType) {
 	case "rate_limit_error":
 		return "rate_limit_exceeded"
-	case "invalid_request_error":
-		return "invalid_request"
-	case "permission_error":
-		return "permission_denied"
-	case "authentication_error":
-		return "authentication_failed"
-	case "upstream_error":
-		return "upstream_error"
 	case "server_error", "api_error", "":
 		return "server_error"
 	default:

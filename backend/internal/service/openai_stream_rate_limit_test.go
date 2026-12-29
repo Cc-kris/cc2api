@@ -142,8 +142,9 @@ func TestOpenAIStreamingResponseFailedBeforeOutputRateLimitUsesPoolRetryPolicy(t
 	require.Equal(t, http.StatusTooManyRequests, opsEvents[len(opsEvents)-1].UpstreamStatusCode)
 }
 
-// AC38：OAuth 非透传首包前 429（含 invalid_request_error + status 429 样本），
-// failover 状态码 429、不写账号冷却（上游 85a27fae3 的 DoesNotBlockAccountScheduling）。
+// AC38 + V12-R56/R57/R88：OAuth 非透传首包前瞬态 429（含 invalid_request_error + status 429 样本），
+// failover 状态码 429、忽略外层 HTTP 200 非耗尽配额头、不写账号冷却，并在有界重试窗口内启用同号重试；
+// 重试窗口过期或 passthrough OAuth 账号则不再允许同号重试。
 func TestOpenAIStreamingResponseFailedRateLimitOAuthDoesNotBlockAccountScheduling(t *testing.T) {
 	samples := map[string]string{
 		"rate_limit_exceeded":     `{"code":"rate_limit_exceeded","message":"Concurrency limit exceeded for account, please retry later"}`,
@@ -172,9 +173,32 @@ func TestOpenAIStreamingResponseFailedRateLimitOAuthDoesNotBlockAccountSchedulin
 			require.ErrorAs(t, err, &failoverErr)
 			require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
 			require.Equal(t, "rate_limit_error", gjson.GetBytes(failoverErr.ResponseBody, "error.type").String())
-			require.False(t, failoverErr.RetryableOnSameAccount)
+			require.True(t, failoverErr.RetryableOnSameAccount, "V12-R56/R88: transient OAuth 429 opens bounded same-account retry window")
+			require.False(t, failoverErr.SameAccountRetryDeadline.IsZero())
+			require.Equal(t, time.Second, failoverErr.SameAccountRetryDelay)
 			require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
 			require.Empty(t, rec.Body.String())
+
+			// Once the bounded retry window expires, same-account retry is disabled.
+			svc.openaiOAuth429RetryStartedAt.Store(account.ID, time.Now().Add(-openAIOAuth429RetryWindow-time.Second))
+			recExpired := httptest.NewRecorder()
+			cExpired, _ := gin.CreateTestContext(recExpired)
+			cExpired.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+			respExpired := &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       openAIStreamRateLimitSSE(errJSON),
+				Header: http.Header{
+					"X-Codex-Primary-Used-Percent":        []string{"12"},
+					"X-Codex-Primary-Reset-After-Seconds": []string{"604800"},
+					"Retry-After":                         []string{"1"},
+				},
+			}
+			_, errExpired := svc.handleStreamingResponse(cExpired.Request.Context(), respExpired, cExpired, account, time.Now(), "model", "model")
+			var expiredFailoverErr *UpstreamFailoverError
+			require.ErrorAs(t, errExpired, &expiredFailoverErr)
+			require.Equal(t, http.StatusTooManyRequests, expiredFailoverErr.StatusCode)
+			require.False(t, expiredFailoverErr.RetryableOnSameAccount)
+			require.True(t, expiredFailoverErr.SameAccountRetryDeadline.IsZero())
 		})
 	}
 }

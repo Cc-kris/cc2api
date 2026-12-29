@@ -285,6 +285,7 @@ func TestV12W3_CompactSSEFailureWriter_PreservesExplicitCodeAndFallsBackWhenEmpt
 		{name: "preserves_gateway_concurrency_limit", errType: "rate_limit_error", code: "gateway_concurrency_limit", wantCode: "gateway_concurrency_limit"},
 		{name: "maps_empty_rate_limit_error", errType: "rate_limit_error", code: "", wantCode: "rate_limit_exceeded"},
 		{name: "maps_empty_api_error", errType: "api_error", code: "", wantCode: "server_error"},
+		{name: "preserves_permission_error", errType: "permission_error", code: "", wantCode: "permission_error"},
 	}
 
 	for _, tc := range cases {
