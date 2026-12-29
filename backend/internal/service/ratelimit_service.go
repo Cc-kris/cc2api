@@ -261,9 +261,10 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		return false
 	}
 	// Request-scoped capacity shed ("server is overloaded") is not an
-	// account-level fault: never park the whole account for it.
-	if account.Platform == PlatformOpenAI && isOpenAIUpstreamCapacityShedEvent(responseBody) {
-		return false
+	// account-level fault: never park the whole account for it, unless an
+	// explicit model-scoped cooldown rule matches the actual error fields.
+	if account.Platform == PlatformOpenAI && isOpenAIRequestScopedCapacityShed("", responseBody) {
+		return s.HandleOpenAICapacityShedModelCooldown(ctx, account, statusCode, responseBody)
 	}
 	customErrorCodesEnabled := account.IsCustomErrorCodesEnabled()
 
@@ -2595,10 +2596,47 @@ func (s *RateLimitService) HandleTempUnschedulable(ctx context.Context, account 
 	if account == nil {
 		return false
 	}
+	if account.IsPoolMode() && !account.IsCustomErrorCodesEnabled() {
+		return false
+	}
 	if !account.ShouldHandleErrorCode(statusCode) {
 		return false
 	}
 	return s.tryTempUnschedulable(ctx, account, statusCode, responseBody)
+}
+
+// HandleOpenAICapacityShedModelCooldown honors explicit model-scoped
+// temp-unschedulable rules for OpenAI capacity-shed responses while keeping
+// account-wide cooldowns disabled for request-scoped overload shedding.
+func (s *RateLimitService) HandleOpenAICapacityShedModelCooldown(
+	ctx context.Context,
+	account *Account,
+	statusCode int,
+	responseBody []byte,
+	requestedModel ...string,
+) bool {
+	if s == nil || account == nil || account.Platform != PlatformOpenAI {
+		return false
+	}
+	if !isOpenAIRequestScopedCapacityShed("", responseBody) {
+		return false
+	}
+	if account.IsPoolMode() && !account.IsCustomErrorCodesEnabled() {
+		return false
+	}
+	if !account.ShouldHandleErrorCode(statusCode) {
+		return false
+	}
+	ruleBody := openAICapacityShedRuleBody(responseBody)
+	if len(ruleBody) == 0 {
+		return false
+	}
+	matches := matchTempUnschedulableRules(account, statusCode, ruleBody)
+	if len(matches) == 0 || normalizeTempUnschedScope(matches[0].rule.Scope) != TempUnschedScopeModel {
+		return false
+	}
+	ctx = upstreamErrorModelContext(ctx, requestedModel)
+	return s.triggerTempUnschedulable(ctx, account, matches[0].rule, matches[0].ruleIndex, statusCode, matches[0].matchedKeyword, ruleBody)
 }
 
 const tempUnschedBodyMaxBytes = 64 << 10
@@ -2734,12 +2772,33 @@ func (s *RateLimitService) triggerTempUnschedulable(ctx context.Context, account
 
 	now := time.Now()
 	until := now.Add(time.Duration(rule.DurationMinutes) * time.Minute)
+	diagnostic, overridden := ctx.Value(upstreamErrorDiagnosticMessageKey{}).(string)
+	if !overridden {
+		diagnostic = truncateTempUnschedMessage(responseBody, tempUnschedMessageMaxBytes)
+	}
 	if normalizeTempUnschedScope(rule.Scope) == TempUnschedScopeModel {
+		if s.accountRepo == nil {
+			return false
+		}
 		model := upstreamErrorModel(ctx, account)
 		if model == "" {
 			return false
 		} // Never turn a model rule into an account-wide pause.
-		if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, model, until); err != nil {
+		modelState := &TempUnschedState{
+			UntilUnix:       until.Unix(),
+			TriggeredAtUnix: now.Unix(),
+			StatusCode:      statusCode,
+			MatchedKeyword:  matchedKeyword,
+			RuleIndex:       ruleIndex,
+			Scope:           TempUnschedScopeModel,
+			ErrorMessage:    diagnostic,
+		}
+		modelReason := ""
+		if raw, err := json.Marshal(modelState); err == nil {
+			modelReason = string(raw)
+		}
+		setAccountModelRateLimitSnapshot(account, model, until, modelReason, now)
+		if err := persistAccountModelRateLimit(ctx, s.accountRepo, account.ID, model, until, modelReason); err != nil {
 			slog.Warn("model_temp_unsched_set_failed", "account_id", account.ID, "model", model, "error", err)
 			return false
 		}
@@ -2750,10 +2809,6 @@ func (s *RateLimitService) triggerTempUnschedulable(ctx context.Context, account
 		return true
 	}
 
-	diagnostic, overridden := ctx.Value(upstreamErrorDiagnosticMessageKey{}).(string)
-	if !overridden {
-		diagnostic = truncateTempUnschedMessage(responseBody, tempUnschedMessageMaxBytes)
-	}
 	state := &TempUnschedState{
 		UntilUnix:       until.Unix(),
 		TriggeredAtUnix: now.Unix(),
@@ -2940,12 +2995,165 @@ func (s *RateLimitService) HandleOpenAIImageCapabilityLoss(ctx context.Context, 
 		return false
 	}
 
-	resetAt := time.Now().Add(s.openAIImageCapabilityLossCooldownDuration(ctx))
-	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, openAIImageGenerationRateLimitKey, resetAt); err != nil {
+	now := time.Now()
+	resetAt := now.Add(s.openAIImageCapabilityLossCooldownDuration(ctx))
+	setAccountModelRateLimitSnapshot(account, openAIImageGenerationRateLimitKey, resetAt, openAIImageCapabilityLossReason, now)
+	if err := persistAccountModelRateLimit(ctx, s.accountRepo, account.ID, openAIImageGenerationRateLimitKey, resetAt, openAIImageCapabilityLossReason); err != nil {
 		slog.Warn("openai_image_capability_loss_set_model_rate_limit_failed", "account_id", account.ID, "scope", openAIImageGenerationRateLimitKey, "error", err)
 		return true
 	}
+	s.notifyModelCooldownPersisted(ctx, account.ID)
 	slog.Info("openai_image_capability_lost", "account_id", account.ID, "scope", openAIImageGenerationRateLimitKey, "reset_at", resetAt, "reset_in", time.Until(resetAt).Truncate(time.Second))
+	return true
+}
+
+const (
+	openAIImageRateLimitDefaultCooldown = time.Minute
+	openAIImageRateLimitReason          = "openai_image_rate_limited"
+	openAICodexSparkRateLimitReason     = "openai_codex_spark_rate_limit"
+)
+
+var openAIImageTryAgainPattern = regexp.MustCompile(`(?i)try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes)`)
+
+// HandleOpenAIImageRateLimit isolates OpenAI image generation 429s to the
+// dedicated openai:image_generation scope so text requests keep using the account.
+func (s *RateLimitService) HandleOpenAIImageRateLimit(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte) bool {
+	if s == nil || account == nil || s.accountRepo == nil {
+		return false
+	}
+	if account.Platform != PlatformOpenAI {
+		return false
+	}
+	if !account.ShouldHandleErrorCode(statusCode) {
+		slog.Info("openai_image_rate_limit_skipped_by_error_code_policy", "account_id", account.ID, "status_code", statusCode)
+		return false
+	}
+	if !isOpenAIImageRateLimitError(statusCode, responseBody) {
+		return false
+	}
+
+	now := time.Now()
+	resetAt := openAIImageRateLimitResetAt(headers, responseBody)
+	setAccountModelRateLimitSnapshot(account, openAIImageGenerationRateLimitKey, resetAt, openAIImageRateLimitReason, now)
+	if err := persistAccountModelRateLimit(ctx, s.accountRepo, account.ID, openAIImageGenerationRateLimitKey, resetAt, openAIImageRateLimitReason); err != nil {
+		slog.Warn("openai_image_rate_limit_set_model_rate_limit_failed", "account_id", account.ID, "scope", openAIImageGenerationRateLimitKey, "error", err)
+		return true
+	}
+	s.notifyModelCooldownPersisted(ctx, account.ID)
+	slog.Info("openai_image_rate_limited", "account_id", account.ID, "scope", openAIImageGenerationRateLimitKey, "reset_at", resetAt, "reset_in", time.Until(resetAt).Truncate(time.Second))
+	return true
+}
+
+func isOpenAIImageRateLimitError(statusCode int, body []byte) bool {
+	if statusCode != http.StatusTooManyRequests || len(body) == 0 {
+		return false
+	}
+	lower := strings.ToLower(string(body))
+	for _, marker := range []string{
+		"for limit gpt-image",
+		"input-images per min",
+		"gpt-image-2-codex",
+		"gpt-image",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func openAIImageRateLimitResetAt(headers http.Header, body []byte) time.Time {
+	now := time.Now()
+	if resetAt := parseRetryAfterResetTime(headers, now); resetAt != nil && resetAt.After(now) {
+		return *resetAt
+	}
+	if resetAt := calculateOpenAI429ResetTime(headers); resetAt != nil && resetAt.After(now) {
+		return *resetAt
+	}
+	if resetUnix := parseOpenAIRateLimitResetTime(body); resetUnix != nil {
+		if resetAt := time.Unix(*resetUnix, 0); resetAt.After(now) {
+			return resetAt
+		}
+	}
+	if cooldown := parseOpenAIImageTryAgainCooldown(body); cooldown > 0 {
+		return now.Add(cooldown)
+	}
+	return now.Add(openAIImageRateLimitDefaultCooldown)
+}
+
+func parseOpenAIImageTryAgainCooldown(body []byte) time.Duration {
+	if len(body) == 0 {
+		return 0
+	}
+	match := openAIImageTryAgainPattern.FindSubmatch(body)
+	if len(match) != 3 {
+		return 0
+	}
+	value, err := strconv.ParseFloat(string(match[1]), 64)
+	if err != nil || value <= 0 {
+		return 0
+	}
+	switch strings.ToLower(string(match[2])) {
+	case "ms":
+		return time.Duration(value * float64(time.Millisecond))
+	case "s", "sec", "secs", "second", "seconds":
+		return time.Duration(value * float64(time.Second))
+	case "m", "min", "mins", "minute", "minutes":
+		return time.Duration(value * float64(time.Minute))
+	default:
+		return 0
+	}
+}
+
+// HandleOpenAICodexSparkRateLimit keeps gpt-5.3-codex-spark 429 cooldowns
+// scoped to the Spark model so non-Spark models on the same OAuth account
+// remain schedulable.
+func (s *RateLimitService) HandleOpenAICodexSparkRateLimit(
+	ctx context.Context,
+	account *Account,
+	model string,
+	statusCode int,
+	headers http.Header,
+	responseBody []byte,
+) bool {
+	if s == nil || account == nil || s.accountRepo == nil {
+		return false
+	}
+	if statusCode != http.StatusTooManyRequests || !isOpenAIOAuthAccount(account) || !isCodexSparkModel(model) {
+		return false
+	}
+	if account.IsPoolMode() && !account.IsCustomErrorCodesEnabled() {
+		return false
+	}
+	if !account.ShouldHandleErrorCode(statusCode) {
+		return false
+	}
+	modelKey := normalizeCodexModel(model)
+	if modelKey == "" {
+		return false
+	}
+	now := time.Now()
+	disposition, resetAt := classifyOpenAIOAuth429(headers, responseBody)
+	// Spark 只有明确耗尽 5h/7d 窗口时才能使用上游长 reset；普通瞬时 429
+	// 即使携带全局 reset 头，也只能使用短时回避，避免错误冷却数天。
+	if disposition != openAIOAuth429Quota5h && disposition != openAIOAuth429Quota7d {
+		resetAt = nil
+	}
+	if resetAt == nil || !resetAt.After(now) {
+		cooldown, ok := s.get429FallbackCooldown(ctx, account)
+		if !ok || cooldown <= 0 {
+			return true
+		}
+		until := now.Add(cooldown)
+		resetAt = &until
+	}
+	setAccountModelRateLimitSnapshot(account, modelKey, *resetAt, openAICodexSparkRateLimitReason, now)
+	if err := persistAccountModelRateLimit(ctx, s.accountRepo, account.ID, modelKey, *resetAt, openAICodexSparkRateLimitReason); err != nil {
+		slog.Warn("openai_codex_spark_rate_limit_set_failed", "account_id", account.ID, "model", modelKey, "error", err)
+		return true
+	}
+	s.notifyModelCooldownPersisted(ctx, account.ID)
+	slog.Info("openai_codex_spark_model_rate_limited", "account_id", account.ID, "model", modelKey, "reset_at", *resetAt)
 	return true
 }
 

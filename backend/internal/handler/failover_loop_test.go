@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
 
@@ -764,4 +765,74 @@ func TestHandleSelectionExhausted(t *testing.T) {
 		action := fs.HandleSelectionExhausted(context.Background())
 		require.Equal(t, FailoverContinue, action)
 	})
+}
+
+func TestSameAccountRetryDelayFor_BoundedExponentialBackoff(t *testing.T) {
+	capacityErr := &service.UpstreamFailoverError{RequestScopedTransient: true}
+
+	for _, tc := range []struct {
+		name       string
+		retryCount int
+		want       time.Duration
+	}{
+		{name: "first", retryCount: 1, want: 500 * time.Millisecond},
+		{name: "second", retryCount: 2, want: time.Second},
+		{name: "third", retryCount: 3, want: 2 * time.Second},
+		{name: "fourth", retryCount: 4, want: 4 * time.Second},
+		{name: "fifth", retryCount: 5, want: 8 * time.Second},
+		{name: "capped", retryCount: 10, want: 8 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, sameAccountRetryDelayFor(capacityErr, tc.retryCount))
+		})
+	}
+
+	t.Run("non_request_scoped_keeps_500ms", func(t *testing.T) {
+		require.Equal(t, 500*time.Millisecond, sameAccountRetryDelayFor(&service.UpstreamFailoverError{}, 10))
+		require.Equal(t, 500*time.Millisecond, sameAccountRetryDelayFor(nil, 10))
+	})
+
+	t.Run("clamps_to_deadline", func(t *testing.T) {
+		err := &service.UpstreamFailoverError{
+			RequestScopedTransient:   true,
+			SameAccountRetryDelay:    5 * time.Second,
+			SameAccountRetryDeadline: time.Now().Add(200 * time.Millisecond),
+		}
+		got := sameAccountRetryDelayFor(err, 1)
+		require.GreaterOrEqual(t, got, time.Duration(0))
+		require.LessOrEqual(t, got, 250*time.Millisecond)
+	})
+}
+
+func TestFailoverLoop_SameAccountRetryCapsAndExplicitZero(t *testing.T) {
+	require.Equal(t, 2, maxSameAccountRetries, "local pool default retry count must stay 2")
+
+	grokCapErr := &service.UpstreamFailoverError{
+		StatusCode:               http.StatusTooManyRequests,
+		RetryableOnSameAccount:   true,
+		RequestScopedTransient:   true,
+		Reason:                   service.GrokModelCapacityFailureReason,
+		SameAccountRetryDeadline: time.Now().Add(time.Minute),
+	}
+	require.True(t, sameAccountRetryAllowed(grokCapErr, 0, maxSameAccountRetries))
+	require.False(t, sameAccountRetryAllowed(grokCapErr, 1, maxSameAccountRetries), "error cap must beat deadline")
+	require.False(t, sameAccountRetryAllowed(grokCapErr, 0, 0), "explicit zero budget stays disabled")
+
+	oauthDeadlineErr := &service.UpstreamFailoverError{
+		StatusCode:               http.StatusTooManyRequests,
+		RetryableOnSameAccount:   true,
+		SameAccountRetryDeadline: time.Now().Add(time.Minute),
+	}
+	require.True(t, sameAccountRetryAllowed(oauthDeadlineErr, 100, 0))
+	require.True(t, sameAccountRetryAllowed(oauthDeadlineErr, 100, maxSameAccountRetries))
+	oauthDeadlineErr.SameAccountRetryDeadline = time.Now().Add(-time.Second)
+	require.False(t, sameAccountRetryAllowed(oauthDeadlineErr, 0, 100))
+
+	poolAcc := &service.Account{
+		Type:        service.AccountTypeAPIKey,
+		Credentials: map[string]any{"pool_mode": true, "pool_mode_retry_count": float64(3)},
+	}
+	require.Equal(t, 1, effectiveSameAccountRetryLimit(grokCapErr, poolAcc))
+	poolAcc.Credentials["pool_mode_retry_count"] = float64(0)
+	require.Equal(t, 0, effectiveSameAccountRetryLimit(grokCapErr, poolAcc))
 }

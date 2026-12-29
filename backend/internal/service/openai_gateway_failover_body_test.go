@@ -14,6 +14,39 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type panicOnReadCloser struct{}
+
+func (panicOnReadCloser) Read(_ []byte) (int, error) {
+	panic("response body should not be reread")
+}
+
+func (panicOnReadCloser) Close() error { return nil }
+
+func TestOpenAIGatewayService_FailoverSideEffectsReusesCachedBody(t *testing.T) {
+	repo := &openAI429ModelRateLimitRepo{}
+	rateLimits := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+	svc := &OpenAIGatewayService{rateLimitService: rateLimits}
+	rateLimits.SetAccountRuntimeBlocker(svc)
+
+	resp := &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header: http.Header{
+			"X-Codex-Primary-Used-Percent":        {"100"},
+			"X-Codex-Primary-Reset-After-Seconds": {"3600"},
+			"X-Codex-Primary-Window-Minutes":      {"300"},
+		},
+		Body: panicOnReadCloser{},
+	}
+	account := &Account{ID: 615, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	cachedBody := []byte(`{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}`)
+
+	require.NotPanics(t, func() {
+		svc.handleFailoverSideEffects(t.Context(), resp, account, cachedBody, "gpt-5.4")
+	})
+	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
+	require.Equal(t, 1, repo.rateLimitCalls)
+}
+
 func TestOpenAIGatewayService_ForwardRebuildsBodyAcrossAccountFailover(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const (

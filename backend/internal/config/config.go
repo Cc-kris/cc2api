@@ -1016,8 +1016,10 @@ type GatewayConfig struct {
 	ResponseHeaderTimeout int `mapstructure:"response_header_timeout"`
 	// OpenAIResponseHeaderTimeout: OpenAI/Codex 上游等待响应头的超时时间（秒），0表示无超时
 	// OpenAI/Codex 请求可能在上游排队较久；默认不使用通用响应头超时截断。
-	OpenAIResponseHeaderTimeout         int  `mapstructure:"openai_response_header_timeout"`
-	DisableOpenAITransportErrorCooldown bool `mapstructure:"disable_openai_transport_error_cooldown"`
+	OpenAIResponseHeaderTimeout int `mapstructure:"openai_response_header_timeout"`
+	// OpenAICompactModel: /responses/compact 上游默认回退模型。
+	OpenAICompactModel                  string `mapstructure:"openai_compact_model"`
+	DisableOpenAITransportErrorCooldown bool   `mapstructure:"disable_openai_transport_error_cooldown"`
 	// GrokResponseHeaderTimeout bounds text requests before headers; zero uses the default.
 	GrokResponseHeaderTimeout int `mapstructure:"grok_response_header_timeout"`
 	// 请求体最大字节数，用于网关请求体大小限制
@@ -2294,6 +2296,7 @@ func setDefaults() {
 	// Gateway
 	viper.SetDefault("gateway.response_header_timeout", 600) // 600秒(10分钟)等待上游响应头，LLM高负载时可能排队较久
 	viper.SetDefault("gateway.openai_response_header_timeout", 600)
+	viper.SetDefault("gateway.openai_compact_model", "gpt-5.4")
 	viper.SetDefault("gateway.disable_openai_transport_error_cooldown", false)
 	viper.SetDefault("gateway.grok_response_header_timeout", DefaultGrokResponseHeaderTimeout)
 	viper.SetDefault("gateway.log_upstream_error_body", true)
