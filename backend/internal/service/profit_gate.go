@@ -219,3 +219,60 @@ func (s *OpenAIGatewayService) withOpenAIProfitGate(ctx context.Context, groupID
 		return s.userGroupRateResolver.Resolve(ctx, userID, group.ID, groupDefault)
 	}, profitGatePricingAt(ctx))
 }
+
+// WithOpenAITurnPricingContext freezes the current turn timestamp and installs
+// a fresh profit gate for that turn so long-lived WebSocket connections re-check
+// profitability across peak/off-peak transitions.
+func (s *OpenAIGatewayService) WithOpenAITurnPricingContext(ctx context.Context, groupID *int64) (context.Context, time.Time) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	turnAt := time.Now()
+	turnCtx := context.WithValue(ctx, channelPricingStartKey{}, turnAt)
+	if s == nil || groupID == nil || *groupID <= 0 {
+		return turnCtx, turnAt
+	}
+	var group *Group
+	if ctxGroup, ok := ctx.Value(ctxkey.Group).(*Group); ok && IsGroupContextValid(ctxGroup) && ctxGroup.ID == *groupID {
+		group = ctxGroup
+	} else if s.schedulerSnapshot != nil && s.schedulerSnapshot.groupRepo != nil {
+		g, err := s.schedulerSnapshot.groupRepo.GetByIDLite(ctx, *groupID)
+		if err != nil {
+			slog.Warn("profit_control_group_load_failed", "group_id", *groupID, "error", err)
+			return turnCtx, turnAt
+		}
+		group = g
+	}
+	if group == nil || !group.ProfitControlEnabled {
+		return turnCtx, turnAt
+	}
+	return withProfitGate(turnCtx, group, func(userID int64, groupDefault float64) float64 {
+		if s.userGroupRateResolver == nil {
+			return groupDefault
+		}
+		return s.userGroupRateResolver.Resolve(turnCtx, userID, group.ID, groupDefault)
+	}, turnAt), turnAt
+}
+
+// ProfitControlVetoLatest evaluates the active profit gate against the latest
+// cached account snapshot (falling back to selected when fresher or unavailable).
+func (s *OpenAIGatewayService) ProfitControlVetoLatest(ctx context.Context, selected *Account) (*Account, bool, string) {
+	gate := profitGateFromContext(ctx)
+	if gate == nil || selected == nil || profitControlSuppressed(ctx) {
+		return selected, false, ""
+	}
+	latest := selected
+	if s != nil && s.schedulerSnapshot != nil {
+		refreshed, err := s.schedulerSnapshot.GetAccount(ctx, selected.ID)
+		if err != nil || refreshed == nil {
+			slog.Warn("profit_control_account_refresh_failed", "group_id", gate.groupID, "account_id", selected.ID, "error", err)
+		} else if !refreshed.UpdatedAt.Before(selected.UpdatedAt) {
+			latest = refreshed
+		}
+	}
+	admitted, reason := ProfitAdmits(latest.UpstreamCostMultiplier, gate.downstreamD, gate.margin, gate.buffer)
+	if !admitted {
+		return latest, true, reason
+	}
+	return latest, false, ""
+}
