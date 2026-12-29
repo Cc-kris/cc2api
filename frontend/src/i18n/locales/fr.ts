@@ -820,6 +820,7 @@ export default {
     },
     "costDetails": "Ventilation des coûts",
     "resetNow": "Maintenant",
+    "resetPending": "Actualisation en attente",
     "tokenDetails": "Ventilation des jetons",
     "cacheTtlOverriddenHint": "Cache TTL Dépassement activé",
     "cacheTtlOverriddenLabel": "TTL Override",
@@ -1533,6 +1534,23 @@ export default {
           "showQuota": "Afficher l'utilisation des quotas aux clients",
           "showQuotaHint": "Afficher l'utilisation des quotas et les heures de réinitialisation dans l'état des canaux lorsque les données sont disponibles. L'accès est contrôlé par son propre interrupteur."
         }
+      },
+      "scheduling": {
+        "oauthSchedulingRateMultiplier": "Multiplicateur de référence de sélection OAuth",
+        "oauthSchedulingRateMultiplierHint": "Laisser vide pour utiliser le multiplicateur de facturation propre à chaque compte OAuth. La valeur explicite 0 est autorisée ; les valeurs négatives et NaN sont refusés. Utilisé uniquement comme référence de classement dans la planification standard et avancée, jamais comme taux de facturation réel.",
+        "oauthSchedulingRateMultiplierInvalid": "Le multiplicateur de référence OAuth doit être un nombre fini non négatif (0 autorisé), ou vide pour utiliser les taux des comptes."
+      }
+    },
+    "ops": {
+      "settings": {
+        "openaiQuotaAutoPause": "Pause automatique de quota des comptes OpenAI",
+        "openaiQuotaAutoPauseHint": "Lorsqu'un compte OpenAI atteint son seuil d'utilisation 5h / 7j, le planificateur l'ignore automatiquement et le réactive au renouvellement de la fenêtre. Les seuils par compte priment sur ce défaut global.",
+        "openaiQuotaAutoPauseDefault5h": "Seuil d'utilisation 5h par défaut (%)",
+        "openaiQuotaAutoPauseDefault7d": "Seuil d'utilisation 7j par défaut (%)",
+        "openaiQuotaAutoPauseThresholdHint": "Valeur 0–100 ; laisser vide ou 0 pour désactiver le seuil global par défaut.",
+        "validation": {
+          "openaiQuotaAutoPauseRange": "Le seuil de pause automatique du quota OpenAI doit être compris entre 0 et 100"
+        }
       }
     },
     "backup": {
@@ -1695,6 +1713,13 @@ export default {
     },
     "accounts": {
       "vertexGeminiLabel": "Agent Platform (Vertex)",
+      "autoPause5hThreshold": "Seuil d'utilisation 5h (%)",
+      "autoPause7dThreshold": "Seuil d'utilisation 7j (%)",
+      "autoPauseThresholdHint": "Laisser vide ou saisir 0 pour utiliser le seuil global par défaut (configuré dans les paramètres Ops) ; saisir une valeur pour le remplacer. Atteindre le seuil ignore uniquement le compte lors de la planification sans modifier schedulable.",
+      "autoPause5hDisabled": "Désactiver la pause automatique 5h",
+      "autoPause7dDisabled": "Désactiver la pause automatique 7j",
+      "autoPauseDisabledHint": "Une fois activé, ce compte n'est jamais mis en pause automatiquement pour cette fenêtre (même si un seuil global par défaut est configuré).",
+      "autoPauseThresholdInvalid": "Les seuils d'utilisation de pause automatique doivent être compris entre 0% et 100%.",
       "gemini": {
         "explicitCache": {
           "upstreamLabel": "L'amont prend en charge la mise en cache explicite du contexte",

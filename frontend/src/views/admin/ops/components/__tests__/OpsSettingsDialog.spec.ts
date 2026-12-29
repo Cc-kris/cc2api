@@ -332,4 +332,110 @@ describe('OpsSettingsDialog', () => {
     )
   })
 
+  it('展示并保存 OpenAI 账号配额自动暂停全局默认阈值（百分比与 0..1 转换）', async () => {
+    mockGetAdvancedSettings.mockResolvedValueOnce({
+      ...advancedSettings(),
+      openai_account_quota_auto_pause: {
+        default_threshold_5h: 0.925,
+        default_threshold_7d: 0.85,
+      },
+    })
+
+    const wrapper = mount(OpsSettingsDialog, {
+      props: { show: false },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          Select: SelectStub,
+          Toggle: ToggleStub,
+        },
+      },
+    })
+
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    const input5h = wrapper.get<HTMLInputElement>('[data-testid="ops-quota-auto-pause-5h"]')
+    const input7d = wrapper.get<HTMLInputElement>('[data-testid="ops-quota-auto-pause-7d"]')
+    expect(input5h.element.value).toBe('92.5')
+    expect(input7d.element.value).toBe('85')
+
+    await input5h.setValue('95.5')
+    await input7d.setValue('')
+    const alertEmailInput = wrapper.find('input[type="email"]')
+    await alertEmailInput.setValue('ops@example.com')
+    const saveButton = wrapper.findAll('.btn-primary').at(-1)
+    expect(saveButton).toBeTruthy()
+    await saveButton!.trigger('click')
+    await flushPromises()
+
+    expect(mockUpdateAdvancedSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        openai_account_quota_auto_pause: {
+          default_threshold_5h: 0.955,
+          default_threshold_7d: 0,
+        },
+      })
+    )
+  })
+
+  it('OpenAI 账号配额自动暂停阈值越界时提示错误并阻止保存', async () => {
+    mockGetAdvancedSettings.mockResolvedValueOnce({
+      ...advancedSettings(),
+      openai_account_quota_auto_pause: {
+        default_threshold_5h: 0.8,
+        default_threshold_7d: 0,
+      },
+    })
+
+    const wrapper = mount(OpsSettingsDialog, {
+      props: { show: false },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          Select: SelectStub,
+          Toggle: ToggleStub,
+        },
+      },
+    })
+
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    const input5h = wrapper.get<HTMLInputElement>('[data-testid="ops-quota-auto-pause-5h"]')
+    await input5h.setValue('105')
+    expect(wrapper.text()).toContain('admin.ops.settings.validation.openaiQuotaAutoPauseRange')
+    const saveButton = wrapper.findAll('.btn-primary').at(-1)
+    expect(saveButton!.attributes('disabled')).toBeDefined()
+    await (wrapper.vm as unknown as { saveAllSettings: () => Promise<void> }).saveAllSettings()
+    expect(mockUpdateAdvancedSettings).not.toHaveBeenCalled()
+
+    await input5h.setValue('-1')
+    expect(wrapper.text()).toContain('admin.ops.settings.validation.openaiQuotaAutoPauseRange')
+    expect(saveButton!.attributes('disabled')).toBeDefined()
+    await (wrapper.vm as unknown as { saveAllSettings: () => Promise<void> }).saveAllSettings()
+    expect(mockUpdateAdvancedSettings).not.toHaveBeenCalled()
+  })
+
+  it('兼容缺少 openai_account_quota_auto_pause 的旧 payload', async () => {
+    const wrapper = mount(OpsSettingsDialog, {
+      props: { show: false },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          Select: SelectStub,
+          Toggle: ToggleStub,
+        },
+      },
+    })
+
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    const input5h = wrapper.get<HTMLInputElement>('[data-testid="ops-quota-auto-pause-5h"]')
+    const input7d = wrapper.get<HTMLInputElement>('[data-testid="ops-quota-auto-pause-7d"]')
+    expect(input5h.element.value).toBe('0')
+    expect(input7d.element.value).toBe('0')
+  })
+
 })

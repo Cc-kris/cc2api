@@ -997,4 +997,66 @@ describe('EditAccountModal upstream request id header', () => {
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
     expect(updateAccountMock).not.toHaveBeenCalled()
   })
+
+  it('hydrates and submits independent OpenAI 5h/7d auto-pause thresholds and removes legacy limits', async () => {
+    const account = buildAccount()
+    account.extra = {
+      auto_pause_5h_threshold: 0.925,
+      auto_pause_7d_threshold: 0.85,
+      auto_pause_5h_limit: 100,
+      auto_pause_7d_limit: 200
+    }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    const input5h = wrapper.get<HTMLInputElement>('[data-testid="auto-pause-5h-threshold"]')
+    const input7d = wrapper.get<HTMLInputElement>('[data-testid="auto-pause-7d-threshold"]')
+    expect(input5h.element.value).toBe('92.5')
+    expect(input7d.element.value).toBe('85')
+
+    await input5h.setValue('')
+    await input7d.setValue('96')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const extra = updateAccountMock.mock.calls[0]?.[1]?.extra
+    expect(extra?.auto_pause_5h_threshold).toBeUndefined()
+    expect(extra?.auto_pause_7d_threshold).toBe(0.96)
+    expect(extra?.auto_pause_5h_limit).toBeUndefined()
+    expect(extra?.auto_pause_7d_limit).toBeUndefined()
+  })
+
+  it('submits OpenAI quota auto-pause disable flags independently per window', async () => {
+    const account = buildAccount()
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+
+    await wrapper.get('[data-testid="auto-pause-5h-disabled"]').trigger('click')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="auto-pause-5h-threshold"]').element.disabled).toBe(true)
+    expect(wrapper.get<HTMLInputElement>('[data-testid="auto-pause-7d-threshold"]').element.disabled).toBe(false)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.auto_pause_5h_disabled).toBe(true)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.auto_pause_7d_disabled).toBeUndefined()
+  })
+
+  it('blocks submit when OpenAI auto-pause threshold is out of range', async () => {
+    const account = buildAccount()
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+
+    const wrapper = mountModal(account)
+    await wrapper.get('[data-testid="auto-pause-5h-threshold"]').setValue('101')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).not.toHaveBeenCalled()
+  })
 })
