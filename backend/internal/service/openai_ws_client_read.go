@@ -11,9 +11,15 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-var ErrOpenAIWSIngressLeaseLost = errors.New("openai websocket ingress lease lost")
+var (
+	ErrOpenAIWSIngressLeaseLost      = errors.New("openai websocket ingress lease lost")
+	errOpenAIWSClientPendingOverflow = errors.New("openai websocket client pending frame buffer overflow")
+)
 
-const openAIWSClientReaderMaxPending = 16
+const (
+	openAIWSClientReaderMaxPending        = 16
+	openAIWSClientReaderMaxControlPending = 16
+)
 
 type openAIWSClientReadResult struct {
 	messageType coderws.MessageType
@@ -22,6 +28,7 @@ type openAIWSClientReadResult struct {
 }
 
 type openAIWSClientFrame struct {
+	seq         uint64
 	messageType coderws.MessageType
 	payload     []byte
 }
@@ -35,13 +42,15 @@ type openAIWSClientReaderContextKey struct{}
 type OpenAIWSClientReader struct {
 	conn *coderws.Conn
 
-	mu       sync.Mutex
-	started  bool
-	pending  []openAIWSClientFrame
-	readErr  error
-	notifyCh chan struct{}
-	spaceCh  chan struct{}
-	doneCh   chan struct{}
+	mu             sync.Mutex
+	started        bool
+	nextSeq        uint64
+	pending        []openAIWSClientFrame
+	controlPending []openAIWSClientFrame
+	readErr        error
+	overflowErr    error
+	notifyCh       chan struct{}
+	doneCh         chan struct{}
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -52,7 +61,6 @@ func NewOpenAIWSClientReader(conn *coderws.Conn) *OpenAIWSClientReader {
 	return &OpenAIWSClientReader{
 		conn:     conn,
 		notifyCh: make(chan struct{}),
-		spaceCh:  make(chan struct{}),
 		stopCh:   make(chan struct{}),
 	}
 }
@@ -95,7 +103,7 @@ func (r *OpenAIWSClientReader) start() {
 	go r.readLoop()
 }
 
-// Close signals the background reader to stop waiting for buffer space.
+// Close signals the background reader to stop reading additional frames.
 func (r *OpenAIWSClientReader) Close() {
 	if r == nil {
 		return
@@ -137,28 +145,61 @@ func (r *OpenAIWSClientReader) signalLocked() {
 	r.notifyCh = make(chan struct{})
 }
 
-func (r *OpenAIWSClientReader) signalSpaceLocked() {
-	close(r.spaceCh)
-	r.spaceCh = make(chan struct{})
+func newOpenAIWSClientPendingOverflowError() error {
+	return NewOpenAIWSClientCloseError(
+		coderws.StatusPolicyViolation,
+		"too many buffered client websocket frames",
+		errOpenAIWSClientPendingOverflow,
+	)
+}
+
+func popFrontOpenAIWSClientFrame(queue *[]openAIWSClientFrame) openAIWSClientFrame {
+	q := *queue
+	frame := q[0]
+	copy(q, q[1:])
+	q[len(q)-1] = openAIWSClientFrame{}
+	*queue = q[:len(q)-1]
+	return frame
+}
+
+func (r *OpenAIWSClientReader) popNextLocked() (openAIWSClientFrame, bool) {
+	hasPending := len(r.pending) > 0
+	hasControl := len(r.controlPending) > 0
+	switch {
+	case hasPending && hasControl:
+		if r.controlPending[0].seq < r.pending[0].seq {
+			return popFrontOpenAIWSClientFrame(&r.controlPending), true
+		}
+		return popFrontOpenAIWSClientFrame(&r.pending), true
+	case hasPending:
+		return popFrontOpenAIWSClientFrame(&r.pending), true
+	case hasControl:
+		return popFrontOpenAIWSClientFrame(&r.controlPending), true
+	default:
+		return openAIWSClientFrame{}, false
+	}
 }
 
 func (r *OpenAIWSClientReader) readLoop() {
 	defer close(r.doneCh)
 	for {
-		r.mu.Lock()
-		for len(r.pending) >= openAIWSClientReaderMaxPending {
-			spaceCh := r.spaceCh
-			r.mu.Unlock()
-			select {
-			case <-spaceCh:
-			case <-r.stopCh:
-				return
-			}
+		select {
+		case <-r.stopCh:
 			r.mu.Lock()
+			if r.readErr == nil && r.overflowErr == nil {
+				r.readErr = errOpenAIWSConnClosed
+			}
+			r.signalLocked()
+			r.mu.Unlock()
+			return
+		default:
 		}
-		r.mu.Unlock()
 
+		// Keep calling Conn.Read even when r.pending is full so disconnects/EOF
+		// and response.cancel control frames are observed immediately while
+		// bounding buffered frames via fail-fast overflow.
 		messageType, payload, err := r.conn.Read(context.Background())
+		isCancel := err == nil && isOpenAIWSClientCancelFrame(messageType, payload)
 		r.mu.Lock()
 		if err != nil {
 			r.readErr = err
@@ -166,10 +207,33 @@ func (r *OpenAIWSClientReader) readLoop() {
 			r.mu.Unlock()
 			return
 		}
-		r.pending = append(r.pending, openAIWSClientFrame{
+		r.nextSeq++
+		frame := openAIWSClientFrame{
+			seq:         r.nextSeq,
 			messageType: messageType,
 			payload:     payload,
-		})
+		}
+		if isCancel {
+			if len(r.controlPending) >= openAIWSClientReaderMaxControlPending {
+				r.overflowErr = newOpenAIWSClientPendingOverflowError()
+				r.pending = nil
+				r.controlPending = nil
+				r.signalLocked()
+				r.mu.Unlock()
+				return
+			}
+			r.controlPending = append(r.controlPending, frame)
+		} else {
+			if len(r.pending) >= openAIWSClientReaderMaxPending {
+				r.overflowErr = newOpenAIWSClientPendingOverflowError()
+				r.pending = nil
+				r.controlPending = nil
+				r.signalLocked()
+				r.mu.Unlock()
+				return
+			}
+			r.pending = append(r.pending, frame)
+		}
 		r.signalLocked()
 		r.mu.Unlock()
 	}
@@ -275,11 +339,13 @@ func (r *OpenAIWSClientReader) Read(
 		}
 
 		r.mu.Lock()
+		if r.overflowErr != nil {
+			err := r.overflowErr
+			r.mu.Unlock()
+			return 0, nil, err
+		}
 		if gateOpen {
-			if len(r.pending) > 0 {
-				frame := r.pending[0]
-				r.pending = r.pending[1:]
-				r.signalSpaceLocked()
+			if frame, ok := r.popNextLocked(); ok {
 				r.mu.Unlock()
 				return frame.messageType, frame.payload, nil
 			}
@@ -290,14 +356,11 @@ func (r *OpenAIWSClientReader) Read(
 			}
 		} else {
 			// Before the first downstream frame, observe disconnects and
-			// response.cancel immediately while keeping other frames buffered.
-			for i, frame := range r.pending {
-				if isOpenAIWSClientCancelFrame(frame.messageType, frame.payload) {
-					r.pending = append(r.pending[:i], r.pending[i+1:]...)
-					r.signalSpaceLocked()
-					r.mu.Unlock()
-					return frame.messageType, frame.payload, nil
-				}
+			// response.cancel immediately while keeping ordinary frames buffered.
+			if len(r.controlPending) > 0 {
+				frame := popFrontOpenAIWSClientFrame(&r.controlPending)
+				r.mu.Unlock()
+				return frame.messageType, frame.payload, nil
 			}
 			if r.readErr != nil {
 				err := r.readErr
