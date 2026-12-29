@@ -1975,7 +1975,7 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 
 	// 检查账号是否需要清理粘性会话
 	// Check if sticky session should be cleared
-	if shouldClearStickySession(account, requestedModel) {
+	if shouldClearStickySession(account, requestedModel) || !s.openAIAccountMatchesCurrentGroup(ctx, account, groupID) {
 		_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 		return nil
 	}
@@ -1990,7 +1990,11 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 		return nil
 	}
 	account = s.recheckSelectedOpenAIAccountFromDB(ctx, account, requestedModel, requireCompact)
-	if account == nil {
+	if account == nil || !s.openAIAccountMatchesCurrentGroup(ctx, account, groupID) {
+		_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
+		return nil
+	}
+	if (s.openAIGroupRequiresPrivacySet(ctx, groupID) && !account.IsPrivacySet()) || !isCompositeAccountModelRouteAllowed(ctx, account) {
 		_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 		return nil
 	}
@@ -2023,6 +2027,7 @@ func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, req OpenAI
 	selectedCompactTier := -1
 	compactBlocked := false
 	needsUpstreamCheck := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
+	requirePrivacy := req.RequirePrivacySet || (countTokensGroup != nil && countTokensGroup.RequirePrivacySet) || (countTokensGroup == nil && s.openAIGroupRequiresPrivacySet(ctx, groupID))
 
 	for i := range accounts {
 		acc := &accounts[i]
@@ -2048,8 +2053,10 @@ func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, req OpenAI
 		if vetoed, _ := openAIImageSizeVetoReason(ctx, fresh); vetoed {
 			continue
 		}
-		if countTokensGroup != nil && ((countTokensGroup.RequirePrivacySet && !fresh.IsPrivacySet()) ||
-			(countTokensGroup.RequireOAuthOnly && fresh.Type == AccountTypeAPIKey)) {
+		if (requirePrivacy && !fresh.IsPrivacySet()) || !isCompositeAccountModelRouteAllowed(ctx, fresh) {
+			continue
+		}
+		if countTokensGroup != nil && countTokensGroup.RequireOAuthOnly && fresh.Type == AccountTypeAPIKey {
 			continue
 		}
 		if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, fresh, requestedModel, requireCompact) {
@@ -2142,7 +2149,8 @@ func (s *OpenAIGatewayService) isBetterAccount(candidate, current *Account) bool
 // SelectAccountWithLoadAwareness selects an account with load-awareness and wait plan.
 func (s *OpenAIGatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*AccountSelectionResult, error) {
 	ctx = withOpenAISelectionBudget(ctx)
-	req := OpenAIAccountScheduleRequest{GroupID: groupID, SessionHash: sessionHash, RequestedModel: requestedModel, ExcludedIDs: excludedIDs}
+	ctx = s.withOpenAIGroupPrivacyRequirement(ctx, groupID)
+	req := OpenAIAccountScheduleRequest{GroupID: groupID, SessionHash: sessionHash, RequestedModel: requestedModel, ExcludedIDs: excludedIDs, RequirePrivacySet: s.openAIGroupRequiresPrivacySet(ctx, groupID)}
 	if requestedModel != "" && !profitControlSuppressed(ctx) && !s.isOpenAIAdvancedSchedulerEnabled(ctx) {
 		req.Controls = s.schedulerControls(ctx)
 	}
@@ -2167,6 +2175,8 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 
 	cfg := s.schedulingConfig()
 	needsUpstreamCheck := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
+	requirePrivacy := req.RequirePrivacySet || s.openAIGroupRequiresPrivacySet(ctx, groupID)
+	req.RequirePrivacySet = requirePrivacy
 	var stickyAccountID int64
 	if sessionHash != "" && s.cache != nil {
 		if accountID, err := s.getStickySessionAccountID(ctx, groupID, sessionHash); err == nil {
@@ -2262,6 +2272,12 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 					account = s.recheckSelectedOpenAIAccountFromDB(ctx, account, requestedModel, requireCompact)
 					if account == nil {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
+					} else if !s.openAIAccountMatchesCurrentGroup(ctx, account, groupID) {
+						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
+					} else if requirePrivacy && !account.IsPrivacySet() {
+						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
+					} else if !isCompositeAccountModelRouteAllowed(ctx, account) {
+						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 					} else if s.isOpenAIAccountRuntimeBlocked(account) {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 					} else if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, account, requestedModel, requireCompact) {
@@ -2317,6 +2333,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			continue
 		}
 		if s.isOpenAIAccountRuntimeBlocked(acc) {
+			continue
+		}
+		if (requirePrivacy && !acc.IsPrivacySet()) || !isCompositeAccountModelRouteAllowed(ctx, acc) {
 			continue
 		}
 		if vetoed, _ := openAIImageSizeVetoReason(ctx, acc); vetoed {
@@ -2405,6 +2424,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			if fresh == nil {
 				continue
 			}
+			if (requirePrivacy && !fresh.IsPrivacySet()) || !isCompositeAccountModelRouteAllowed(ctx, fresh) {
+				continue
+			}
 			if vetoed, _ := openAIImageSizeVetoReason(ctx, fresh); vetoed {
 				continue
 			}
@@ -2444,6 +2466,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			}
 			fresh = s.recheckSelectedOpenAIAccountFromDB(ctx, fresh, requestedModel, requireCompact)
 			if fresh == nil {
+				continue
+			}
+			if (requirePrivacy && !fresh.IsPrivacySet()) || !isCompositeAccountModelRouteAllowed(ctx, fresh) {
 				continue
 			}
 			if vetoed, _ := openAIImageSizeVetoReason(ctx, fresh); vetoed {
