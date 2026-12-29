@@ -5,13 +5,148 @@ import (
 	"io"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 const maxGeminiCredentialJSONDepth = 6
 
+const opsRedactedNonJSONPlaceholder = "[REDACTED_NON_JSON_PAYLOAD]"
+
 var geminiCredentialPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`AQ\.Ab[0-9A-Za-z_-]{40,}`),
 	regexp.MustCompile(`AIza[0-9A-Za-z_-]{35}`),
+}
+
+var (
+	opsSecretGOCSPXPattern          = regexp.MustCompile(`GOCSPX-[0-9A-Za-z_-]{24,}`)
+	opsSecretAuthHeaderPattern      = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization)\s*[:=]\s*(?:(?:bearer|basic|token|digest|apikey)\s+)?[^\s,"';\r\n\}]+`)
+	opsSecretBearerPattern          = regexp.MustCompile(`(?i)\bbearer\s+[^\s,"';\r\n\}]+`)
+	opsSecretCookieHeaderPattern    = regexp.MustCompile(`(?i)\b((?:set-)?cookie)\s*:\s*[^\r\n"]+`)
+	opsSecretAPIKeyHeaderPattern    = regexp.MustCompile(`(?i)\b(x-api-key|x-goog-api-key|api-key|x-auth-token)\s*[:=]\s*[^\s,"';\r\n\}]+`)
+	opsSecretTokenPrefixPattern     = regexp.MustCompile(`(?i)\b(?:sk|ak|pk|rk|ya29|ghp|gho|ghu|ghs|github_pat|xox[baprs])[-_.A-Za-z0-9]{8,}\b`)
+	opsSecretAWSKeyPattern          = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
+	opsSecretJWTPattern             = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{5,})?\b`)
+	opsSecretURLUserinfoPattern     = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@"'<>]+@)`)
+	opsSecretQueryParamPattern      = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|secret|client[_-]?secret|password|passwd|auth|authorization|sig|signature|session(?:[_-]?id|[_-]?token)?|cookie)=)([^&#\s,"']+)`)
+	opsSecretKeyValueQuotedPattern  = regexp.MustCompile(`(?i)("(?:api_key|apikey|access_token|refresh_token|id_token|session_token|client_secret|private_key|password|passwd|passphrase|secret_key|authorization|proxy-authorization|x-api-key|x-goog-api-key|cookie|set-cookie)"\s*:\s*")([^"]*)(")`)
+	opsSecretKeyValuePlainPattern   = regexp.MustCompile(`(?i)\b(api_key|apikey|access_token|refresh_token|id_token|session_token|client_secret|private_key|password|passwd|passphrase|secret_key|cookie)\b(\s*[:=]\s*)([^\s,"';\r\n\}]+)`)
+)
+
+// SanitizeOpsErrorText redacts credentials, Bearer tokens, API keys, auth/cookie
+// headers, URL userinfo, and query secrets from Ops error messages and free text
+// while preserving safe diagnostic structure (status codes, model names, request IDs).
+func SanitizeOpsErrorText(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	if value, ok := decodeGeminiCredentialJSON(trimmed); ok {
+		redacted := redactOpsCredentialJSON(value, 0)
+		if scalar, ok := redacted.(string); ok {
+			return scalar
+		}
+		if encoded, err := json.Marshal(redacted); err == nil {
+			return string(encoded)
+		}
+	}
+	return redactOpsSecretStrings(raw)
+}
+
+// SanitizeOpsNonJSONPayload redacts non-JSON / free-text payloads before Ops
+// enqueueing or storage, replacing unparseable JSON fragments or binary/control
+// payloads with safe placeholders while bounding size.
+func SanitizeOpsNonJSONPayload(raw string, maxBytes int) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	// Truncated or malformed JSON-looking fragments may cut through a secret field;
+	// replace with a safe valid-JSON placeholder.
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		return `{"payload_truncated":true}`, true
+	}
+	if !utf8.ValidString(trimmed) || hasUnsafeControlBytes(trimmed) {
+		return opsRedactedNonJSONPlaceholder, true
+	}
+	redacted := redactOpsSecretStrings(trimmed)
+	if maxBytes > 0 && len(redacted) > maxBytes {
+		return truncateString(redacted, maxBytes), true
+	}
+	return redacted, false
+}
+
+func hasUnsafeControlBytes(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
+			return true
+		}
+		if b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func redactOpsSecretStrings(value string) string {
+	if value == "" {
+		return value
+	}
+	value = redactGeminiCredentialStrings(value)
+	value = opsSecretGOCSPXPattern.ReplaceAllString(value, "GOCSPX-***")
+	value = opsSecretURLUserinfoPattern.ReplaceAllString(value, `$1[REDACTED]@`)
+	value = opsSecretQueryParamPattern.ReplaceAllString(value, `$1[REDACTED]`)
+	value = opsSecretCookieHeaderPattern.ReplaceAllString(value, `$1: [REDACTED]`)
+	value = opsSecretAuthHeaderPattern.ReplaceAllString(value, `$1: [REDACTED]`)
+	value = opsSecretAPIKeyHeaderPattern.ReplaceAllString(value, `$1: [REDACTED]`)
+	value = opsSecretBearerPattern.ReplaceAllString(value, `Bearer [REDACTED]`)
+	value = opsSecretKeyValueQuotedPattern.ReplaceAllString(value, `$1[REDACTED]$3`)
+	value = opsSecretKeyValuePlainPattern.ReplaceAllString(value, `$1$2[REDACTED]`)
+	value = opsSecretJWTPattern.ReplaceAllString(value, `[REDACTED]`)
+	value = opsSecretAWSKeyPattern.ReplaceAllString(value, `[REDACTED]`)
+	value = opsSecretTokenPrefixPattern.ReplaceAllString(value, `[REDACTED]`)
+	return value
+}
+
+func redactOpsCredentialJSON(value any, depth int) any {
+	switch typed := value.(type) {
+	case string:
+		if depth < maxGeminiCredentialJSONDepth {
+			if nested, ok := decodeGeminiCredentialJSON(strings.TrimSpace(typed)); ok {
+				switch nested.(type) {
+				case map[string]any, []any:
+					if encoded, err := json.Marshal(redactOpsCredentialJSON(nested, depth+1)); err == nil {
+						typed = string(encoded)
+					}
+				}
+			}
+		}
+		return redactOpsSecretStrings(typed)
+	case []any:
+		if depth >= maxGeminiCredentialJSONDepth {
+			return typed
+		}
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = redactOpsCredentialJSON(item, depth+1)
+		}
+		return out
+	case map[string]any:
+		if depth >= maxGeminiCredentialJSONDepth {
+			return typed
+		}
+		out := make(map[string]any, len(typed))
+		for key, item := range typed {
+			if isSensitiveKey(key) {
+				out[key] = "[REDACTED]"
+				continue
+			}
+			out[key] = redactOpsCredentialJSON(item, depth+1)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 // redactGeminiCredentialText redacts only Gemini credential-shaped strings while

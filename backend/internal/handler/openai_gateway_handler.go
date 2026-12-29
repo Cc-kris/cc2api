@@ -1398,6 +1398,10 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
 					appendBillableUsageAttemptFromFailover(c, account, reqModel, failoverErr)
+					if isGatewayClientCanceled(c, err) {
+						markGatewayClientCanceledStatus(c)
+						return
+					}
 					if c.Writer.Size() != writerSizeBeforeForward {
 						h.handleAnthropicFailoverExhausted(c, failoverErr, true)
 						return
@@ -1462,6 +1466,10 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					}, account)
 					reqLog.Warn("openai_messages.upstream_failover_switching", failoverSwitchFields...)
 					continue
+				}
+				if isGatewayClientCanceled(c, err) {
+					markGatewayClientCanceledStatus(c)
+					return
 				}
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
 				wroteFallback := h.ensureAnthropicErrorResponse(c, streamStarted)
@@ -2147,7 +2155,7 @@ func (h *OpenAIGatewayHandler) acquireResponsesAccountSlot(
 		return wrapReleaseOnDone(ctx, fastReleaseFunc), true
 	}
 
-	canWait, waitErr := h.concurrencyHelper.IncrementAccountWaitCount(ctx, account.ID, selection.WaitPlan.MaxWaiting)
+	canWait, counted, waitErr := h.concurrencyHelper.TryIncrementAccountWaitCount(ctx, account.ID, selection.WaitPlan.MaxWaiting)
 	if waitErr != nil {
 		reqLog.Warn("openai.account_wait_counter_increment_failed", zap.Int64("account_id", account.ID), zap.Error(waitErr))
 	} else if !canWait {
@@ -2159,7 +2167,7 @@ func (h *OpenAIGatewayHandler) acquireResponsesAccountSlot(
 		return nil, false
 	}
 
-	accountWaitCounted := waitErr == nil && canWait
+	accountWaitCounted := counted
 	releaseWait := func() {
 		if accountWaitCounted {
 			h.concurrencyHelper.DecrementAccountWaitCount(ctx, account.ID)
@@ -3636,7 +3644,7 @@ func (h *OpenAIGatewayHandler) acquireImageGenerationSlot(c *gin.Context, stream
 	}
 	imageConcurrency := h.cfg.Gateway.ImageConcurrency
 	wait := strings.TrimSpace(imageConcurrency.OverflowMode) == config.ImageConcurrencyOverflowModeWait
-	release, acquired := h.imageLimiter.Acquire(
+	release, err := h.imageLimiter.AcquireWithErr(
 		c.Request.Context(),
 		imageConcurrency.Enabled,
 		imageConcurrency.MaxConcurrentRequests,
@@ -3644,10 +3652,13 @@ func (h *OpenAIGatewayHandler) acquireImageGenerationSlot(c *gin.Context, stream
 		time.Duration(imageConcurrency.WaitTimeoutSeconds)*time.Second,
 		imageConcurrency.MaxWaitingRequests,
 	)
-	if acquired {
+	if err == nil {
 		return release, true
 	}
-	h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", gatewayConcurrencyLimitCode, "Image generation concurrency limit exceeded, please retry later", streamStarted)
+	if c != nil && c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled) {
+		err = context.Canceled
+	}
+	h.handleConcurrencyError(c, err, "image", streamStarted)
 	return nil, false
 }
 
@@ -3790,8 +3801,13 @@ func (h *OpenAIGatewayHandler) handleStreamingAwareError(c *gin.Context, status 
 // 空 code 不新增字段；已提交流只写一次协议终止。
 func (h *OpenAIGatewayHandler) handleStreamingAwareErrorWithCode(c *gin.Context, status int, errType, code, message string, streamStarted bool) {
 	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
-		service.MarkOpsStreamError(c, errType, message, status)
-		service.WriteOpenAICompactSSEFailureMessage(c, status, errType, message)
+		service.MarkOpsStreamErrorValue(c, service.OpsStreamError{
+			ErrType:        errType,
+			Code:           code,
+			Message:        message,
+			IntendedStatus: status,
+		})
+		service.WriteOpenAICompactSSEFailureMessageWithCode(c, status, errType, code, message)
 		return
 	}
 	if streamStarted {
@@ -3917,31 +3933,6 @@ func openAIForwardErrorAlreadyCommunicated(c *gin.Context, writerSizeBeforeForwa
 		}
 	}
 	return false
-}
-
-// appendSanitizedProxyLogFields appends credential-free proxy location fields
-// to structured failover/switching logs. Never logs proxy URLs, userinfo,
-// passwords, tokens, or API keys.
-func appendSanitizedProxyLogFields(fields []zap.Field, account *service.Account) []zap.Field {
-	if account == nil {
-		return fields
-	}
-	if account.Proxy != nil {
-		host := strings.TrimSpace(account.Proxy.Host)
-		if at := strings.LastIndex(host, "@"); at >= 0 {
-			host = strings.TrimSpace(host[at+1:])
-		}
-		return append(fields,
-			zap.Int64("proxy_id", account.Proxy.ID),
-			zap.String("proxy_name", account.Proxy.Name),
-			zap.String("proxy_host", host),
-			zap.Int("proxy_port", account.Proxy.Port),
-		)
-	}
-	if account.ProxyID != nil {
-		return append(fields, zap.Int64p("proxy_id", account.ProxyID))
-	}
-	return fields
 }
 
 func shouldLogOpenAIForwardFailureAsWarn(c *gin.Context, wroteFallback bool) bool {

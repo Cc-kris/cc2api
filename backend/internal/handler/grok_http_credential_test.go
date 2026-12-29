@@ -102,7 +102,8 @@ func TestGrokHTTPTextCredentialRouting(t *testing.T) {
 				route.handle(h, c)
 				require.Equal(t, scenario.ids, selected, recorder.Body.String())
 				if scenario.reason == "" {
-					require.False(t, c.Writer.Written())
+					require.Equal(t, statusClientClosedRequest, recorder.Code, recorder.Body.String())
+					require.Empty(t, recorder.Body.String())
 					_, logged := c.Get(service.OpsUpstreamErrorsKey)
 					require.False(t, logged)
 					return

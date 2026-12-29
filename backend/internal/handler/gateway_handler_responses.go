@@ -212,6 +212,16 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	var lastObservedAccount *service.Account
 	var lastObservedEndpoint string
 	continuingResponse := false
+	observedSettled := false
+	settleObservedAttempt := func() {
+		// A successful continuation settles through the success path only.
+		if observedSettled || !streamStarted || fs.LastObservedResult == nil || lastObservedAccount == nil {
+			return
+		}
+		observedSettled = true
+		sessionTracker.markServed(context.Background(), lastObservedAccount)
+		submitUsageFor(lastObservedAccount, fs.LastObservedResult, lastObservedEndpoint, fs.LastObservedForceCacheBilling)
+	}
 	finishExhausted := func(lastErr *service.UpstreamFailoverError) {
 		if !service.IsResponseCommitted(c) {
 			if continuingResponse {
@@ -221,27 +231,26 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				h.handleResponsesFailoverExhausted(c, lastErr, streamStarted)
 			}
 		}
-		// A successful continuation settles through the success path only.
-		if streamStarted && fs.LastObservedResult != nil && lastObservedAccount != nil {
-			sessionTracker.markServed(c.Request.Context(), lastObservedAccount)
-			submitUsageFor(lastObservedAccount, fs.LastObservedResult, lastObservedEndpoint, fs.LastObservedForceCacheBilling)
-		}
+		settleObservedAttempt()
 	}
 
 	for {
 		if clientDisconnectedBeforeCommit(c) {
+			settleObservedAttempt()
 			return
 		}
 		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, sessionHash, selectionModel, fs.FailedAccountIDs, "", int64(0))
 		if err != nil {
 			if clientDisconnectedBeforeCommit(c) {
 				reqLog.Info("gateway.responses.account_select_aborted_client_disconnected", zap.Error(err))
+				settleObservedAttempt()
 				return
 			}
 			if len(fs.FailedAccountIDs) == 0 {
 				markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				diagnosis := classifySelectionFailureError(err, classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, selectionModel, reqModel, platformForModelDiagnosis(apiKey, service.PlatformAnthropic)))
 				h.responsesErrorResponse(c, diagnosis.Status, diagnosis.ErrType, diagnosis.Message)
+				settleObservedAttempt()
 				return
 			}
 			action := fs.HandleSelectionExhausted(c.Request.Context())
@@ -250,12 +259,14 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				continue
 			case FailoverCanceled:
 				markGatewayClientCanceledStatus(c)
+				settleObservedAttempt()
 				return
 			default:
 				if fs.LastFailoverErr != nil {
 					finishExhausted(fs.LastFailoverErr)
 				} else {
 					h.responsesErrorResponse(c, http.StatusBadGateway, "server_error", "All available accounts exhausted")
+					settleObservedAttempt()
 				}
 				return
 			}
@@ -270,6 +281,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			if selection.WaitPlan == nil {
 				markOpsRoutingCapacityLimited(c)
 				h.responsesErrorResponse(c, http.StatusServiceUnavailable, "api_error", "No available accounts")
+				settleObservedAttempt()
 				return
 			}
 			accountReleaseFunc, err = h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(
@@ -283,6 +295,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			if err != nil {
 				reqLog.Warn("gateway.responses.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				h.handleConcurrencyError(c, err, "account", streamStarted)
+				settleObservedAttempt()
 				return
 			}
 		}
@@ -308,6 +321,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				if accountReleaseFunc != nil {
 					accountReleaseFunc()
 				}
+				settleObservedAttempt()
 				return
 			}
 			setActualUpstreamEndpoint(c, EndpointAntigravityGenerateContent)
@@ -342,7 +356,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				appendBillableUsageAttemptFromFailover(c, account, reqModel, failoverErr)
 				wroteDuringForward := c.Writer.Size() != writerSizeBeforeForward
 				if wroteDuringForward && !failoverErr.SafeToFailoverAfterWrite {
+					streamStarted = true
 					h.handleResponsesFailoverExhausted(c, failoverErr, true)
+					settleObservedAttempt()
 					return
 				}
 				if wroteDuringForward || streamCont.Active() {
@@ -372,11 +388,19 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 					return
 				case FailoverCanceled:
 					markGatewayClientCanceledStatus(c)
+					settleObservedAttempt()
 					return
 				}
 			}
 			if isGatewayClientCanceled(c, err) {
 				markGatewayClientCanceledStatus(c)
+				if result != nil {
+					sessionTracker.markServed(context.Background(), account)
+					stampForwardUsageAudit(c, result)
+					submitUsageFor(account, result, GetUpstreamEndpoint(c, account.Platform), false)
+				} else {
+					settleObservedAttempt()
+				}
 				return
 			}
 			upstreamErrorAlreadyCommunicated := gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
@@ -390,6 +414,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
 				zap.Error(err),
 			)
+			settleObservedAttempt()
 			return
 		}
 
@@ -402,7 +427,25 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 }
 
 // responsesErrorResponse writes an error in OpenAI Responses API format.
+// When SSE admission heartbeats were already flushed without a semantic response,
+// it emits a single protocol-valid response.failed SSE frame instead of bare JSON.
 func (h *GatewayHandler) responsesErrorResponse(c *gin.Context, status int, code, message string) {
+	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
+		return
+	}
+	if streamCont := service.StreamContinuationFromContext(c); streamCont != nil && streamCont.Active() {
+		streamCont.WriteResponsesExhaustedFailure(c, message)
+		return
+	}
+	if gatewayStreamHasOnlyHeartbeats(c) {
+		service.MarkOpsStreamError(c, code, message, status)
+		writeResponsesFailedSSE(c, code, "", message)
+		return
+	}
+	if c.Writer.Written() {
+		return
+	}
+	service.MarkResponseCommitted(c)
 	c.JSON(status, gin.H{
 		"error": gin.H{
 			"code":    code,
@@ -413,6 +456,9 @@ func (h *GatewayHandler) responsesErrorResponse(c *gin.Context, status int, code
 
 // handleResponsesFailoverExhausted writes a failover-exhausted error in Responses format.
 func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
+	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
+		return
+	}
 	statusCode := http.StatusBadGateway
 	if lastErr != nil && lastErr.StatusCode > 0 {
 		statusCode = lastErr.StatusCode
@@ -428,7 +474,23 @@ func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastEr
 		}
 		// A slot-wait heartbeat commits HTTP 200 before any upstream response.
 		// Emit a single protocol-valid response.failed frame when only heartbeats exist.
-		if c != nil && c.Writer != nil && gatewayStreamHasOnlyHeartbeats(c) {
+		if gatewayStreamHasOnlyHeartbeats(c) {
+			if lastErr != nil && lastErr.Reason == service.AntigravityCredentialRejectedReason && lastErr.ClientMessage != "" {
+				clientStatus := lastErr.ClientStatusCode
+				if clientStatus == 0 {
+					clientStatus = http.StatusBadGateway
+				}
+				service.SetOpsUpstreamError(c, clientStatus, lastErr.ClientMessage, "")
+				service.MarkOpsStreamError(c, "authentication_error", lastErr.ClientMessage, clientStatus)
+				writeResponsesFailedSSE(c, "authentication_error", "", lastErr.ClientMessage)
+				return
+			}
+			if lastErr != nil && service.IsOpenAISilentRefusalErrorBody(lastErr.ResponseBody) {
+				service.SetOpsUpstreamError(c, statusCode, service.OpenAISilentRefusalClientMessage(), "")
+				service.MarkOpsStreamError(c, "upstream_error", service.OpenAISilentRefusalClientMessage(), http.StatusBadGateway)
+				writeResponsesFailedSSE(c, "upstream_error", "", service.OpenAISilentRefusalClientMessage())
+				return
+			}
 			mappedStatus, errType, errMsg := h.mapUpstreamError(statusCode)
 			service.MarkOpsStreamError(c, errType, errMsg, mappedStatus)
 			writeResponsesFailedSSE(c, errType, "", errMsg)

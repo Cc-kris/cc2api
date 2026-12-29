@@ -206,10 +206,11 @@ func TestGrokVideoStatusAndContentWireRelayUsesPersistedOwner(t *testing.T) {
 	for _, endpoint := range []struct{ name, path string }{{"status", statusPath}, {"content", contentPath}} {
 		for _, tc := range []struct {
 			name, message string
+			wantStatus    int
 			canWait       bool
 		}{
-			{"queue full", "Too many pending requests", false},
-			{"wait canceled", "Concurrency limit exceeded for account", true},
+			{"queue full", "Too many pending requests", http.StatusTooManyRequests, false},
+			{"wait canceled", "context canceled", statusClientClosedRequest, true},
 		} {
 			t.Run(endpoint.name+"/"+tc.name, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
@@ -228,7 +229,7 @@ func TestGrokVideoStatusAndContentWireRelayUsesPersistedOwner(t *testing.T) {
 				router := newRouter(newHandler(cache), keyID, userID, groupID)
 				rec := httptest.NewRecorder()
 				router.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, endpoint.path, nil))
-				require.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
+				require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
 				require.Contains(t, gjson.Get(rec.Body.String(), "error.message").String(), tc.message)
 				require.Equal(t, []int64{ownerID}, cache.admissions)
 				if tc.canWait {

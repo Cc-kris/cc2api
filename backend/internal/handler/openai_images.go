@@ -353,6 +353,14 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				}
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
+					appendBillableUsageAttemptFromFailover(c, account, parsed.Model, failoverErr)
+					if isGatewayClientCanceled(c, err) {
+						if stopJSONKeepalive != nil {
+							stopJSONKeepalive()
+						}
+						markGatewayClientCanceledStatus(c)
+						return
+					}
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
 					if service.OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
 						reqLog.Warn("openai.images.upstream_failover_skipped_after_flush",
@@ -362,7 +370,6 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, true)
 						return
 					}
-					appendBillableUsageAttemptFromFailover(c, account, parsed.Model, failoverErr)
 					if retryLimit := sameAccountRetryLimit(c.Request.Context(), h.cfg, account, failoverErr); retryLimit > 0 {
 						if sameAccountRetryCount[account.ID] < retryLimit {
 							sameAccountRetryCount[account.ID]++
@@ -401,6 +408,13 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 					}, account)
 					reqLog.Warn("openai.images.upstream_failover_switching", failoverSwitchFields...)
 					continue
+				}
+				if isGatewayClientCanceled(c, err) {
+					if stopJSONKeepalive != nil {
+						stopJSONKeepalive()
+					}
+					markGatewayClientCanceledStatus(c)
+					return
 				}
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)

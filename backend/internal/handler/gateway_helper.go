@@ -16,27 +16,12 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const gatewayStreamHeartbeatBytesKey = "gateway_stream_heartbeat_bytes"
-
 func recordGatewayStreamHeartbeat(c *gin.Context, written int) {
-	if c == nil || written <= 0 {
-		return
-	}
-	total, _ := c.Get(gatewayStreamHeartbeatBytesKey)
-	bytesWritten, _ := total.(int)
-	c.Set(gatewayStreamHeartbeatBytesKey, bytesWritten+written)
+	service.RecordGatewayStreamHeartbeat(c, written)
 }
 
 func gatewayStreamHasOnlyHeartbeats(c *gin.Context) bool {
-	if c == nil || c.Writer == nil {
-		return false
-	}
-	value, ok := c.Get(gatewayStreamHeartbeatBytesKey)
-	if !ok {
-		return false
-	}
-	heartbeatBytes, _ := value.(int)
-	return heartbeatBytes > 0 && c.Writer.Size() == heartbeatBytes
+	return service.GatewayStreamHasOnlyHeartbeats(c)
 }
 
 // claudeCodeValidator is a singleton validator for Claude Code client detection
@@ -191,6 +176,12 @@ func wrapReleaseOnDone(ctx context.Context, releaseFunc func()) func() {
 	}
 }
 
+// TryIncrementWaitCount attempts to increment the user wait queue counter and
+// reports (allowed, counted, err). Callers must only decrement when counted is true.
+func (h *ConcurrencyHelper) TryIncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, bool, error) {
+	return h.concurrencyService.TryIncrementWaitCount(ctx, userID, maxWait)
+}
+
 // IncrementWaitCount increments the wait count for a user
 func (h *ConcurrencyHelper) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
 	return h.concurrencyService.IncrementWaitCount(ctx, userID, maxWait)
@@ -199,6 +190,12 @@ func (h *ConcurrencyHelper) IncrementWaitCount(ctx context.Context, userID int64
 // DecrementWaitCount decrements the wait count for a user
 func (h *ConcurrencyHelper) DecrementWaitCount(ctx context.Context, userID int64) {
 	h.concurrencyService.DecrementWaitCount(ctx, userID)
+}
+
+// TryIncrementAccountWaitCount attempts to increment the account wait queue counter
+// and reports (allowed, counted, err). Callers must only decrement when counted is true.
+func (h *ConcurrencyHelper) TryIncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, bool, error) {
+	return h.concurrencyService.TryIncrementAccountWaitCount(ctx, accountID, maxWait)
 }
 
 // IncrementAccountWaitCount increments the wait count for an account
@@ -270,14 +267,16 @@ func (h *ConcurrencyHelper) acquireUserSlotWithWaitTimeout(c *gin.Context, userI
 	if queueLimit < 1 {
 		queueLimit = 1
 	}
-	canWait, err := h.IncrementWaitCount(ctx, userID, queueLimit)
+	canWait, counted, err := h.TryIncrementWaitCount(ctx, userID, queueLimit)
 	if err != nil {
 		return nil, err
 	}
 	if !canWait {
 		return nil, &WaitQueueFullError{SlotType: "user"}
 	}
-	defer h.DecrementWaitCount(ctx, userID)
+	if counted {
+		defer h.DecrementWaitCount(ctx, userID)
+	}
 
 	// Need to wait - handle streaming ping if needed
 	releaseFunc, err = h.waitForSlotWithPingTimeout(c, "user", userID, maxConcurrency, timeout, isStream, streamStarted, false)

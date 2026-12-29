@@ -24,6 +24,10 @@ func concurrencyErrorResponse(err error, slotType string) (int, string, string, 
 		if concurrencyErr.SlotType != "" {
 			slotType = concurrencyErr.SlotType
 		}
+		if slotType == "image" {
+			return http.StatusTooManyRequests, "rate_limit_error", gatewayConcurrencyLimitCode,
+				"Image generation concurrency limit exceeded, please retry later"
+		}
 		return http.StatusTooManyRequests, "rate_limit_error", gatewayConcurrencyLimitCode,
 			fmt.Sprintf("Concurrency limit exceeded for %s, please retry later", slotType)
 	}

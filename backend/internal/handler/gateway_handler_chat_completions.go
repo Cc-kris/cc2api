@@ -2,7 +2,9 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -402,7 +404,21 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 }
 
 // chatCompletionsErrorResponse writes an error in OpenAI Chat Completions format.
+// When SSE admission heartbeats were already flushed without a semantic response,
+// it emits a single Chat SSE error frame instead of bare JSON.
 func (h *GatewayHandler) chatCompletionsErrorResponse(c *gin.Context, status int, errType, message string) {
+	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
+		return
+	}
+	if gatewayStreamHasOnlyHeartbeats(c) {
+		service.MarkOpsStreamError(c, errType, message, status)
+		writeChatCompletionsSSEError(c, errType, message)
+		return
+	}
+	if c.Writer.Written() {
+		return
+	}
+	service.MarkResponseCommitted(c)
 	c.JSON(status, gin.H{
 		"error": gin.H{
 			"type":    errType,
@@ -411,17 +427,65 @@ func (h *GatewayHandler) chatCompletionsErrorResponse(c *gin.Context, status int
 	})
 }
 
-// handleCCFailoverExhausted writes a failover-exhausted error in CC format.
-func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
-	if writeGrokMissingUsageChatError(c, lastErr, streamStarted) {
+func writeChatCompletionsSSEError(c *gin.Context, errType, message string) {
+	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
 		return
 	}
-	if streamStarted {
+	flusher, ok := c.Writer.(http.Flusher)
+	if !ok {
+		return
+	}
+	payload, err := json.Marshal(gin.H{
+		"error": gin.H{
+			"type":    errType,
+			"message": message,
+		},
+	})
+	if err != nil {
+		return
+	}
+	if _, writeErr := fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", payload); writeErr != nil {
+		_ = c.Error(writeErr)
+	}
+	flusher.Flush()
+	service.MarkResponseCommitted(c)
+}
+
+// handleCCFailoverExhausted writes a failover-exhausted error in CC format.
+func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
+	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
+		return
+	}
+	if writeGrokMissingUsageChatError(c, lastErr, streamStarted) {
 		return
 	}
 	statusCode := http.StatusBadGateway
 	if lastErr != nil && lastErr.StatusCode > 0 {
 		statusCode = lastErr.StatusCode
+	}
+	if streamStarted {
+		if gatewayStreamHasOnlyHeartbeats(c) {
+			if lastErr != nil && lastErr.Reason == service.AntigravityCredentialRejectedReason && lastErr.ClientMessage != "" {
+				clientStatus := lastErr.ClientStatusCode
+				if clientStatus == 0 {
+					clientStatus = http.StatusBadGateway
+				}
+				service.SetOpsUpstreamError(c, clientStatus, lastErr.ClientMessage, "")
+				service.MarkOpsStreamError(c, "authentication_error", lastErr.ClientMessage, clientStatus)
+				writeChatCompletionsSSEError(c, "authentication_error", lastErr.ClientMessage)
+				return
+			}
+			if lastErr != nil && service.IsOpenAISilentRefusalErrorBody(lastErr.ResponseBody) {
+				service.SetOpsUpstreamError(c, statusCode, service.OpenAISilentRefusalClientMessage(), "")
+				service.MarkOpsStreamError(c, "upstream_error", service.OpenAISilentRefusalClientMessage(), http.StatusBadGateway)
+				writeChatCompletionsSSEError(c, "upstream_error", service.OpenAISilentRefusalClientMessage())
+				return
+			}
+			mappedStatus, errType, errMsg := h.mapUpstreamError(statusCode)
+			service.MarkOpsStreamError(c, errType, errMsg, mappedStatus)
+			writeChatCompletionsSSEError(c, errType, errMsg)
+		}
+		return
 	}
 	if lastErr != nil && lastErr.Reason == service.AntigravityCredentialRejectedReason && lastErr.ClientMessage != "" {
 		clientStatus := lastErr.ClientStatusCode

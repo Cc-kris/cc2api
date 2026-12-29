@@ -1237,7 +1237,7 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, status int
 		IsBusinessLimited: false,
 		IsCountTokens:     isCountTokensRequest(c),
 
-		ErrorMessage: recoveredMsg,
+		ErrorMessage: service.SanitizeOpsErrorText(recoveredMsg),
 		ErrorBody:    "",
 
 		ErrorSource: "upstream_http",
@@ -1276,15 +1276,12 @@ func logOpsResponseError(c *gin.Context, ops *service.OpsService, status int, bo
 
 func logOpsResponseErrorParsed(c *gin.Context, ops *service.OpsService, status int, body []byte, parsed parsedOpsError) {
 	// Skip logging if a passthrough rule with skip_monitoring=true matched on the final failure.
-	if shouldSkipFinalOpsFailure(c) {
+	if shouldSkipFinalOpsFailure(c, parsed, status) {
 		return
 	}
 
-	// Skip logging if the error should be filtered based on settings
-	if shouldSkipOpsErrorLog(c.Request.Context(), ops, parsed.Message, string(body), c.Request.URL.Path) {
-		return
-	}
-	if shouldSkipOpsClientClosed(c, ops, status) {
+	// Skip logging if the error should be filtered based on settings (status/evidence-aware for 499).
+	if shouldSkipOpsErrorLogForRequest(c, ops, status, parsed.Message, string(body), c.Request.URL.Path) {
 		return
 	}
 
@@ -1333,6 +1330,7 @@ func logOpsResponseErrorParsed(c *gin.Context, ops *service.OpsService, status i
 	if diagnostics, ok := c.Get(opsRequestBodyDiagnosticsKey); ok {
 		errorBody = requestBodyDiagnosticsErrorBody(errorBody, diagnostics)
 	}
+	errorMessage := service.SanitizeOpsErrorText(parsed.Message)
 
 	entry := &service.OpsInsertErrorLogInput{
 		RequestID:       requestID,
@@ -1380,11 +1378,10 @@ func logOpsResponseErrorParsed(c *gin.Context, ops *service.OpsService, status i
 		IsBusinessLimited: isBusinessLimited,
 		IsCountTokens:     isCountTokensRequest(c),
 
-		ErrorMessage: parsed.Message,
-		// Keep the full captured error body (capture is already capped at 64KB) so the
-		// service layer can sanitize JSON before truncating for storage. Request body
-		// read failures attach internal diagnostics here without changing the client
-		// response shape.
+		ErrorMessage: errorMessage,
+		// Keep the sanitized captured error body (capture is already capped at 64KB) so the
+		// service layer can further bound JSON for storage. Request body read failures attach
+		// internal diagnostics here without changing the client response shape.
 		ErrorBody:   errorBody,
 		ErrorSource: errorSource,
 		ErrorOwner:  errorOwner,
@@ -1412,7 +1409,7 @@ func logOpsResponseErrorParsed(c *gin.Context, ops *service.OpsService, status i
 		}
 		if v, ok := c.Get(service.OpsUpstreamErrorMessageKey); ok {
 			if s, ok := v.(string); ok {
-				if msg := strings.TrimSpace(s); msg != "" {
+				if msg := strings.TrimSpace(service.SanitizeOpsErrorText(s)); msg != "" {
 					entry.UpstreamErrorMessage = &msg
 				}
 			}
@@ -1420,7 +1417,10 @@ func logOpsResponseErrorParsed(c *gin.Context, ops *service.OpsService, status i
 		if v, ok := c.Get(service.OpsUpstreamErrorDetailKey); ok {
 			if s, ok := v.(string); ok {
 				if detail := strings.TrimSpace(s); detail != "" {
-					entry.UpstreamErrorDetail = &detail
+					sanitizedDetail, _ := service.SanitizeOpsErrorBodyForQueue(detail)
+					if sanitizedDetail != "" {
+						entry.UpstreamErrorDetail = &sanitizedDetail
+					}
 				}
 			}
 		}
@@ -1467,17 +1467,21 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		return
 	}
 	if _, isWebSocketTurn := c.Get(service.OpsStreamTurnKey); !isWebSocketTurn && !streamErr.RequestScoped {
-		if shouldSkipFinalOpsFailure(c) {
-			return
+		if v, ok := c.Get(service.OpsSkipPassthroughKey); ok {
+			if skip, _ := v.(bool); skip {
+				return
+			}
 		}
-	}
-	if shouldSkipOpsErrorLog(c.Request.Context(), ops, streamErr.Message, streamErr.Message, c.Request.URL.Path) {
-		return
 	}
 	classifyStatus := streamErr.IntendedStatus
 	if classifyStatus <= 0 {
 		classifyStatus = wireStatus
 	}
+	hasStreamUpstreamEvidence := !streamErr.RequestScoped && (streamErr.UpstreamStatus > 0 || len(streamErr.UpstreamErrors) > 0 || hasOpsUpstreamErrorContext(c))
+	if shouldSkipOpsErrorLogCore(c.Request.Context(), ops, classifyStatus, hasStreamUpstreamEvidence, streamErr.Message, streamErr.Message, c.Request.URL.Path) {
+		return
+	}
+	sanitizedStreamMsg := service.SanitizeOpsErrorText(streamErr.Message)
 	normalizedType := normalizeOpsErrorType(streamErr.ErrType, streamErr.Code)
 	var phase, errorOwner, errorSource string
 	var isBusinessLimited bool
@@ -1495,7 +1499,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 	}
 	errorBody := ""
 	if streamErr.Code != "" {
-		if payload, err := json.Marshal(gin.H{"error": gin.H{"type": normalizedType, "code": streamErr.Code, "message": streamErr.Message}}); err == nil {
+		if payload, err := json.Marshal(gin.H{"error": gin.H{"type": normalizedType, "code": streamErr.Code, "message": sanitizedStreamMsg}}); err == nil {
 			errorBody = string(payload)
 		}
 	}
@@ -1538,7 +1542,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		StatusCode:        recordedStatus,
 		IsBusinessLimited: isBusinessLimited,
 		IsCountTokens:     isCountTokensRequest(c),
-		ErrorMessage:      streamErr.Message,
+		ErrorMessage:      sanitizedStreamMsg,
 		ErrorBody:         errorBody,
 		ErrorSource:       errorSource,
 		ErrorOwner:        errorOwner,
@@ -1550,10 +1554,14 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 			entry.UpstreamStatusCode = &streamErr.UpstreamStatus
 		}
 		if streamErr.UpstreamMessage != "" {
-			entry.UpstreamErrorMessage = &streamErr.UpstreamMessage
+			sanitizedUpMsg := service.SanitizeOpsErrorText(streamErr.UpstreamMessage)
+			entry.UpstreamErrorMessage = &sanitizedUpMsg
 		}
 		if streamErr.UpstreamDetail != "" {
-			entry.UpstreamErrorDetail = &streamErr.UpstreamDetail
+			sanitizedUpDetail, _ := service.SanitizeOpsErrorBodyForQueue(streamErr.UpstreamDetail)
+			if sanitizedUpDetail != "" {
+				entry.UpstreamErrorDetail = &sanitizedUpDetail
+			}
 		}
 		entry.UpstreamErrors = streamErr.UpstreamErrors
 		fillOpsAccountFromUpstreamEvents(entry, streamErr.UpstreamErrors)
@@ -1800,8 +1808,11 @@ func parseOpsSSEFailure(body []byte) (parsedOpsError, bool) {
 			if strings.HasPrefix(trimmedPayload, "{") || strings.HasPrefix(trimmedPayload, "[") {
 				parsed.Message = "upstream stream failed"
 			} else {
-				parsed.Message = truncateString(trimmedPayload, 1024)
+				sanitized, _ := service.SanitizeOpsNonJSONPayload(trimmedPayload, 1024)
+				parsed.Message = sanitized
 			}
+		} else if parsed.Message != "" {
+			parsed.Message = service.SanitizeOpsErrorText(parsed.Message)
 		}
 		if eventType == "response.failed" {
 			return parsed, true
@@ -1835,9 +1846,24 @@ func opsSSEErrorObject(event map[string]any) map[string]any {
 	return nil
 }
 
+func looksLikeOpsSSEBody(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] == '{' || trimmed[0] == '[' {
+		return false
+	}
+	return bytes.Contains(trimmed, []byte("data:")) || bytes.Contains(trimmed, []byte("event:"))
+}
+
 func sanitizeOpsSSEDataForPersistence(body []byte) string {
-	if len(body) == 0 || !bytes.Contains(body, []byte("data")) {
-		return string(body)
+	if len(body) == 0 {
+		return ""
+	}
+	if !looksLikeOpsSSEBody(body) {
+		sanitized, _ := service.SanitizeOpsErrorBodyForQueue(string(body))
+		return sanitized
 	}
 	normalized := bytes.ReplaceAll(body, []byte("\r\n"), []byte{'\n'})
 	normalized = bytes.ReplaceAll(normalized, []byte{'\r'}, []byte{'\n'})
@@ -1851,27 +1877,36 @@ func sanitizeOpsSSEDataForPersistence(body []byte) string {
 		_, payload := parseOpsSSEFrameEnvelope(frame)
 		trimmedPayload := bytes.TrimSpace(payload)
 		replacement := ""
-		if json.Valid(trimmedPayload) {
-			replacement, _ = service.SanitizeOpsErrorBodyForQueue(string(trimmedPayload))
-		} else if len(trimmedPayload) > 0 && (trimmedPayload[0] == '{' || trimmedPayload[0] == '[') {
-			// Captured terminal frames can be truncated at the queue bound. Never
-			// persist a JSON-looking fragment that could contain an unredacted key.
-			replacement = `{"payload_truncated":true}`
-		}
-		if replacement == "" {
-			out.Write(frame)
-			continue
+		hasDataReplacement := false
+		if len(trimmedPayload) > 0 {
+			hasDataReplacement = true
+			if json.Valid(trimmedPayload) {
+				replacement, _ = service.SanitizeOpsErrorBodyForQueue(string(trimmedPayload))
+			} else if trimmedPayload[0] == '{' || trimmedPayload[0] == '[' {
+				// Captured terminal frames can be truncated at the queue bound. Never
+				// persist a JSON-looking fragment that could contain an unredacted key.
+				replacement = `{"payload_truncated":true}`
+			} else {
+				sanitized, _ := service.SanitizeOpsNonJSONPayload(string(trimmedPayload), service.OpsErrorLogQueueBodyMaxBytes)
+				sanitized = strings.ReplaceAll(sanitized, "\r", " ")
+				sanitized = strings.ReplaceAll(sanitized, "\n", " ")
+				replacement = sanitized
+			}
 		}
 		wroteData := false
 		emittedLine := false
 		for _, line := range bytes.Split(frame, []byte{'\n'}) {
 			field, _, found := bytes.Cut(line, []byte{':'})
 			if found && bytes.Equal(bytes.TrimSpace(field), []byte("data")) {
-				if wroteData {
-					continue
+				if hasDataReplacement {
+					if wroteData {
+						continue
+					}
+					line = append([]byte("data: "), replacement...)
+					wroteData = true
 				}
-				line = append([]byte("data: "), replacement...)
-				wroteData = true
+			} else if !(found && bytes.Equal(bytes.TrimSpace(field), []byte("event"))) && len(bytes.TrimSpace(line)) > 0 {
+				line = []byte(service.SanitizeOpsErrorText(string(line)))
 			}
 			if emittedLine {
 				out.WriteByte('\n')
@@ -1935,7 +1970,7 @@ func inferStreamFailureStatus(_ *gin.Context, parsed parsedOpsError) int {
 	return http.StatusBadGateway
 }
 
-func shouldSkipFinalOpsFailure(c *gin.Context) bool {
+func shouldSkipFinalOpsFailure(c *gin.Context, parsed parsedOpsError, _ int) bool {
 	if c == nil {
 		return false
 	}
@@ -1944,12 +1979,42 @@ func shouldSkipFinalOpsFailure(c *gin.Context) bool {
 			return true
 		}
 	}
+	// Do not suppress local admission, routing, policy, or request-scoped failures
+	// based on an earlier historical upstream attempt.
+	if isOpsRoutingCapacityLimited(c) || service.HasOpsClientBusinessLimited(c) || service.IsOpsRequestScopedError(c) {
+		return false
+	}
+	if localErrType, localCode := service.OpsLocalErrorType(c); localErrType != "" || localCode != "" {
+		return false
+	}
+	msgLower := strings.ToLower(parsed.Message)
+	if parsed.Code == gatewayQueueFullCode ||
+		parsed.Code == gatewayConcurrencyLimitCode ||
+		isOpsLocalBusinessLimitError(parsed.Code, msgLower) ||
+		isOpsClientAuthError(parsed.Code, msgLower) ||
+		isOpsNoAvailableAccountMessage(parsed.Message) {
+		return false
+	}
+	var currentAccountID int64
+	if v, ok := c.Get(opsAccountIDKey); ok {
+		currentAccountID, _ = v.(int64)
+	}
 	if v, ok := c.Get(service.OpsUpstreamErrorsKey); ok {
 		if events, ok := v.([]*service.OpsUpstreamErrorEvent); ok {
 			for i := len(events) - 1; i >= 0; i-- {
-				if events[i] != nil {
-					return events[i].SkipMonitoring
+				if events[i] == nil {
+					continue
 				}
+				// Failover events only suppress the final failure when the final
+				// exhaustion handler explicitly matched a skip_monitoring rule
+				// (OpsSkipPassthroughKey).
+				if events[i].Kind == "failover" {
+					return false
+				}
+				if currentAccountID > 0 && events[i].AccountID > 0 && currentAccountID != events[i].AccountID {
+					return false
+				}
+				return events[i].SkipMonitoring
 			}
 		}
 	}
@@ -2367,6 +2432,18 @@ func strconvItoa(v int) string {
 // shouldSkipOpsErrorLog determines if an error should be skipped from logging based on settings.
 // Returns true for errors that should be filtered according to OpsAdvancedSettings.
 func shouldSkipOpsErrorLog(ctx context.Context, ops *service.OpsService, message, body, requestPath string) bool {
+	return shouldSkipOpsErrorLogCore(ctx, ops, 0, false, message, body, requestPath)
+}
+
+func shouldSkipOpsErrorLogForRequest(c *gin.Context, ops *service.OpsService, status int, message, body, requestPath string) bool {
+	var ctx context.Context
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	return shouldSkipOpsErrorLogCore(ctx, ops, status, hasOpsUpstreamErrorContext(c), message, body, requestPath)
+}
+
+func shouldSkipOpsErrorLogCore(ctx context.Context, ops *service.OpsService, status int, hasUpstreamEvidence bool, message, body, requestPath string) bool {
 	if ops == nil {
 		return false
 	}
@@ -2386,37 +2463,39 @@ func shouldSkipOpsErrorLog(ctx context.Context, ops *service.OpsService, message
 	msgLower := strings.ToLower(message)
 	bodyLower := strings.ToLower(body)
 
-	// Check if count_tokens errors should be ignored
+	// Check independent administrative filters first.
 	if settings.IgnoreCountTokensErrors && isTokenCountRequestPath(requestPath) {
 		return true
 	}
 
-	// Check if context canceled errors should be ignored (client disconnects)
-	if settings.IgnoreContextCanceled {
-		if strings.Contains(msgLower, opsErrContextCanceled) || strings.Contains(bodyLower, opsErrContextCanceled) {
-			return true
-		}
-	}
-
-	// Check if "no available accounts" errors should be ignored
 	if settings.IgnoreNoAvailableAccounts {
 		if strings.Contains(msgLower, opsErrNoAvailableAccounts) || strings.Contains(bodyLower, opsErrNoAvailableAccounts) {
 			return true
 		}
 	}
 
-	// Check if invalid/missing API key errors should be ignored (user misconfiguration)
 	if settings.IgnoreInvalidApiKeyErrors {
 		if strings.Contains(bodyLower, opsErrInvalidAPIKey) || strings.Contains(bodyLower, opsErrAPIKeyRequired) {
 			return true
 		}
 	}
 
-	// Check if insufficient balance errors should be ignored
 	if settings.IgnoreInsufficientBalanceErrors {
 		if strings.Contains(bodyLower, opsErrInsufficientBalance) || strings.Contains(bodyLower, opsErrInsufficientAccountBalance) ||
 			strings.Contains(bodyLower, opsErrInsufficientQuota) ||
 			strings.Contains(msgLower, opsErrInsufficientBalance) || strings.Contains(msgLower, opsErrInsufficientAccountBalance) {
+			return true
+		}
+	}
+
+	// Status- and evidence-aware client cancellation filter:
+	// 499s that already observed upstream errors MUST NOT be dropped even when
+	// their message/body contains "context canceled".
+	if settings.IgnoreContextCanceled {
+		if status == statusClientClosedRequest {
+			return !hasUpstreamEvidence
+		}
+		if strings.Contains(msgLower, opsErrContextCanceled) || strings.Contains(bodyLower, opsErrContextCanceled) {
 			return true
 		}
 	}

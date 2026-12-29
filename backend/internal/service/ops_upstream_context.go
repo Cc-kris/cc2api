@@ -57,6 +57,7 @@ const (
 	// 该生图尺寸档位/能力的账号，属于本地账号配置问题而非上游容量问题。
 	OpsClientBusinessLimitedReasonLocalModelConfiguration = "local_model_configuration"
 	ResponseCommittedKey                                  = "response_committed"
+	gatewayStreamHeartbeatBytesKey                        = "gateway_stream_heartbeat_bytes"
 
 	// OpsLocalErrorTypeKey / OpsLocalErrorCodeKey 记录网关以 Google 错误格式回写的错误类型与错误码：
 	// Google 错误体没有 type 字段，ops_error_logger 据此按与 Claude / OpenAI 格式错误相同的口径分类。
@@ -83,6 +84,31 @@ func IsResponseCommitted(c *gin.Context) bool {
 	}
 	b, _ := v.(bool)
 	return b
+}
+
+// RecordGatewayStreamHeartbeat tracks SSE admission heartbeat bytes written
+// before any semantic upstream output has been flushed to the client.
+func RecordGatewayStreamHeartbeat(c *gin.Context, written int) {
+	if c == nil || written <= 0 {
+		return
+	}
+	total, _ := c.Get(gatewayStreamHeartbeatBytesKey)
+	bytesWritten, _ := total.(int)
+	c.Set(gatewayStreamHeartbeatBytesKey, bytesWritten+written)
+}
+
+// GatewayStreamHasOnlyHeartbeats reports whether the response writer has only
+// flushed admission heartbeats and no semantic response or terminal frame yet.
+func GatewayStreamHasOnlyHeartbeats(c *gin.Context) bool {
+	if c == nil || c.Writer == nil || IsResponseCommitted(c) {
+		return false
+	}
+	value, ok := c.Get(gatewayStreamHeartbeatBytesKey)
+	if !ok {
+		return false
+	}
+	heartbeatBytes, _ := value.(int)
+	return heartbeatBytes > 0 && c.Writer.Size() == heartbeatBytes
 }
 
 func SetOpsLatencyMs(c *gin.Context, key string, value int64) {
@@ -274,7 +300,7 @@ func MarkOpsStreamErrorValue(c *gin.Context, streamErr OpsStreamError) {
 		}
 	}
 	if !streamErr.RequestScoped {
-		streamErr.SkipMonitoring = currentOpsFailureSkipMonitoring(c)
+		streamErr.SkipMonitoring = currentOpsFailureSkipMonitoring(c, streamErr)
 		snapshotOpsStreamErrorContext(c, &streamErr)
 		if status, ok := c.Get(OpsUpstreamStatusCodeKey); ok {
 			switch value := status.(type) {
@@ -356,19 +382,41 @@ func snapshotOpsStreamErrorContext(c *gin.Context, streamErr *OpsStreamError) {
 	}
 }
 
-func currentOpsFailureSkipMonitoring(c *gin.Context) bool {
+func currentOpsFailureSkipMonitoring(c *gin.Context, streamErr OpsStreamError) bool {
 	if c == nil {
 		return false
 	}
 	if skip, _ := c.Get(OpsSkipPassthroughKey); skip == true {
 		return true
 	}
+	// Only upstream in-band failures (CountTowardsSLA=true) may inherit
+	// SkipMonitoring from the corresponding upstream attempt; local admission /
+	// gateway stream errors must never be suppressed by an earlier skipped
+	// failover attempt.
+	if streamErr.RequestScoped || !streamErr.CountTowardsSLA {
+		return false
+	}
+	switch strings.TrimSpace(streamErr.Code) {
+	case "gateway_queue_full", "gateway_concurrency_limit":
+		return false
+	}
+	var currentAccountID int64
+	if value, ok := c.Get(OpsAccountIDKey); ok {
+		currentAccountID, _ = value.(int64)
+	}
 	if events, ok := c.Get(OpsUpstreamErrorsKey); ok {
 		if values, ok := events.([]*OpsUpstreamErrorEvent); ok {
 			for i := len(values) - 1; i >= 0; i-- {
-				if values[i] != nil {
-					return values[i].SkipMonitoring
+				if values[i] == nil {
+					continue
 				}
+				if values[i].Kind == "failover" {
+					return false
+				}
+				if currentAccountID > 0 && values[i].AccountID > 0 && currentAccountID != values[i].AccountID {
+					return false
+				}
+				return values[i].SkipMonitoring
 			}
 		}
 	}

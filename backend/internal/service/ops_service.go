@@ -278,7 +278,7 @@ func (s *OpsService) prepareErrorLogInput(ctx context.Context, entry *OpsInsertE
 		entry.ErrorType = "api_error"
 	}
 
-	entry.ErrorMessage = redactGeminiCredentialText(entry.ErrorMessage)
+	entry.ErrorMessage = SanitizeOpsErrorText(entry.ErrorMessage)
 
 	// Sanitize + truncate error_body to avoid storing sensitive data.
 	if strings.TrimSpace(entry.ErrorBody) != "" {
@@ -936,7 +936,7 @@ func sanitizeAndTrimJSONPayload(raw []byte, maxBytes int) (jsonString string, tr
 	}
 
 	decoded = redactSensitiveJSON(decoded)
-	credentialRedacted, err := json.Marshal(redactGeminiCredentialJSON(decoded, 0))
+	credentialRedacted, err := json.Marshal(redactOpsCredentialJSON(decoded, 0))
 	if err != nil {
 		return "", false, bytesLen
 	}
@@ -1241,11 +1241,11 @@ func redactOpsErrorLogDetailCredentials(detail *OpsErrorLogDetail) {
 	if detail == nil {
 		return
 	}
-	detail.Message = redactGeminiCredentialText(detail.Message)
-	detail.ErrorBody = redactGeminiCredentialText(detail.ErrorBody)
-	detail.UpstreamErrorMessage = redactGeminiCredentialText(detail.UpstreamErrorMessage)
-	detail.UpstreamErrorDetail = redactGeminiCredentialText(detail.UpstreamErrorDetail)
-	detail.UpstreamErrors = redactGeminiCredentialText(detail.UpstreamErrors)
+	detail.Message = SanitizeOpsErrorText(detail.Message)
+	detail.ErrorBody = SanitizeOpsErrorText(detail.ErrorBody)
+	detail.UpstreamErrorMessage = SanitizeOpsErrorText(detail.UpstreamErrorMessage)
+	detail.UpstreamErrorDetail = SanitizeOpsErrorText(detail.UpstreamErrorDetail)
+	detail.UpstreamErrors = SanitizeOpsErrorText(detail.UpstreamErrors)
 	redactOpsErrorLogDetailTextFields(reflect.ValueOf(detail).Elem())
 }
 
@@ -1286,11 +1286,8 @@ func sanitizeErrorBodyForStorage(raw string, maxBytes int) (sanitized string, tr
 		return out, trunc
 	}
 
-	// Non-JSON: best-effort truncate.
-	if maxBytes > 0 && len(raw) > maxBytes {
-		return truncateString(raw, maxBytes), true
-	}
-	return raw, false
+	// Non-JSON: redact secrets and replace unparseable/truncated payloads safely.
+	return SanitizeOpsNonJSONPayload(raw, maxBytes)
 }
 
 func opsUnifiedErrorResultFromDetail(detail *OpsErrorLogDetail) string {
