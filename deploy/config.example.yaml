@@ -382,6 +382,12 @@ gateway:
     store_disabled_force_new_conn: true
     # 是否启用 WSv2 generate=false 预热（默认 false）
     prewarm_generate_enabled: false
+    # 客户端首个 response.create 等待秒数（默认 30）
+    client_first_message_timeout_seconds: 30
+    # 入站 WS 轮次间空闲超时秒数（0 表示禁用，默认 300）
+    ingress_inter_turn_idle_timeout_seconds: 300
+    # 单个 API Key 允许同时保持的入站 WS 连接上限（0 表示不限制，默认 64）
+    max_ingress_connections_per_api_key: 64
     # 协议 feature 开关，v2 优先于 v1
     responses_websockets: false
     responses_websockets_v2: true

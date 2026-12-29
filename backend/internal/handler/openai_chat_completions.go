@@ -325,8 +325,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						h.handleChatUsageFailoverExhausted(c, failoverErr, true)
 						return
 					}
-					if failoverErr.ShouldReportAccountScheduleFailure() {
-						h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, false, nil, failoverErr)
+					if failoverErr.ShouldReportAccountScheduleFailure() && !service.ShouldSkipOpenAISchedulerFailureReport(failoverErr) {
+						h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleRoutingModel(forwardModel, nil), false, nil, failoverErr)
 					}
 					if grokCredentialStopsFailover(failoverErr) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
@@ -372,7 +372,22 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					reqLog.Warn("openai_chat_completions.upstream_failover_switching", failoverSwitchFields...)
 					continue
 				}
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
+				if isGatewayClientCanceled(c, err) {
+					markGatewayClientCanceledStatus(c)
+					return
+				}
+				if !service.ShouldSkipOpenAISchedulerFailureReport(err) {
+					h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, forwardModel, result), false, nil)
+				}
+				if streamCode, wroteStreamFallback, handled := h.handleOpenAIUpstreamStreamReadError(c, err, streamStarted); handled {
+					reqLog.Warn("openai_chat_completions.forward_failed",
+						zap.Int64("account_id", account.ID),
+						zap.String("error_code", streamCode),
+						zap.Bool("fallback_error_response_written", wroteStreamFallback),
+						zap.Error(err),
+					)
+					return
+				}
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
 				wroteFallback := false
 				if !upstreamErrorAlreadyCommunicated {
@@ -387,10 +402,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				return
 			}
 		}
-		if result != nil {
-			h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, true, result.FirstTokenMs)
-		} else {
-			h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, true, nil)
+		if err == nil && result != nil && result.SucceededForScheduling() {
+			h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleRoutingModel(forwardModel, result), true, result.FirstTokenMs)
 		}
 		userAgent := c.GetHeader("User-Agent")
 		clientIP := middleware2.SecurityClientIP(c)

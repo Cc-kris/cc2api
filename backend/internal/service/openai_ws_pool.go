@@ -233,6 +233,19 @@ func (l *openAIWSConnLease) ReadMessageWithContextTimeout(ctx context.Context, t
 	return conn.readMessageWithContextTimeout(ctx, timeout)
 }
 
+// ReadMessageWithContextTimeoutKeepOpenOnCancel behaves like
+// ReadMessageWithContextTimeout, except when the connection uses a resident
+// reader loop and parent ctx is canceled: it returns context.Canceled without
+// aborting the underlying upstream socket so callers can immediately run a
+// bounded WithoutCancel drain to recover final usage (V12-R54).
+func (l *openAIWSConnLease) ReadMessageWithContextTimeoutKeepOpenOnCancel(ctx context.Context, timeout time.Duration) ([]byte, error) {
+	conn, err := l.activeConn()
+	if err != nil {
+		return nil, err
+	}
+	return conn.readMessageWithContextTimeoutOptions(ctx, timeout, true)
+}
+
 func (l *openAIWSConnLease) PingWithTimeout(timeout time.Duration) error {
 	conn, err := l.activeConn()
 	if err != nil {
@@ -246,6 +259,16 @@ func (l *openAIWSConnLease) MarkBroken() {
 		return
 	}
 	l.pool.evictConn(l.accountID, l.conn.id)
+}
+
+// AbortAndMarkBroken immediately aborts the underlying upstream socket (without
+// waiting up to 5s on a polite close handshake) and evicts it from the pool.
+func (l *openAIWSConnLease) AbortAndMarkBroken() {
+	if l == nil || l.conn == nil {
+		return
+	}
+	l.conn.abort()
+	l.MarkBroken()
 }
 
 func (l *openAIWSConnLease) Release() {
@@ -625,6 +648,10 @@ func (c *openAIWSConn) readMessageWithTimeout(timeout time.Duration) ([]byte, er
 }
 
 func (c *openAIWSConn) readMessageWithContextTimeout(parent context.Context, timeout time.Duration) ([]byte, error) {
+	return c.readMessageWithContextTimeoutOptions(parent, timeout, false)
+}
+
+func (c *openAIWSConn) readMessageWithContextTimeoutOptions(parent context.Context, timeout time.Duration, keepOpenOnCancel bool) ([]byte, error) {
 	if c == nil {
 		return nil, errOpenAIWSConnClosed
 	}
@@ -641,14 +668,18 @@ func (c *openAIWSConn) readMessageWithContextTimeout(parent context.Context, tim
 		parent = context.Background()
 	}
 	if timeout <= 0 {
-		return c.readMessage(parent)
+		return c.readMessageOptions(parent, keepOpenOnCancel)
 	}
 	readCtx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	return c.readMessage(readCtx)
+	return c.readMessageOptions(readCtx, keepOpenOnCancel)
 }
 
 func (c *openAIWSConn) readMessage(readCtx context.Context) ([]byte, error) {
+	return c.readMessageOptions(readCtx, false)
+}
+
+func (c *openAIWSConn) readMessageOptions(readCtx context.Context, keepOpenOnCancel bool) ([]byte, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 	if c.ws == nil {
@@ -673,6 +704,12 @@ func (c *openAIWSConn) readMessage(readCtx context.Context) ([]byte, error) {
 		c.touch()
 		return payload, nil
 	case <-readCtx.Done():
+		if keepOpenOnCancel &&
+			errors.Is(readCtx.Err(), context.Canceled) &&
+			!errors.Is(context.Cause(readCtx), ErrOpenAIWSIngressLeaseLost) &&
+			!isOpenAIWSSessionPreempted(readCtx) {
+			return nil, readCtx.Err()
+		}
 		// 与库在 ctx 取消时切断连接的语义一致：读超时后消息边界已不可信，且对端多半
 		// 已不响应，直接切断而不做关闭握手。
 		c.abort()

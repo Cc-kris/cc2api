@@ -728,7 +728,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		// No explicit flush hop is required here.
 		eventBytes := buildOpenAIFastPolicyBlockedWSEvent(blocked)
 		if eventBytes != nil {
-			writeCtx, cancelWrite := context.WithTimeout(ctx, s.openAIWSWriteTimeout())
+			writeCtx, cancelWrite := newOpenAIWSDownstreamWriteContext(ctx, hooks, s.openAIWSWriteTimeout())
 			_ = clientConn.Write(writeCtx, coderws.MessageText, eventBytes)
 			cancelWrite()
 		}
@@ -826,10 +826,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			"relay_dial_failed account_id=%d status_code=%d err=%s",
 			account.ID,
 			statusCode,
-			truncateOpenAIWSLogValue(err.Error(), openAIWSLogValueMaxLen),
+			truncateOpenAIWSLogValue(SanitizeOpsErrorText(err.Error()), openAIWSLogValueMaxLen),
 		)
 		if errors.As(err, &dialErr) && dialErr != nil && account.Platform == PlatformOpenAI && IsOpenAITeamWorkspaceDeactivated(dialErr.StatusCode, dialErr.ResponseBody) {
-			s.handleOpenAIAccountUpstreamError(ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody)
+			s.handleOpenAIAccountUpstreamError(ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, canonicalOpenAIAccountSchedulingModel(account, requestModel))
 			return &UpstreamFailoverError{StatusCode: dialErr.StatusCode, ResponseHeaders: cloneHeader(dialErr.ResponseHeaders), ResponseBody: append([]byte(nil), dialErr.ResponseBody...)}
 		}
 		return s.mapOpenAIWSPassthroughDialError(err, statusCode, handshakeHeaders)
@@ -1023,7 +1023,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			if eventBytes == nil {
 				return
 			}
-			writeCtx, cancel := context.WithTimeout(ctx, s.openAIWSWriteTimeout())
+			writeCtx, cancel := newOpenAIWSDownstreamWriteContext(ctx, hooks, s.openAIWSWriteTimeout())
 			_ = clientConn.Write(writeCtx, coderws.MessageText, eventBytes)
 			cancel()
 		},
@@ -1088,6 +1088,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if hooks != nil && hooks.TurnStarted != nil && !turn.RequestStartedAt.IsZero() {
 					hooks.TurnStarted(turnNo, turn.RequestStartedAt)
 				}
+				turnModel := firstNonEmpty(turn.RequestModel, requestModel)
+				turnUpstreamModel := normalizeOpenAIModelForUpstream(account, account.GetMappedModel(turnModel))
+				if turnUpstreamModel == "" {
+					turnUpstreamModel = loadAtomicTrimmedString(&rateLimitModelSnapshot)
+				}
 				turnResult := &OpenAIForwardResult{
 					RequestID:        turn.RequestID,
 					RequestStartedAt: turn.RequestStartedAt,
@@ -1098,7 +1103,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 						CacheCreationInputTokens: turn.Usage.CacheCreationInputTokens,
 						CacheReadInputTokens:     turn.Usage.CacheReadInputTokens,
 					},
-					Model:                       turn.RequestModel,
+					Model:                       turnModel,
+					UpstreamModel:               turnUpstreamModel,
+					UpstreamTerminalEvent:       normalizeOpenAIWSTerminalEvent(turn.TerminalEventType),
 					UpstreamResponseServiceTier: normalizeObservedOpenAIServiceTier(turn.ResponseServiceTier),
 					ServiceTier:                 usageMeta.serviceTier.Load(),
 					ReasoningEffort:             usageMeta.reasoningEffort.Load(),
@@ -1172,6 +1179,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 						return nil
 					}
 				}
+				if eventType == "response.failed" {
+					canonicalModel := canonicalOpenAIAccountSchedulingModel(account, loadAtomicTrimmedString(&rateLimitModelSnapshot))
+					s.handleOpenAIWSTerminalTransientFailure(ctx, account, canonicalModel, handshakeHeaders, payload)
+				}
 				if eventType != "error" {
 					return nil
 				}
@@ -1218,6 +1229,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			u.CacheCreationInputTokens <= 0 && u.CacheReadInputTokens <= 0 {
 			return nil
 		}
+		unfinishedModel := firstNonEmpty(relayResult.RequestModel, requestModel)
+		unfinishedUpstream := normalizeOpenAIModelForUpstream(account, account.GetMappedModel(unfinishedModel))
+		if unfinishedUpstream == "" {
+			unfinishedUpstream = loadAtomicTrimmedString(&rateLimitModelSnapshot)
+		}
 		return &OpenAIForwardResult{
 			RequestID: relayResult.RequestID,
 			Usage: OpenAIUsage{
@@ -1227,7 +1243,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				CacheCreationInputTokens: u.CacheCreationInputTokens,
 				CacheReadInputTokens:     u.CacheReadInputTokens,
 			},
-			Model:                       relayResult.RequestModel,
+			Model:                       unfinishedModel,
+			UpstreamModel:               unfinishedUpstream,
+			UpstreamTerminalEvent:       normalizeOpenAIWSTerminalEvent(relayResult.TerminalEventType),
 			UpstreamResponseServiceTier: normalizeObservedOpenAIServiceTier(relayResult.ResponseServiceTier),
 			ServiceTier:                 usageMeta.serviceTier.Load(),
 			ReasoningEffort:             usageMeta.reasoningEffort.Load(),
@@ -1243,11 +1261,36 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	}
 
 	if cause := context.Cause(ctx); cause != nil {
+		if IsOpenAIWSSessionPreemptedError(cause) {
+			closedClientConn.Store(true)
+			if ownsClientReader {
+				clientReader.Wait()
+			}
+			if hasUnfinalizedTurn() && hooks != nil && hooks.AfterTurn != nil {
+				nextTurn := int(finalizedTurns.Load()) + 1
+				if hooks.TurnStarted != nil {
+					hooks.TurnStarted(nextTurn, time.Now().Add(-relayResult.Duration))
+				}
+				hooks.AfterTurn(nextTurn, buildUnfinishedTurnResult(), cause)
+				finalizedTurns.Store(int32(nextTurn))
+			}
+			return cause
+		}
 		status := coderws.StatusGoingAway
 		reason := "websocket request canceled"
-		if errors.Is(cause, ErrOpenAIWSIngressLeaseLost) {
+		leaseLost := errors.Is(cause, ErrOpenAIWSIngressLeaseLost)
+		terminalWritten := false
+		if leaseLost {
 			status = coderws.StatusTryAgainLater
 			reason = "websocket ingress capacity lease lost; please reconnect"
+			if hooks != nil && hooks.ClientLifecycleContext != nil && hasUnfinalizedTurn() {
+				failed := buildOpenAIResponseFailedData(relayResult.RequestID, firstNonEmpty(relayResult.RequestModel, requestModel), time.Now().Unix(), nil, reason)
+				writeCtx, cancelWrite := newOpenAIWSDownstreamWriteContext(ctx, hooks, s.openAIWSWriteTimeout())
+				if clientConn.Write(writeCtx, coderws.MessageText, failed) == nil {
+					terminalWritten = true
+				}
+				cancelWrite()
+			}
 		}
 		closedClientConn.Store(true)
 		_ = clientConn.Close(status, reason)
@@ -1255,7 +1298,17 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		if ownsClientReader {
 			clientReader.Wait()
 		}
-		closeErr := NewOpenAIWSClientCloseError(status, reason, cause)
+		var closeErr error
+		if leaseLost {
+			closeErr = newOpenAIWSIngressLeaseLostCloseError(cause, terminalWritten || !hasUnfinalizedTurn(), true)
+		} else {
+			closeErr = &OpenAIWSClientCloseError{
+				statusCode:   status,
+				reason:       reason,
+				err:          cause,
+				clientClosed: true,
+			}
+		}
 		if hasUnfinalizedTurn() && hooks != nil && hooks.AfterTurn != nil {
 			nextTurn := int(finalizedTurns.Load()) + 1
 			if hooks.TurnStarted != nil {
@@ -1277,6 +1330,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			CacheReadInputTokens:     relayResult.Usage.CacheReadInputTokens,
 		},
 		Model:                       relayResult.RequestModel,
+		UpstreamTerminalEvent:       normalizeOpenAIWSTerminalEvent(relayResult.TerminalEventType),
 		UpstreamResponseServiceTier: normalizeObservedOpenAIServiceTier(relayResult.ResponseServiceTier),
 		ServiceTier:                 usageMeta.serviceTier.Load(),
 		ReasoningEffort:             usageMeta.reasoningEffort.Load(),

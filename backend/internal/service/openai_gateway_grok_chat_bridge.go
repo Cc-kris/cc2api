@@ -716,7 +716,7 @@ func (s *OpenAIGatewayService) forwardGrokChatCompletionsViaResponses(
 		if s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
 			return nil, newGrokUpstreamFailoverError(account, resp.StatusCode, resp.Header, respBody)
 		}
-		return s.handleChatCompletionsErrorResponse(resp, c, account)
+		return s.handleChatCompletionsErrorResponse(resp, c, account, originalModel)
 	}
 
 	s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.Header, resp.StatusCode)

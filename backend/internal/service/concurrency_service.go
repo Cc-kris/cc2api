@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"os"
 	"strconv"
 	"sync"
@@ -58,6 +59,45 @@ type APIKeyConcurrencyCache interface {
 	TrackAPIKeySlot(ctx context.Context, apiKeyID int64, requestID string) error
 	ReleaseAPIKeySlot(ctx context.Context, apiKeyID int64, requestID string) error
 	GetAPIKeyConcurrencyBatch(ctx context.Context, apiKeyIDs []int64) (map[int64]int, error)
+}
+
+// WSIngressConcurrencyCache defines optional per-API-key WebSocket ingress
+// capacity lease operations (V12-R65).
+type WSIngressConcurrencyCache interface {
+	AcquireWSIngressSlot(ctx context.Context, apiKeyID int64, maxConns int, leaseID string, ttlSeconds int) (bool, error)
+	RefreshWSIngressSlot(ctx context.Context, apiKeyID int64, leaseID string, ttlSeconds int) (bool, error)
+	ReleaseWSIngressSlot(ctx context.Context, apiKeyID int64, leaseID string) error
+}
+
+// ErrWSIngressLeaseUnsupported is returned when WS ingress capacity leasing is
+// enabled (maxConns > 0) but the configured concurrency cache does not support
+// WS ingress lease operations (fail closed).
+var ErrWSIngressLeaseUnsupported = errors.New("websocket ingress lease cache unsupported")
+
+var (
+	wsIngressLeaseTTL           = 60 * time.Second
+	wsIngressLeaseRenewInterval = 20 * time.Second
+	wsIngressLeaseOpTimeout     = 2 * time.Second
+)
+
+// SetWSIngressLeaseTimingForTest overrides WS ingress lease timing parameters
+// for cross-package tests and returns a cleanup function restoring prior values.
+func SetWSIngressLeaseTimingForTest(ttl, renewInterval, opTimeout time.Duration) func() {
+	origTTL, origRenew, origOp := wsIngressLeaseTTL, wsIngressLeaseRenewInterval, wsIngressLeaseOpTimeout
+	if ttl > 0 {
+		wsIngressLeaseTTL = ttl
+	}
+	if renewInterval > 0 {
+		wsIngressLeaseRenewInterval = renewInterval
+	}
+	if opTimeout > 0 {
+		wsIngressLeaseOpTimeout = opTimeout
+	}
+	return func() {
+		wsIngressLeaseTTL = origTTL
+		wsIngressLeaseRenewInterval = origRenew
+		wsIngressLeaseOpTimeout = origOp
+	}
 }
 
 var (
@@ -245,6 +285,124 @@ func (s *ConcurrencyService) AcquireUserSlot(ctx context.Context, userID int64, 
 		Acquired:    false,
 		ReleaseFunc: nil,
 	}, nil
+}
+
+// AcquireWSIngressLease acquires a per-API-key WebSocket ingress capacity lease
+// in Redis (60s TTL, renewed every 20s with 2s op timeout). When maxConns <= 0,
+// the limit is disabled and returns (ctx, no-op, true, nil). When enabled and
+// Redis fails or does not support WS ingress leases, it fails closed with an
+// error. On lease renewal loss, the returned leaseCtx is canceled with
+// ErrOpenAIWSIngressLeaseLost while leaving the caller's parent ctx untouched.
+// The returned release function is idempotent and releases the lease exactly
+// once after joining the background renewal goroutine.
+func (s *ConcurrencyService) AcquireWSIngressLease(ctx context.Context, apiKeyID int64, maxConns int) (context.Context, func(), bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if maxConns <= 0 || apiKeyID <= 0 {
+		return ctx, func() {}, true, nil
+	}
+	if s == nil || s.cache == nil {
+		return nil, nil, false, ErrWSIngressLeaseUnsupported
+	}
+	cache, ok := s.cache.(WSIngressConcurrencyCache)
+	if !ok {
+		return nil, nil, false, ErrWSIngressLeaseUnsupported
+	}
+
+	ttlSeconds := int(wsIngressLeaseTTL / time.Second)
+	if ttlSeconds <= 0 {
+		ttlSeconds = 60
+	}
+	opTimeout := wsIngressLeaseOpTimeout
+	if opTimeout <= 0 {
+		opTimeout = 2 * time.Second
+	}
+	renewInterval := wsIngressLeaseRenewInterval
+	if renewInterval <= 0 {
+		renewInterval = 20 * time.Second
+	}
+
+	leaseID := generateRequestID()
+	acquireCtx, acquireCancel := context.WithTimeout(ctx, opTimeout)
+	acquired, err := cache.AcquireWSIngressSlot(acquireCtx, apiKeyID, maxConns, leaseID, ttlSeconds)
+	acquireCancel()
+	if err != nil {
+		// Ambiguous Redis errors (e.g. context.DeadlineExceeded or network reset
+		// after the Lua script executed on Redis) can leave leaseID committed.
+		// Perform a bounded best-effort compensating release with a detached
+		// context using the exact same leaseID while returning the original error.
+		compensateTimeout := opTimeout
+		if compensateTimeout > 2*time.Second {
+			compensateTimeout = 2 * time.Second
+		}
+		compensateCtx, compensateCancel := context.WithTimeout(context.WithoutCancel(ctx), compensateTimeout)
+		if relErr := cache.ReleaseWSIngressSlot(compensateCtx, apiKeyID, leaseID); relErr != nil {
+			logger.LegacyPrintf(
+				"service.concurrency",
+				"Warning: compensating release after ws ingress lease acquire error for api_key=%d (lease=%s) failed: %v",
+				apiKeyID, leaseID, relErr,
+			)
+		}
+		compensateCancel()
+		return nil, nil, false, err
+	}
+	if !acquired {
+		return nil, nil, false, nil
+	}
+
+	leaseCtx, cancelLease := context.WithCancelCause(ctx)
+	renewLoopCtx, cancelRenewLoop := context.WithCancel(context.Background())
+	renewDone := make(chan struct{})
+
+	go func() {
+		defer close(renewDone)
+		ticker := time.NewTicker(renewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewLoopCtx.Done():
+				return
+			case <-leaseCtx.Done():
+				return
+			case <-ticker.C:
+				refreshCtx, refreshCancel := context.WithTimeout(renewLoopCtx, opTimeout)
+				refreshed, refreshErr := cache.RefreshWSIngressSlot(refreshCtx, apiKeyID, leaseID, ttlSeconds)
+				refreshCancel()
+				if renewLoopCtx.Err() != nil {
+					return
+				}
+				if refreshErr != nil || !refreshed {
+					logger.LegacyPrintf(
+						"service.concurrency",
+						"Warning: ws ingress lease lost for api_key=%d (lease=%s, refreshed=%v, err=%v)",
+						apiKeyID, leaseID, refreshed, refreshErr,
+					)
+					cancelLease(ErrOpenAIWSIngressLeaseLost)
+					return
+				}
+			}
+		}
+	}()
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			cancelRenewLoop()
+			cancelLease(nil)
+			<-renewDone
+			relCtx, relCancel := context.WithTimeout(context.Background(), opTimeout)
+			defer relCancel()
+			if relErr := cache.ReleaseWSIngressSlot(relCtx, apiKeyID, leaseID); relErr != nil {
+				logger.LegacyPrintf(
+					"service.concurrency",
+					"Warning: failed to release ws ingress lease for api_key=%d (lease=%s): %v",
+					apiKeyID, leaseID, relErr,
+				)
+			}
+		})
+	}
+	return leaseCtx, release, true, nil
 }
 
 // TrackAPIKeySlot records one active request slot for an API key without

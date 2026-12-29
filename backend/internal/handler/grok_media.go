@@ -414,8 +414,8 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					h.finishGrokMediaFailover(c, failoverErr, c.Writer.Written())
 					return
 				}
-				if failoverErr.ShouldReportAccountScheduleFailure() {
-					h.gatewayService.ReportOpenAIAccountScheduleModelResult(account.ID, grokMediaScheduleModel(account, routingModel, nil), false, nil)
+				if failoverErr.ShouldReportAccountScheduleFailure() && !service.ShouldSkipOpenAISchedulerFailureReport(failoverErr) {
+					h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleRoutingModel(routingModel, nil), false, nil, failoverErr)
 				}
 				if c.Writer.Size() != writerSizeBeforeForward {
 					h.finishGrokMediaFailover(c, failoverErr, true)
@@ -466,7 +466,9 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				)
 				continue
 			}
-			h.gatewayService.ReportOpenAIAccountScheduleModelResult(account.ID, grokMediaScheduleModel(account, routingModel, nil), false, nil)
+			if !service.ShouldSkipOpenAISchedulerFailureReport(err) {
+				h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, grokMediaScheduleModel(account, routingModel, result), false, nil)
+			}
 			if !service.IsResponseCommitted(c) && c.Writer.Size() == writerSizeBeforeForward {
 				h.errorResponse(c, http.StatusBadGateway, "upstream_error", "Upstream request failed")
 			}
@@ -477,7 +479,9 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			return
 		}
 
-		h.gatewayService.ReportOpenAIAccountScheduleModelResult(account.ID, grokMediaScheduleModel(account, routingModel, result), true, nil)
+		if result != nil && result.SucceededForScheduling() {
+			h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleRoutingModel(routingModel, result), true, nil)
+		}
 		if endpoint.IsVideoCreationRequest() {
 			if err := h.gatewayService.BindGrokMediaVideoTask(
 				requestCtx, apiKey, subject.UserID, account.ID, result, requestModel,

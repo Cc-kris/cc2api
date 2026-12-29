@@ -113,6 +113,19 @@ func (r *OpenAIWSClientReader) Close() {
 	})
 }
 
+// ReadErr returns the terminal read error observed by the background client
+// reader (for example a peer WebSocket CloseError such as 1000 or 1001), or
+// nil if the reader has not observed an error yet.
+func (r *OpenAIWSClientReader) ReadErr() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	err := r.readErr
+	r.mu.Unlock()
+	return err
+}
+
 // Wait stops the reader and waits for its background goroutine to exit.
 // Callers must close the underlying connection before calling Wait so an
 // in-progress Conn.Read returns promptly.

@@ -193,6 +193,8 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	var usage *OpenAIUsage
 	var firstTokenMs *int
 	responseID := ""
+	clientDisconnect := false
+	upstreamTerminalEvent := ""
 	if reqStream {
 		maxLineSize := defaultMaxLineSize
 		if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
@@ -209,6 +211,8 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		usage = streamResult.usage
 		firstTokenMs = streamResult.firstTokenMs
 		responseID = strings.TrimSpace(streamResult.responseID)
+		clientDisconnect = streamResult.clientDisconnect
+		upstreamTerminalEvent = streamResult.upstreamTerminalEvent
 	} else {
 		nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
 		if err != nil {
@@ -233,6 +237,8 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		ReasoningEffort:       reasoningEffort,
 		Stream:                reqStream,
 		OpenAIWSMode:          false,
+		ClientDisconnect:      clientDisconnect,
+		UpstreamTerminalEvent: upstreamTerminalEvent,
 		ResponseHeaders:       resp.Header.Clone(),
 		Duration:              time.Since(startTime),
 		FirstTokenMs:          firstTokenMs,

@@ -306,7 +306,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 				Message:            upstreamMsg,
 				Detail:             upstreamDetail,
 			})
-			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
+			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, canonicalOpenAIAccountSchedulingModel(account, upstreamModel))
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
@@ -477,10 +477,15 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 
+	finishReason := ""
+	sawInvalidOrError := false
 	for scanner.Scan() {
 		line := scanner.Text()
 		payload, ok := extractOpenAISSEDataLine(line)
 		if !ok {
+			if isOpenAIChatSSEErrorEventLine(line) {
+				sawInvalidOrError = true
+			}
 			continue
 		}
 		payload = strings.TrimSpace(payload)
@@ -490,6 +495,9 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		if payload == "[DONE]" {
 			sawDone = true
 			break
+		}
+		if isOpenAIChatSSEErrorPayload(payload) {
+			sawInvalidOrError = true
 		}
 
 		if u := extractCCStreamUsage(payload); u != nil {
@@ -506,17 +514,27 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 			return &OpenAIForwardResult{
-				RequestID:       requestID,
-				Usage:           usage,
-				Model:           originalModel,
-				BillingModel:    billingModel,
-				UpstreamModel:   upstreamModel,
-				ReasoningEffort: reasoningEffort,
-				ServiceTier:     serviceTier,
-				Stream:          true,
-				Duration:        time.Since(startTime),
-				FirstTokenMs:    firstTokenMs,
+				RequestID:        requestID,
+				Usage:            usage,
+				Model:            originalModel,
+				BillingModel:     billingModel,
+				UpstreamModel:    upstreamModel,
+				ReasoningEffort:  reasoningEffort,
+				ServiceTier:      serviceTier,
+				Stream:           true,
+				ClientDisconnect: clientDisconnected,
+				Duration:         time.Since(startTime),
+				FirstTokenMs:     firstTokenMs,
 			}, fmt.Errorf("parse chat completions stream event: %w", err)
+		}
+		for _, choice := range chunk.Choices {
+			if choice.FinishReason != nil && strings.TrimSpace(*choice.FinishReason) != "" {
+				if valid, ok := isValidOpenAIChatCompletionFinishReason(*choice.FinishReason); ok {
+					finishReason = valid
+				} else {
+					sawInvalidOrError = true
+				}
+			}
 		}
 		if firstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) && chatChunkStartsResponsesOutput(&chunk) {
 			ms := int(time.Since(startTime).Milliseconds())
@@ -570,17 +588,31 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		)
 	}
 
+	terminalEvent := ""
+	if !sawInvalidOrError {
+		if sawDone {
+			terminalEvent = "[DONE]"
+		} else if finishReason != "" {
+			terminalEvent = finishReason
+		}
+	}
+	var reqCtxErr error
+	if c != nil && c.Request != nil {
+		reqCtxErr = c.Request.Context().Err()
+	}
 	return &OpenAIForwardResult{
-		RequestID:       requestID,
-		Usage:           usage,
-		Model:           originalModel,
-		BillingModel:    billingModel,
-		UpstreamModel:   upstreamModel,
-		ReasoningEffort: reasoningEffort,
-		ServiceTier:     serviceTier,
-		Stream:          true,
-		Duration:        time.Since(startTime),
-		FirstTokenMs:    firstTokenMs,
+		RequestID:             requestID,
+		Usage:                 usage,
+		Model:                 originalModel,
+		BillingModel:          billingModel,
+		UpstreamModel:         upstreamModel,
+		ReasoningEffort:       reasoningEffort,
+		ServiceTier:           serviceTier,
+		Stream:                true,
+		ClientDisconnect:      clientDisconnected || reqCtxErr != nil,
+		UpstreamTerminalEvent: terminalEvent,
+		Duration:              time.Since(startTime),
+		FirstTokenMs:          firstTokenMs,
 	}, nil
 }
 

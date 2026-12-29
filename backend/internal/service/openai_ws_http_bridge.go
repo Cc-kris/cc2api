@@ -2,6 +2,7 @@ package service
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -90,6 +93,103 @@ func (s *OpenAIGatewayService) shouldBridgeOpenAIWSHTTP(account *Account, payloa
 	return threshold > 0 && int64(payloadBytes) >= threshold
 }
 
+// isOpenAIWSFirstFrameHTTPBridgeSafe strictly checks whether an inbound first
+// WebSocket frame is a valid JSON object representing a fresh response.create
+// (without previous_response_id, without any duplicate top-level keys, and
+// with type omitted/null/blank or "response.create"). Non-create frames,
+// malformed JSON, duplicate top-level keys, or continuations must never be
+// misrouted onto the HTTP bridge (V12-R87).
+func isOpenAIWSFirstFrameHTTPBridgeSafe(payload []byte) bool {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return false
+	}
+	seenKeys := make(map[string]struct{})
+	for dec.More() {
+		keyTok, keyErr := dec.Token()
+		if keyErr != nil {
+			return false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return false
+		}
+		if _, dup := seenKeys[key]; dup {
+			return false
+		}
+		seenKeys[key] = struct{}{}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return false
+		}
+		rawTrimmed := bytes.TrimSpace(raw)
+		switch key {
+		case "type":
+			if bytes.Equal(rawTrimmed, []byte("null")) {
+				continue
+			}
+			var eventType string
+			if err := json.Unmarshal(rawTrimmed, &eventType); err != nil {
+				return false
+			}
+			eventType = strings.TrimSpace(eventType)
+			if eventType != "" && eventType != "response.create" {
+				return false
+			}
+		case "previous_response_id":
+			if bytes.Equal(rawTrimmed, []byte("null")) {
+				continue
+			}
+			var prevID string
+			if err := json.Unmarshal(rawTrimmed, &prevID); err != nil {
+				return false
+			}
+			if strings.TrimSpace(prevID) != "" {
+				return false
+			}
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	endDelim, ok := endTok.(json.Delim)
+	if !ok || endDelim != '}' {
+		return false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return false
+	}
+	return true
+}
+
+func (s *OpenAIGatewayService) shouldBridgeOpenAIWSHTTPFirstFrame(account *Account, rawPayload []byte, effectivePayloadBytes int) bool {
+	if account != nil && account.Platform == PlatformGrok {
+		return true
+	}
+	if !s.openAIWSHTTPBridgeEnabled() {
+		return false
+	}
+	threshold := s.openAIWSHTTPBridgeThresholdBytes()
+	size := len(rawPayload)
+	if effectivePayloadBytes > size {
+		size = effectivePayloadBytes
+	}
+	if threshold <= 0 || int64(size) < threshold {
+		return false
+	}
+	return isOpenAIWSFirstFrameHTTPBridgeSafe(rawPayload)
+}
+
 func prepareOpenAIWSHTTPBridgeBody(payload []byte) ([]byte, error) {
 	// Bridge framing only changes top-level keys. Keep tool history and other
 	// JSON values raw so nested numbers do not pass through float64.
@@ -133,11 +233,19 @@ func (c *openAIWSToolCallReplayCollector) AddEvent(eventType string, message []b
 }
 
 func (c *openAIWSToolCallReplayCollector) Items() []json.RawMessage {
-	return cloneOpenAIWSRawMessages(c.items)
+	if len(c.items) == 0 {
+		return nil
+	}
+	// Copy the slice header while sharing immutable item bodies (V12-R55).
+	return append([]json.RawMessage(nil), c.items...)
 }
 
 func (c *openAIWSToolCallReplayCollector) AllItems() []json.RawMessage {
-	return cloneOpenAIWSRawMessages(c.allItems)
+	if len(c.allItems) == 0 {
+		return nil
+	}
+	// Copy the slice header while sharing immutable item bodies (V12-R55).
+	return append([]json.RawMessage(nil), c.allItems...)
 }
 
 func (c *openAIWSToolCallReplayCollector) addAllItem(item gjson.Result) {
@@ -279,6 +387,40 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	turn int,
 	writeClientMessage func([]byte) error,
 ) (*OpenAIForwardResult, error) {
+	return s.proxyOpenAIWSHTTPBridgeTurnWithFailover(
+		ctx,
+		c,
+		account,
+		token,
+		payload,
+		payloadBytes,
+		originalModel,
+		imageBillingModel,
+		imageSizeTier,
+		imageInputSize,
+		grokCacheIdentity,
+		turn,
+		turn == 1,
+		writeClientMessage,
+	)
+}
+
+func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFailover(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	token string,
+	payload []byte,
+	payloadBytes int,
+	originalModel string,
+	imageBillingModel string,
+	imageSizeTier string,
+	imageInputSize string,
+	grokCacheIdentity string,
+	turn int,
+	canFailoverPreOutput bool,
+	writeClientMessage func([]byte) error,
+) (*OpenAIForwardResult, error) {
 	if s == nil {
 		return nil, errors.New("service is nil")
 	}
@@ -412,16 +554,41 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	}
 
 	turnStart := time.Now()
+	if IsOpenAIWSSessionPreempted(ctx, nil) {
+		return nil, context.Cause(ctx)
+	}
+	if IsOpenAIWSIngressLeaseLost(ctx, nil) {
+		return nil, newOpenAIWSIngressLeaseLostCloseError(context.Cause(ctx), false, false)
+	}
 	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
-		if turn == 1 {
+		if IsOpenAIWSSessionPreempted(ctx, err) {
+			if cause := context.Cause(ctx); cause != nil {
+				return nil, cause
+			}
+			return nil, err
+		}
+		if IsOpenAIWSIngressLeaseLost(ctx, err) {
+			cause := context.Cause(ctx)
+			if cause == nil {
+				cause = err
+			}
+			return nil, newOpenAIWSIngressLeaseLostCloseError(cause, false, false)
+		}
+		if canFailoverPreOutput {
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
 		}
 		safeErr := sanitizeUpstreamErrorMessage(err.Error())
 		_ = writeClientMessage(buildOpenAIWSHTTPBridgeErrorEvent(http.StatusBadGateway, "Upstream request failed"))
 		return nil, fmt.Errorf("upstream http bridge request failed: %s", safeErr)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	var closeBodyOnce sync.Once
+	closeRespBody := func() {
+		closeBodyOnce.Do(func() {
+			_ = resp.Body.Close()
+		})
+	}
+	defer closeRespBody()
 
 	if resp.StatusCode >= 400 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, openAIWSHTTPBridgeErrorBodyLimitBytes))
@@ -437,7 +604,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if account.Platform == PlatformGrok {
 			shouldFailover = s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody)
 			s.handleGrokAccountUpstreamError(grokStateCtx, account, resp.StatusCode, resp.Header, respBody)
-			if turn == 1 && shouldFailover {
+			if canFailoverPreOutput && shouldFailover {
 				return nil, &UpstreamFailoverError{
 					StatusCode:      resp.StatusCode,
 					ResponseHeaders: cloneHeader(resp.Header),
@@ -460,7 +627,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 					ClientMessage:   upstreamMsg,
 				}
 			}
-		} else if turn == 1 && shouldFailover {
+		} else if canFailoverPreOutput && shouldFailover {
+			canonicalModel := canonicalOpenAIAccountSchedulingModel(account, originalModel)
+			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, canonicalModel)
 			return nil, &UpstreamFailoverError{
 				StatusCode:      resp.StatusCode,
 				ResponseHeaders: cloneHeader(resp.Header),
@@ -496,7 +665,90 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	upstreamTerminalEvent := ""
 	sawDone := false
 	wroteDownstream := false
-	clientDisconnected := false
+	var (
+		drainMu            sync.Mutex
+		clientDisconnected atomic.Bool
+		disconnectCause    error
+		controlAbortCause  error
+		drainTimer         *time.Timer
+		drainDone          chan struct{}
+	)
+	setControlAbort := func(cause error) {
+		drainMu.Lock()
+		if controlAbortCause == nil {
+			controlAbortCause = cause
+		}
+		if drainTimer != nil {
+			if drainTimer.Stop() {
+				drainDone = nil
+			}
+			drainTimer = nil
+		}
+		drainMu.Unlock()
+	}
+	getControlAbort := func() error {
+		drainMu.Lock()
+		cause := controlAbortCause
+		drainMu.Unlock()
+		return cause
+	}
+	armCancelDrain := func(cause error) {
+		drainMu.Lock()
+		if controlAbortCause != nil {
+			drainMu.Unlock()
+			return
+		}
+		clientDisconnected.Store(true)
+		if disconnectCause == nil && cause != nil {
+			disconnectCause = cause
+		}
+		if drainTimer == nil && drainDone == nil {
+			drainTimeout := openAIWSCancelDrainTimeout
+			if drainTimeout <= 0 {
+				drainMu.Unlock()
+				cancelRead(context.Canceled)
+				closeRespBody()
+				return
+			}
+			done := make(chan struct{})
+			drainDone = done
+			drainTimer = time.AfterFunc(drainTimeout, func() {
+				defer close(done)
+				cancelRead(context.Canceled)
+				closeRespBody()
+			})
+		}
+		drainMu.Unlock()
+	}
+	stopDrainTimer := func() {
+		drainMu.Lock()
+		timer := drainTimer
+		done := drainDone
+		drainTimer = nil
+		drainDone = nil
+		drainMu.Unlock()
+		if timer != nil && timer.Stop() {
+			return
+		}
+		if done != nil {
+			<-done
+		}
+	}
+	getDisconnectErr := func() error {
+		drainMu.Lock()
+		cause := disconnectCause
+		drainMu.Unlock()
+		if cause != nil {
+			return cause
+		}
+		if ctx != nil && ctx.Err() != nil {
+			if cCause := context.Cause(ctx); cCause != nil {
+				return cCause
+			}
+			return ctx.Err()
+		}
+		return io.EOF
+	}
 	var pendingPrelude [][]byte
 	preludeBytes := 0
 	const grokPreludeLimit = 64 << 10
@@ -505,14 +757,15 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		toolRestorer = apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
 	}
 	mappedModel := ""
-	needModelReplace := false
-	var mappedModelBytes []byte
-	if originalModel != "" {
+	if bodyModel := strings.TrimSpace(gjson.GetBytes(body, "model").String()); bodyModel != "" && bodyModel != originalModel {
+		mappedModel = bodyModel
+	} else if originalModel != "" {
 		mappedModel = normalizeOpenAIModelForUpstream(account, account.GetMappedModel(originalModel))
-		needModelReplace = mappedModel != "" && mappedModel != originalModel
-		if needModelReplace {
-			mappedModelBytes = []byte(mappedModel)
-		}
+	}
+	needModelReplace := mappedModel != "" && originalModel != "" && mappedModel != originalModel
+	var mappedModelBytes []byte
+	if needModelReplace {
+		mappedModelBytes = []byte(mappedModel)
 	}
 
 	resultWithUsage := func() *OpenAIForwardResult {
@@ -530,6 +783,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			ResponseHeaders:       cloneHeader(resp.Header),
 			Duration:              time.Since(turnStart),
 			FirstTokenMs:          firstTokenMs,
+			ClientDisconnect:      clientDisconnected.Load(),
 		}
 		if replayInput := replayCollector.Items(); len(replayInput) > 0 {
 			result.wsReplayInput = replayInput
@@ -544,6 +798,50 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		return result
 	}
+
+	// Observe the original control context independently of the detached HTTP
+	// request context throughout the SSE read loop (V12-R38/R54/R102):
+	// - lease loss / preemption -> immediate upstream read cancellation
+	// - deadline exceeded -> immediate abort (never benign client cancellation)
+	// - plain client cancellation -> single bounded drain timer (1200ms)
+	readFinished := make(chan struct{})
+	observerDone := make(chan struct{})
+	go func() {
+		defer close(observerDone)
+		if ctx == nil {
+			return
+		}
+		select {
+		case <-readFinished:
+			return
+		case <-ctx.Done():
+			cause := context.Cause(ctx)
+			if errors.Is(cause, ErrOpenAIWSIngressLeaseLost) || IsOpenAIWSSessionPreemptedError(cause) {
+				setControlAbort(cause)
+				cancelRead(cause)
+				closeRespBody()
+				return
+			}
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(cause, context.DeadlineExceeded) {
+				if cause == nil {
+					cause = context.DeadlineExceeded
+				}
+				setControlAbort(cause)
+				cancelRead(cause)
+				closeRespBody()
+				return
+			}
+			if cause == nil {
+				cause = context.Canceled
+			}
+			armCancelDrain(cause)
+		}
+	}()
+	defer func() {
+		close(readFinished)
+		<-observerDone
+		stopDrainTimer()
+	}()
 
 	// Grok bridge reads are bounded per read, so a silent upstream cannot pin
 	// the request or hold the body open past the idle deadline (V06-AC63).
@@ -656,7 +954,13 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				canonicalModel := canonicalOpenAIAccountSchedulingModel(account, originalModel)
 				s.handleOpenAIAccountUpstreamError(ctx, account, accountStatus, resp.Header, upstreamMessage, canonicalModel)
 			}
-			if turn == 1 && !wroteDownstream && shouldFailover {
+			if clientDisconnected.Load() {
+				// Cancellation drain has strict precedence over failover/retry
+				// and downstream writes (V12-R54/R73).
+				upstreamTerminalEvent = "error"
+				return resultWithUsage(), wrapOpenAIWSIngressTurnError("client_disconnected", getDisconnectErr(), wroteDownstream)
+			}
+			if canFailoverPreOutput && !wroteDownstream && shouldFailover && getControlAbort() == nil && (ctx == nil || ctx.Err() == nil) {
 				return nil, &UpstreamFailoverError{
 					StatusCode:      statusCode,
 					ResponseHeaders: cloneHeader(resp.Header),
@@ -683,19 +987,19 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				break
 			}
 			replayCollector.AddEvent(gjson.GetBytes(message, "type").String(), message)
-			if clientDisconnected {
+			if clientDisconnected.Load() || getControlAbort() != nil {
 				continue
 			}
 			if err := writeClientMessage(message); err != nil {
 				if isOpenAIWSClientDisconnectError(err) {
-					clientDisconnected = true
+					armCancelDrain(err)
 					closeStatus, closeReason := summarizeOpenAIWSReadCloseError(err)
 					logOpenAIWSModeInfo(
 						"ingress_ws_http_bridge_client_disconnected_drain account_id=%d turn=%d close_status=%s close_reason=%s",
 						account.ID,
 						turn,
 						closeStatus,
-						truncateOpenAIWSLogValue(closeReason, openAIWSHeaderValueMaxLen),
+						truncateOpenAIWSLogValue(SanitizeOpsErrorText(closeReason), openAIWSHeaderValueMaxLen),
 					)
 				} else {
 					return nil, wrapOpenAIWSIngressTurnError(
@@ -710,11 +1014,21 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 
 		if upstreamEventErr != nil {
-			if !clientDisconnected {
+			if clientDisconnected.Load() {
+				upstreamTerminalEvent = "error"
+				return resultWithUsage(), wrapOpenAIWSIngressTurnError("client_disconnected", getDisconnectErr(), wroteDownstream)
+			}
+			if getControlAbort() == nil {
 				if err := writeClientMessage(buildOpenAIWSHTTPBridgeFailedEvent(responseID, originalModel, createdAtStamper.Value(), bareErrorPayload, bareErrorMessage)); err != nil {
+					if isOpenAIWSClientDisconnectError(err) {
+						armCancelDrain(err)
+						upstreamTerminalEvent = "error"
+						return resultWithUsage(), wrapOpenAIWSIngressTurnError("client_disconnected", getDisconnectErr(), wroteDownstream)
+					}
 					return nil, wrapOpenAIWSIngressTurnError("write_client", fmt.Errorf("write client websocket failed event: %w", err), wroteDownstream)
 				}
 			}
+			upstreamTerminalEvent = "response.failed"
 			return resultWithUsage(), upstreamEventErr
 		}
 		if isOpenAIWSTerminalEvent(eventType) {
@@ -724,12 +1038,17 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 					setOpenAIWSHTTPBridgeToolState(c, bridgeToolState)
 				}
 			}
-			upstreamTerminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, account, canonicalOpenAIAccountSchedulingModel(account, originalModel), resp.Header, upstreamMessage)
+			terminalScheduleModel := mappedModel
+			if terminalScheduleModel == "" {
+				terminalScheduleModel = canonicalOpenAIAccountSchedulingModel(account, originalModel)
+			}
+			upstreamTerminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, account, terminalScheduleModel, resp.Header, upstreamMessage)
 			terminalEventCount++
 			firstTokenMsValue := -1
 			if firstTokenMs != nil {
 				firstTokenMsValue = *firstTokenMs
 			}
+			disconnected := clientDisconnected.Load()
 			logOpenAIWSModeInfo(
 				"ingress_ws_http_bridge_turn_completed account_id=%d turn=%d response_id=%s payload_bytes=%d duration_ms=%d events=%d token_events=%d terminal_events=%d first_event=%s last_event=%s first_token_ms=%d client_disconnected=%v",
 				account.ID,
@@ -743,20 +1062,55 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				truncateOpenAIWSLogValue(firstEventType, openAIWSLogValueMaxLen),
 				truncateOpenAIWSLogValue(lastEventType, openAIWSLogValueMaxLen),
 				firstTokenMsValue,
-				clientDisconnected,
+				disconnected,
 			)
+			if disconnected {
+				return resultWithUsage(), wrapOpenAIWSIngressTurnError("client_disconnected", getDisconnectErr(), wroteDownstream)
+			}
 			return resultWithUsage(), nil
 		}
+	}
+	if abortCause := getControlAbort(); abortCause != nil {
+		if IsOpenAIWSSessionPreemptedError(abortCause) {
+			return resultWithUsage(), abortCause
+		}
+		if errors.Is(abortCause, ErrOpenAIWSIngressLeaseLost) {
+			terminalWritten := false
+			if wroteDownstream && !clientDisconnected.Load() {
+				failed := buildOpenAIResponseFailedData(responseID, originalModel, turnStart.Unix(), nil, "websocket ingress capacity lease lost; please reconnect")
+				if writeClientMessage(failed) == nil {
+					terminalWritten = true
+				}
+			}
+			upstreamTerminalEvent = "response.failed"
+			return resultWithUsage(), newOpenAIWSIngressLeaseLostCloseError(abortCause, terminalWritten, false)
+		}
+		return resultWithUsage(), wrapOpenAIWSIngressTurnError("read_upstream", abortCause, wroteDownstream)
+	}
+	if IsOpenAIWSSessionPreempted(ctx, nil) {
+		return resultWithUsage(), context.Cause(ctx)
+	}
+	if IsOpenAIWSIngressLeaseLost(ctx, nil) {
+		cause := context.Cause(ctx)
+		terminalWritten := false
+		if wroteDownstream && !clientDisconnected.Load() {
+			failed := buildOpenAIResponseFailedData(responseID, originalModel, turnStart.Unix(), nil, "websocket ingress capacity lease lost; please reconnect")
+			if writeClientMessage(failed) == nil {
+				terminalWritten = true
+			}
+		}
+		upstreamTerminalEvent = "response.failed"
+		return resultWithUsage(), newOpenAIWSIngressLeaseLostCloseError(cause, terminalWritten, false)
+	}
+	if clientDisconnected.Load() {
+		return resultWithUsage(), wrapOpenAIWSIngressTurnError("client_disconnected", getDisconnectErr(), wroteDownstream)
 	}
 	if err := scanner.Err(); err != nil {
 		if isGrok && errors.Is(err, errGrokBridgeIdleTimeout) {
 			if clientErr := ctx.Err(); clientErr != nil {
 				return resultWithUsage(), clientErr
 			}
-			if clientDisconnected {
-				return resultWithUsage(), err
-			}
-			if turn == 1 && !wroteDownstream {
+			if canFailoverPreOutput && !wroteDownstream {
 				if failure := s.grokPreOutputIdleFailover(c, account, resp.Header.Get("x-request-id"), s.grokWSHTTPBridgeReadInterval(), false); failure != nil {
 					return nil, wrapOpenAIWSIngressTurnError("read_upstream", failure, false)
 				}
@@ -764,7 +1118,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			return resultWithUsage(), wrapOpenAIWSIngressTurnError("read_upstream", err, wroteDownstream)
 		}
 		streamErr := fmt.Errorf("read upstream http bridge stream: %w", err)
-		if turn == 1 && !wroteDownstream {
+		if canFailoverPreOutput && !wroteDownstream {
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, streamErr, true)
 		}
 		return resultWithUsage(), streamErr
@@ -773,7 +1127,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	if sawDone {
 		terminalErr = errors.New("upstream http bridge stream sent [DONE] before terminal event")
 	}
-	if turn == 1 && !wroteDownstream {
+	if canFailoverPreOutput && !wroteDownstream {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, terminalErr, true)
 	}
 	return resultWithUsage(), terminalErr

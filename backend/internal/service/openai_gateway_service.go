@@ -386,6 +386,7 @@ type OpenAIForwardResult struct {
 	ReasoningEffort        *string
 	Stream                 bool
 	OpenAIWSMode           bool
+	ClientDisconnect       bool
 	UpstreamTerminalEvent  string
 	UpstreamBillingPayload []byte
 	ResponseHeaders        http.Header
@@ -419,18 +420,53 @@ type OpenAIForwardResult struct {
 	wsReplayInputExists bool
 }
 
-// SucceededForScheduling reports whether the forward attempt completed without
-// an upstream terminal failure event so model-scoped transient failure streaks
-// are only cleared on genuine success.
+// SucceededForScheduling reports whether the forward attempt reached a genuine
+// validated completion so model-scoped transient failure streaks are only
+// cleared on true success (V12-R107).
+//
+// - nil result or ClientDisconnect always returns false.
+// - Streamed attempts (Stream || OpenAIWSMode) use positive completion semantics:
+//   only validated completion terminals (response.completed, response.done,
+//   [DONE], valid non-error Chat finish_reason, Anthropic message_stop, or
+//   image *.completed) return true; empty/unknown/failed/incomplete/cancelled
+//   terminals return false.
+// - Non-streaming genuine HTTP 2xx completions (with !ClientDisconnect) return
+//   true unless an explicit non-success terminal event was recorded.
 func (r *OpenAIForwardResult) SucceededForScheduling() bool {
-	if r == nil {
+	if r == nil || r.ClientDisconnect {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(r.UpstreamTerminalEvent)) {
-	case "response.failed", "error":
-		return false
-	default:
+	terminal := strings.ToLower(strings.TrimSpace(r.UpstreamTerminalEvent))
+	if r.Stream || r.OpenAIWSMode {
+		return isOpenAISchedulerSuccessTerminalEvent(terminal)
+	}
+	if terminal == "" {
 		return true
+	}
+	return isOpenAISchedulerSuccessTerminalEvent(terminal)
+}
+
+func isOpenAISchedulerSuccessTerminalEvent(terminal string) bool {
+	switch terminal {
+	case "response.completed",
+		"response.done",
+		"[done]",
+		"message_stop",
+		"image_generation.completed",
+		"image_edit.completed",
+		"stop",
+		"length",
+		"tool_calls",
+		"function_call",
+		"content_filter",
+		"finish_reason:stop",
+		"finish_reason:length",
+		"finish_reason:tool_calls",
+		"finish_reason:function_call",
+		"finish_reason:content_filter":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -535,6 +571,7 @@ type OpenAIGatewayService struct {
 	resolver              *ModelPricingResolver
 	channelService        *ChannelService
 	balanceNotifyService  *BalanceNotifyService
+	webSearchSearcher     webSearchSearcher
 	settingService        *SettingService
 	userPlatformQuotaRepo UserPlatformQuotaRepository
 	idempotencyRepo       IdempotencyRepository
@@ -4277,6 +4314,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if err != nil {
+			if IsOpenAIWSIngressLeaseLost(ctx, err) || IsOpenAIWSSessionPreempted(ctx, err) {
+				return nil, err
+			}
 			// Ensure the client receives an error response (handlers assume Forward writes on non-failover errors).
 			safeErr := sanitizeUpstreamErrorMessage(err.Error())
 			setOpsUpstreamError(c, 0, safeErr, "")
@@ -4429,6 +4469,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		responseID := ""
 		imageCount := 0
 		var imageOutputSizes []string
+		clientDisconnect := false
+		upstreamTerminalEvent := ""
 		if reqStream {
 			defer func() { _ = resp.Body.Close() }()
 			streamResult, err := s.handleStreamingResponse(ctx, resp, c, account, startTime, originalModel, upstreamModel)
@@ -4447,6 +4489,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			imageCount = streamResult.imageCount
 			imageOutputSizes = streamResult.imageOutputSizes
 			upstreamBillingPayload = append([]byte(nil), streamResult.billingPayload...)
+			clientDisconnect = streamResult.clientDisconnect
+			upstreamTerminalEvent = streamResult.upstreamTerminalEvent
 		} else {
 			nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
 			_ = resp.Body.Close()
@@ -4489,6 +4533,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			ReasoningEffort:        reasoningEffort,
 			Stream:                 reqStream,
 			OpenAIWSMode:           false,
+			ClientDisconnect:       clientDisconnect,
+			UpstreamTerminalEvent:  upstreamTerminalEvent,
 			Duration:               time.Since(startTime),
 			FirstTokenMs:           firstTokenMs,
 			UpstreamBillingPayload: upstreamBillingPayload,
@@ -4753,6 +4799,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if err != nil {
+			if IsOpenAIWSIngressLeaseLost(ctx, err) || IsOpenAIWSSessionPreempted(ctx, err) {
+				return nil, err
+			}
 			if requestRecoveryRetried && !compactRetried {
 				return nil, err
 			}
@@ -4949,6 +4998,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		responseID := ""
 		imageCount := 0
 		var imageOutputSizes []string
+		clientDisconnect := false
+		upstreamTerminalEvent := ""
 		if clientRequestedStream && reqStream {
 			defer func() { _ = resp.Body.Close() }()
 			result, err := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
@@ -4961,6 +5012,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			imageOutputSizes = result.imageOutputSizes
 			responseID = result.responseID
 			upstreamBillingPayload = append([]byte(nil), result.billingPayload...)
+			clientDisconnect = result.clientDisconnect
+			upstreamTerminalEvent = result.upstreamTerminalEvent
 		} else {
 			result, err := s.handleNonStreamingResponsePassthrough(ctx, resp, c, reqModel, upstreamPassthroughModel, account)
 			_ = resp.Body.Close()
@@ -5001,6 +5054,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			ReasoningEffort:        reasoningEffort,
 			Stream:                 clientRequestedStream && reqStream,
 			OpenAIWSMode:           false,
+			ClientDisconnect:       clientDisconnect,
+			UpstreamTerminalEvent:  upstreamTerminalEvent,
 			Duration:               time.Since(startTime),
 			FirstTokenMs:           firstTokenMs,
 			UpstreamBillingPayload: upstreamBillingPayload,
@@ -5431,12 +5486,14 @@ func collectOpenAIPassthroughTimeoutHeaders(h http.Header) []string {
 }
 
 type openaiStreamingResultPassthrough struct {
-	usage            *OpenAIUsage
-	responseID       string
-	firstTokenMs     *int
-	imageCount       int
-	imageOutputSizes []string
-	billingPayload   []byte
+	usage                 *OpenAIUsage
+	responseID            string
+	firstTokenMs          *int
+	imageCount            int
+	imageOutputSizes      []string
+	billingPayload        []byte
+	clientDisconnect      bool
+	upstreamTerminalEvent string
 }
 
 type openaiNonStreamingResultPassthrough struct {
@@ -6015,13 +6072,19 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	streamImageOutputs := make([]json.RawMessage, 0, 1)
 	streamSeenImages := make(map[string]struct{})
 	resultWithUsage := func() *openaiStreamingResultPassthrough {
+		resolvedTerminal := strings.TrimSpace(terminalEventType)
+		if resolvedTerminal == "" && sawDone && !sawFailedEvent {
+			resolvedTerminal = "[DONE]"
+		}
 		return &openaiStreamingResultPassthrough{
-			usage:            usage,
-			responseID:       responseID,
-			firstTokenMs:     firstTokenMs,
-			imageCount:       imageCounter.Count(),
-			imageOutputSizes: imageCounter.Sizes(),
-			billingPayload:   append([]byte(nil), billingPayload...),
+			usage:                 usage,
+			responseID:            responseID,
+			firstTokenMs:          firstTokenMs,
+			imageCount:            imageCounter.Count(),
+			imageOutputSizes:      imageCounter.Sizes(),
+			billingPayload:        append([]byte(nil), billingPayload...),
+			clientDisconnect:      clientDisconnected || (ctx != nil && ctx.Err() != nil),
+			upstreamTerminalEvent: resolvedTerminal,
 		}
 	}
 
@@ -6924,7 +6987,11 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	requestBody []byte,
 	canonicalModel ...string,
 ) (*OpenAIForwardResult, error) {
-	_ = canonicalModel
+	modelForError := firstRequestedModel(canonicalModel)
+	if modelForError == "" && len(requestBody) > 0 {
+		modelForError = strings.TrimSpace(gjson.GetBytes(requestBody, "model").String())
+	}
+	modelForError = canonicalOpenAIAccountSchedulingModel(account, modelForError)
 	scheduleOpenCodeGoUsageActivity(s.deferredService, account)
 	body, _ := s.readUpstreamErrorBodyWithError(resp)
 	body = s.redactAgentIdentitySensitiveBody(ctx, account, body)
@@ -7032,7 +7099,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	}
 
 	// Handle upstream error (mark account status)
-	shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body)
+	shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, modelForError)
 	kind := "http_error"
 	if shouldDisable {
 		kind = "failover"
@@ -7136,7 +7203,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	writeError compatErrorWriter,
 	requestedModel ...string,
 ) (*OpenAIForwardResult, error) {
-	_ = requestedModel
+	modelForError := canonicalOpenAIAccountSchedulingModel(account, firstRequestedModel(requestedModel))
 	body, _ := s.readUpstreamErrorBodyWithError(resp)
 	body = s.redactAgentIdentitySensitiveBody(context.Background(), account, body)
 	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
@@ -7224,7 +7291,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 
 	// Track rate limits and decide whether to trigger secondary failover.
 	shouldDisable := s.handleOpenAIAccountUpstreamError(
-		c.Request.Context(), account, resp.StatusCode, resp.Header, body,
+		c.Request.Context(), account, resp.StatusCode, resp.Header, body, modelForError,
 	)
 	kind := "http_error"
 	if shouldDisable {
@@ -7274,12 +7341,14 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 
 // openaiStreamingResult streaming response result
 type openaiStreamingResult struct {
-	usage            *OpenAIUsage
-	responseID       string
-	firstTokenMs     *int
-	imageCount       int
-	imageOutputSizes []string
-	billingPayload   []byte
+	usage                 *OpenAIUsage
+	responseID            string
+	firstTokenMs          *int
+	imageCount            int
+	imageOutputSizes      []string
+	billingPayload        []byte
+	clientDisconnect      bool
+	upstreamTerminalEvent string
 }
 
 type openaiNonStreamingResult struct {
@@ -7507,12 +7576,14 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	streamSeenImages := make(map[string]struct{})
 	resultWithUsage := func() *openaiStreamingResult {
 		return &openaiStreamingResult{
-			usage:            usage,
-			firstTokenMs:     firstTokenMs,
-			responseID:       responseID,
-			imageCount:       imageCounter.Count(),
-			imageOutputSizes: imageCounter.Sizes(),
-			billingPayload:   append([]byte(nil), billingPayload...),
+			usage:                 usage,
+			firstTokenMs:          firstTokenMs,
+			responseID:            responseID,
+			imageCount:            imageCounter.Count(),
+			imageOutputSizes:      imageCounter.Sizes(),
+			billingPayload:        append([]byte(nil), billingPayload...),
+			clientDisconnect:      clientDisconnected || (ctx != nil && ctx.Err() != nil),
+			upstreamTerminalEvent: strings.TrimSpace(terminalEventType),
 		}
 	}
 	finalizeStream := func() (*openaiStreamingResult, error) {
@@ -8523,7 +8594,16 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 	if cacheReadTokens == 0 {
 		cacheReadTokens = value.Get("prompt_tokens_details.cached_tokens").Int()
 	}
+	if cacheReadTokens == 0 {
+		cacheReadTokens = value.Get("cache_read_input_tokens").Int()
+	}
+	if cacheReadTokens == 0 {
+		cacheReadTokens = value.Get("cache_read_tokens").Int()
+	}
 	cacheCreationTokens := value.Get("cache_creation_input_tokens").Int()
+	if cacheCreationTokens == 0 {
+		cacheCreationTokens = value.Get("cache_creation_tokens").Int()
+	}
 	if cacheCreationTokens == 0 {
 		cacheCreationTokens = value.Get("cache_write_tokens").Int()
 	}
