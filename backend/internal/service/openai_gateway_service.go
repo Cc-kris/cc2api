@@ -1703,7 +1703,7 @@ func resolveOpenAIUpstreamOriginator(c *gin.Context, isOfficialClient bool) stri
 
 // BindStickySession sets session -> account binding with standard TTL.
 func (s *OpenAIGatewayService) BindStickySession(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
-	if sessionHash == "" || accountID <= 0 {
+	if sessionHash == "" || accountID <= 0 || preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
 		return nil
 	}
 	ttl := openaiStickySessionTTL
@@ -1726,7 +1726,7 @@ func (s *OpenAIGatewayService) SelectAccountForModel(ctx context.Context, groupI
 // SelectAccountForModelWithExclusions selects an account supporting the requested model while excluding specified accounts.
 // SelectAccountForModelWithExclusions 选择支持指定模型的账号，同时排除指定的账号。
 func (s *OpenAIGatewayService) SelectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*Account, error) {
-	return s.selectAccountForModelWithExclusions(ctx, OpenAIAccountScheduleRequest{GroupID: groupID, SessionHash: sessionHash, RequestedModel: requestedModel, ExcludedIDs: excludedIDs}, nil)
+	return s.selectAccountForModelWithExclusions(s.withOpenAIQuotaAutoPauseContext(ctx), OpenAIAccountScheduleRequest{GroupID: groupID, SessionHash: sessionHash, RequestedModel: requestedModel, ExcludedIDs: excludedIDs}, nil)
 }
 
 // noAvailableOpenAISelectionError builds the standard "no account available" error
@@ -1776,7 +1776,15 @@ func openAICompactSupportTier(account *Account) int {
 // isOpenAIAccountEligibleForRequest centralises the schedulable / OpenAI / model /
 // compact-support checks used during account selection.
 func isOpenAIAccountEligibleForRequest(account *Account, requestedModel string, requireCompact bool) bool {
+	return isOpenAIAccountEligibleForRequestWithContext(context.Background(), account, requestedModel, requireCompact)
+}
+
+func isOpenAIAccountEligibleForRequestWithContext(ctx context.Context, account *Account, requestedModel string, requireCompact bool) bool {
 	if account == nil || !account.IsSchedulable() || !account.IsOpenAI() || openAIRequestModelRateLimited(account, requestedModel, requireCompact) {
+		return false
+	}
+	if paused, reason := shouldAutoPauseOpenAIAccountByQuota(ctx, account); paused {
+		logOpenAIAccountAutoPausedByQuota(ctx, account, reason)
 		return false
 	}
 	// compact 调用点传 requireCompact，退役判定按 compact 映射后的真实上游模型算（V02-T18）。
@@ -1787,6 +1795,116 @@ func isOpenAIAccountEligibleForRequest(account *Account, requestedModel string, 
 		return false
 	}
 	return true
+}
+
+func logOpenAIAccountAutoPausedByQuota(ctx context.Context, account *Account, reason openAIQuotaAutoPauseDecision) {
+	if account == nil || !slog.Default().Enabled(ctx, slog.LevelDebug) {
+		return
+	}
+	slog.Debug("account_auto_paused_by_quota",
+		"account_id", account.ID,
+		"window", reason.window,
+		"threshold", reason.threshold,
+		"utilization", reason.utilization,
+		"reason", reason.reason,
+	)
+}
+
+func shouldAutoPauseOpenAIAccountByQuota(ctx context.Context, account *Account) (bool, openAIQuotaAutoPauseDecision) {
+	if account == nil || !account.IsOpenAI() {
+		return false, openAIQuotaAutoPauseDecision{}
+	}
+	now := time.Now()
+	disabled5h := resolveAccountExtraBool(account.Extra, "auto_pause_5h_disabled")
+	disabled7d := resolveAccountExtraBool(account.Extra, "auto_pause_7d_disabled")
+	threshold5h, threshold7d := resolveOpenAIQuotaAutoPauseThresholds(ctx, account)
+
+	// 自动用卡有独立阈值：达到消费阈值时先退出调度；仅达到普通暂停阈值时，
+	// 只有新鲜状态明确存在可用卡才继续放行到消费阈值。
+	if config := ResolveOpenAIAutoResetCreditConfig(account); config.Enabled {
+		utilization5h, has5h := resolveOpenAIQuotaUtilization(account.Extra, "5h", now)
+		utilization7d, has7d := resolveOpenAIQuotaUtilization(account.Extra, "7d", now)
+		if has5h && utilization5h >= config.Threshold5h {
+			notifyOpenAIAutoResetFromScheduler(account.ID)
+			return true, openAIQuotaAutoPauseDecision{window: "5h", threshold: config.Threshold5h, utilization: utilization5h, reason: "quota_auto_reset_pending_5h"}
+		}
+		if has7d && utilization7d >= config.Threshold7d {
+			notifyOpenAIAutoResetFromScheduler(account.ID)
+			return true, openAIQuotaAutoPauseDecision{window: "7d", threshold: config.Threshold7d, utilization: utilization7d, reason: "quota_auto_reset_pending_7d"}
+		}
+		pauseReached5h := !disabled5h && threshold5h > 0 && has5h && utilization5h >= threshold5h
+		pauseReached7d := !disabled7d && threshold7d > 0 && has7d && utilization7d >= threshold7d
+		if pauseReached5h || pauseReached7d {
+			state := openAIAutoResetStateFromExtra(account.Extra)
+			if state != nil && state.Status == OpenAIAutoResetStatusAvailable && state.AvailableCount > 0 && !openAIAutoResetStateStale(state, now) {
+				return false, openAIQuotaAutoPauseDecision{}
+			}
+			notifyOpenAIAutoResetFromScheduler(account.ID)
+			if pauseReached5h {
+				return true, openAIQuotaAutoPauseDecision{window: "5h", threshold: threshold5h, utilization: utilization5h, reason: "quota_auto_reset_credit_check_5h"}
+			}
+			return true, openAIQuotaAutoPauseDecision{window: "7d", threshold: threshold7d, utilization: utilization7d, reason: "quota_auto_reset_credit_check_7d"}
+		}
+	}
+
+	if !disabled5h && threshold5h > 0 {
+		if utilization, ok := resolveOpenAIQuotaUtilization(account.Extra, "5h", now); ok && utilization >= threshold5h {
+			return true, openAIQuotaAutoPauseDecision{window: "5h", threshold: threshold5h, utilization: utilization, reason: "quota_auto_paused_5h"}
+		}
+	}
+	if !disabled7d && threshold7d > 0 {
+		if utilization, ok := resolveOpenAIQuotaUtilization(account.Extra, "7d", now); ok && utilization >= threshold7d {
+			return true, openAIQuotaAutoPauseDecision{window: "7d", threshold: threshold7d, utilization: utilization, reason: "quota_auto_paused_7d"}
+		}
+	}
+	return false, openAIQuotaAutoPauseDecision{}
+}
+
+func resolveOpenAIQuotaAutoPauseThresholds(ctx context.Context, account *Account) (float64, float64) {
+	threshold5h, _ := resolveAccountExtraNumber(account.Extra, "auto_pause_5h_threshold")
+	threshold7d, _ := resolveAccountExtraNumber(account.Extra, "auto_pause_7d_threshold")
+	threshold5h = clamp01(threshold5h)
+	threshold7d = clamp01(threshold7d)
+	if threshold5h > 0 && threshold7d > 0 {
+		return threshold5h, threshold7d
+	}
+	settings := openAIQuotaAutoPauseSettingsFromContext(ctx)
+	if threshold5h <= 0 {
+		threshold5h = clamp01(settings.DefaultThreshold5h)
+	}
+	if threshold7d <= 0 {
+		threshold7d = clamp01(settings.DefaultThreshold7d)
+	}
+	return threshold5h, threshold7d
+}
+
+type openAIQuotaAutoPauseCtxKey struct{}
+
+func withOpenAIQuotaAutoPauseSettings(ctx context.Context, settings OpsOpenAIAccountQuotaAutoPauseSettings) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, openAIQuotaAutoPauseCtxKey{}, settings)
+}
+
+func openAIQuotaAutoPauseSettingsFromContext(ctx context.Context) OpsOpenAIAccountQuotaAutoPauseSettings {
+	if ctx == nil {
+		return OpsOpenAIAccountQuotaAutoPauseSettings{}
+	}
+	settings, _ := ctx.Value(openAIQuotaAutoPauseCtxKey{}).(OpsOpenAIAccountQuotaAutoPauseSettings)
+	return settings
+}
+
+func (s *OpenAIGatewayService) withOpenAIQuotaAutoPauseContext(ctx context.Context) context.Context {
+	if s == nil || s.settingService == nil {
+		return ctx
+	}
+	if ctx != nil {
+		if _, exists := ctx.Value(openAIQuotaAutoPauseCtxKey{}).(OpsOpenAIAccountQuotaAutoPauseSettings); exists {
+			return ctx
+		}
+	}
+	return withOpenAIQuotaAutoPauseSettings(ctx, s.settingService.GetOpenAIQuotaAutoPauseSettings(ctx))
 }
 
 // prioritizeOpenAICompactAccounts re-orders a slice so that accounts with known
@@ -1982,14 +2100,18 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 
 	// 验证账号是否可用于当前请求
 	// Verify account is usable for current request
-	if !isOpenAIAccountEligibleForRequest(account, requestedModel, false) {
+	if !isOpenAIAccountEligibleForRequestWithContext(ctx, account, requestedModel, false) {
 		return nil
 	}
 	if s.isOpenAIAccountRuntimeBlocked(account) {
 		_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 		return nil
 	}
-	account = s.recheckSelectedOpenAIAccountFromDB(ctx, account, requestedModel, requireCompact)
+	account, recheckErr := s.recheckSelectedOpenAIAccountFromDBWithError(ctx, account, requestedModel, requireCompact)
+	if recheckErr != nil {
+		rememberOpenAISelectionFailure(ctx, recheckErr)
+		return nil
+	}
 	if account == nil || !s.openAIAccountMatchesCurrentGroup(ctx, account, groupID) {
 		_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 		return nil
@@ -2149,6 +2271,7 @@ func (s *OpenAIGatewayService) isBetterAccount(candidate, current *Account) bool
 // SelectAccountWithLoadAwareness selects an account with load-awareness and wait plan.
 func (s *OpenAIGatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*AccountSelectionResult, error) {
 	ctx = withOpenAISelectionBudget(ctx)
+	ctx = s.withOpenAIQuotaAutoPauseContext(ctx)
 	ctx = s.withOpenAIGroupPrivacyRequirement(ctx, groupID)
 	req := OpenAIAccountScheduleRequest{GroupID: groupID, SessionHash: sessionHash, RequestedModel: requestedModel, ExcludedIDs: excludedIDs, RequirePrivacySet: s.openAIGroupRequiresPrivacySet(ctx, groupID)}
 	if requestedModel != "" && !profitControlSuppressed(ctx) && !s.isOpenAIAdvancedSchedulerEnabled(ctx) {
@@ -2268,8 +2391,13 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 				if clearSticky {
 					_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 				}
-				if !clearSticky && isOpenAIAccountEligibleForRequest(account, requestedModel, false) {
-					account = s.recheckSelectedOpenAIAccountFromDB(ctx, account, requestedModel, requireCompact)
+				if !clearSticky && isOpenAIAccountEligibleForRequestWithContext(ctx, account, requestedModel, false) {
+					var recheckErr error
+					account, recheckErr = s.recheckSelectedOpenAIAccountFromDBWithError(ctx, account, requestedModel, requireCompact)
+					if recheckErr != nil {
+						rememberOpenAISelectionFailure(ctx, recheckErr)
+						return nil, fmt.Errorf("recheck OpenAI selection: %w", recheckErr)
+					}
 					if account == nil {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 					} else if !s.openAIAccountMatchesCurrentGroup(ctx, account, groupID) {
@@ -2333,6 +2461,10 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			continue
 		}
 		if s.isOpenAIAccountRuntimeBlocked(acc) {
+			continue
+		}
+		if paused, reason := shouldAutoPauseOpenAIAccountByQuota(ctx, acc); paused {
+			logOpenAIAccountAutoPausedByQuota(ctx, acc, reason)
 			continue
 		}
 		if (requirePrivacy && !acc.IsPrivacySet()) || !isCompositeAccountModelRouteAllowed(ctx, acc) {
@@ -2589,7 +2721,7 @@ func (s *OpenAIGatewayService) resolveFreshSchedulableOpenAIAccount(ctx context.
 		fresh = current
 	}
 
-	if (s.rateLimitService != nil && s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, fresh)) || !isOpenAIAccountEligibleForRequest(fresh, requestedModel, requireCompact) {
+	if (s.rateLimitService != nil && s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, fresh)) || !isOpenAIAccountEligibleForRequestWithContext(ctx, fresh, requestedModel, requireCompact) {
 		return nil
 	}
 	if s.isOpenAIAccountRuntimeBlocked(fresh) {
@@ -2615,7 +2747,7 @@ func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDBWithError(ctx c
 		return nil, err
 	}
 	if s.schedulerSnapshot == nil || s.accountRepo == nil {
-		if (s.rateLimitService != nil && s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account)) || !isOpenAIAccountEligibleForRequest(account, requestedModel, requireCompact) {
+		if (s.rateLimitService != nil && s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account)) || !isOpenAIAccountEligibleForRequestWithContext(ctx, account, requestedModel, requireCompact) {
 			return nil, nil
 		}
 		if s.isOpenAITeamDurablyBlocked(ctx, account) || s.isOpenAIProxyStreamQuarantined(ctx, account) {
@@ -2638,7 +2770,7 @@ func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDBWithError(ctx c
 }
 
 func (s *OpenAIGatewayService) validateOpenAIDBAccount(ctx context.Context, latest *Account, requestedModel string, requireCompact bool) *Account {
-	if !s.alphaSearchSelectionAllows(ctx, latest) || (s.rateLimitService != nil && s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, latest)) || !isOpenAIAccountEligibleForRequest(latest, requestedModel, requireCompact) {
+	if !s.alphaSearchSelectionAllows(ctx, latest) || (s.rateLimitService != nil && s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, latest)) || !isOpenAIAccountEligibleForRequestWithContext(ctx, latest, requestedModel, requireCompact) {
 		return nil
 	}
 	if s.isOpenAITeamDurablyBlocked(ctx, latest) {

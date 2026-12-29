@@ -21,6 +21,7 @@ import (
 
 const (
 	openAIAccountScheduleLayerPreviousResponse = "previous_response_id"
+	openAIAccountScheduleLayerGuardianParent   = "guardian_parent"
 	openAIAccountScheduleLayerSessionSticky    = "session_hash"
 	openAIAccountScheduleLayerLoadBalance      = "load_balance"
 	openAIAdvancedSchedulerSettingKey          = "openai_advanced_scheduler_enabled"
@@ -43,6 +44,7 @@ type OpenAIAccountScheduleRequest struct {
 	GroupID                 *int64
 	SessionHash             string
 	StickyAccountID         int64
+	GuardianParentAccountID int64
 	PreviousResponseID      string
 	PreviousResponseCanMove bool
 	Controls                OpenAISchedulerSettings
@@ -292,7 +294,9 @@ func (s *defaultOpenAIAccountScheduler) Select(
 	if req.Controls.StickyWeighted && req.StickyAccountID > 0 {
 		sticky, err := s.service.getSchedulableAccount(ctx, req.StickyAccountID)
 		if err != nil || !s.service.openAIAccountMatchesCurrentGroup(ctx, sticky, req.GroupID) {
-			_ = s.service.deleteStickySessionAccountID(ctx, req.GroupID, req.SessionHash)
+			if !req.PreserveStickyBinding {
+				_ = s.service.deleteStickySessionAccountID(ctx, req.GroupID, req.SessionHash)
+			}
 			req.StickyAccountID = 0
 		}
 	}
@@ -334,6 +338,23 @@ func (s *defaultOpenAIAccountScheduler) Select(
 			if req.SessionHash != "" && !req.PreserveStickyBinding {
 				_ = s.service.BindStickySession(ctx, req.GroupID, req.SessionHash, selection.Account.ID)
 			}
+			return selection, decision, nil
+		}
+	}
+
+	if req.GuardianParentAccountID > 0 {
+		parentReq := req
+		parentReq.StickyAccountID = req.GuardianParentAccountID
+		parentReq.PreserveStickyBinding = true
+		selection, _, err := s.selectBySessionHash(ctx, parentReq)
+		if err != nil {
+			return nil, decision, err
+		}
+		if selection != nil && selection.Account != nil {
+			decision.Layer = openAIAccountScheduleLayerGuardianParent
+			decision.StickySessionHit = true
+			decision.SelectedAccountID = selection.Account.ID
+			decision.SelectedAccountType = selection.Account.Type
 			return selection, decision, nil
 		}
 	}
@@ -380,13 +401,16 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	req OpenAIAccountScheduleRequest,
 ) (*AccountSelectionResult, bool, error) {
 	sessionHash := strings.TrimSpace(req.SessionHash)
-	if sessionHash == "" || s == nil || s.service == nil || s.service.cache == nil {
+	if (sessionHash == "" && req.StickyAccountID <= 0) || s == nil || s.service == nil {
+		return nil, false, nil
+	}
+	if req.StickyAccountID <= 0 && s.service.cache == nil {
 		return nil, false, nil
 	}
 
 	accountID := req.StickyAccountID
 	clearBinding := func() {
-		if !req.PreserveStickyBinding {
+		if !req.PreserveStickyBinding && sessionHash != "" {
 			_ = s.service.deleteStickySessionAccountID(ctx, req.GroupID, sessionHash)
 		}
 	}
@@ -408,12 +432,24 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	ctx = withOpenAIImageSizeStickyAccount(ctx, accountID)
 
 	account, err := s.service.getSchedulableAccount(ctx, accountID)
-	if err != nil || account == nil {
+	if err != nil {
+		if errors.Is(err, ErrAccountNotFound) {
+			clearBinding()
+			return nil, false, nil
+		}
+		rememberOpenAISelectionFailure(ctx, err)
+		return nil, false, fmt.Errorf("recheck OpenAI selection: %w", err)
+	}
+	if account == nil {
 		clearBinding()
 		return nil, false, nil
 	}
 	if shouldClearStickySession(account, req.RequestedModel) || !account.IsOpenAI() || !account.IsSchedulable() {
 		clearBinding()
+		return nil, false, nil
+	}
+	if paused, reason := shouldAutoPauseOpenAIAccountByQuota(ctx, account); paused {
+		logOpenAIAccountAutoPausedByQuota(ctx, account, reason)
 		return nil, false, nil
 	}
 	if !s.service.openAIAccountMatchesCurrentGroup(ctx, account, req.GroupID) || !s.isAccountRequestCompatible(ctx, account, req) {
@@ -426,6 +462,7 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	}
 	account, err = s.service.recheckSelectedOpenAIAccountFromDBWithError(ctx, account, req.RequestedModel, req.RequireCompact)
 	if err != nil {
+		rememberOpenAISelectionFailure(ctx, err)
 		return nil, false, fmt.Errorf("recheck OpenAI selection: %w", err)
 	}
 	if account == nil || !s.service.openAIAccountMatchesCurrentGroup(ctx, account, req.GroupID) || !s.isAccountTransportCompatible(account, req.RequiredTransport) || !s.isAccountRequestCompatible(ctx, account, req) {
@@ -455,7 +492,7 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 				return nil, false, acquireErr
 			}
 		}
-		if !req.PreserveStickyBinding {
+		if !req.PreserveStickyBinding && sessionHash != "" {
 			_ = s.service.refreshStickySessionTTL(ctx, req.GroupID, sessionHash, s.service.openAIWSSessionStickyTTL())
 		}
 		return selection, false, nil
@@ -770,7 +807,7 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAIAccountLoadPlan(
 	minReset, maxReset := time.Duration(0), time.Duration(0)
 	hasReset := false
 	for _, candidate := range candidates {
-		if end := candidate.account.SessionWindowEnd; end != nil && end.After(now) {
+		if end, ok := openAISchedulingResetWindowEnd(candidate.account, now); ok {
 			remaining := end.Sub(now)
 			if !hasReset {
 				minReset, maxReset = remaining, remaining
@@ -832,10 +869,12 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAIAccountLoadPlan(
 		}
 
 		resetFactor := 0.0
-		if end := item.account.SessionWindowEnd; hasReset && end != nil && end.After(now) {
-			resetFactor = 1
-			if maxReset > minReset {
-				resetFactor = 1 - clamp01(float64(end.Sub(now)-minReset)/float64(maxReset-minReset))
+		if hasReset {
+			if end, ok := openAISchedulingResetWindowEnd(item.account, now); ok {
+				resetFactor = 1
+				if maxReset > minReset {
+					resetFactor = 1 - clamp01(float64(end.Sub(now)-minReset)/float64(maxReset-minReset))
+				}
 			}
 		}
 		item.score = weights.Priority*priorityFactor +
@@ -1312,6 +1351,15 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	if s != nil && s.service != nil && s.service.isOpenAIAccountRuntimeBlocked(account) {
 		return false, "runtime_blocked"
 	}
+	// Quota auto-pause must run before TopK truncation so paused accounts cannot
+	// crowd healthy candidates out of TopK and trigger false "no available accounts".
+	if paused, reason := shouldAutoPauseOpenAIAccountByQuota(ctx, account); paused {
+		logOpenAIAccountAutoPausedByQuota(ctx, account, reason)
+		if reason.reason != "" {
+			return false, reason.reason
+		}
+		return false, "quota_auto_paused"
+	}
 	// 代理断流熔断：第一轮排除被隔离代理下的账号；fail-open 重选时 ctx 带旁路标记（V02-T06）。
 	if s != nil && s.service != nil && s.service.isOpenAIProxyStreamQuarantined(ctx, account) {
 		return false, "proxy_stream_quarantined"
@@ -1400,7 +1448,9 @@ func (s *OpenAIGatewayService) isOpenAIAdvancedSchedulerEnabled(ctx context.Cont
 			}
 		}
 
+		prior, _ := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting)
 		enabled := false
+		ttl := openAIAdvancedSchedulerSettingCacheTTL
 		if repo := s.openAIAdvancedSchedulerSettingRepo(); repo != nil {
 			dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openAIAdvancedSchedulerSettingDBTimeout)
 			defer cancel()
@@ -1408,12 +1458,17 @@ func (s *OpenAIGatewayService) isOpenAIAdvancedSchedulerEnabled(ctx context.Cont
 			value, err := repo.GetValue(dbCtx, openAIAdvancedSchedulerSettingKey)
 			if err == nil {
 				enabled = strings.EqualFold(strings.TrimSpace(value), "true")
+			} else if !errors.Is(err, ErrSettingNotFound) {
+				if prior != nil {
+					enabled = prior.enabled
+				}
+				ttl = time.Second
 			}
 		}
 
 		openAIAdvancedSchedulerSettingCache.Store(&cachedOpenAIAdvancedSchedulerSetting{
 			enabled:   enabled,
-			expiresAt: time.Now().Add(openAIAdvancedSchedulerSettingCacheTTL).UnixNano(),
+			expiresAt: time.Now().Add(ttl).UnixNano(),
 		})
 		return enabled, nil
 	})
@@ -1576,6 +1631,7 @@ func (s *OpenAIGatewayService) loadOpenAIGroupRequiresPrivacySet(ctx context.Con
 
 func (s *OpenAIGatewayService) selectAccountWithScheduler(ctx context.Context, req OpenAIAccountScheduleRequest) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	ctx = withOpenAISelectionBudget(ctx)
+	ctx = s.withOpenAIQuotaAutoPauseContext(ctx)
 	ctx = s.withOpenAIGroupPrivacyRequirement(ctx, req.GroupID)
 	if req.RequiredImageCapability == "" {
 		ctx = s.withOpenAIProfitGate(ctx, req.GroupID)
@@ -1601,17 +1657,42 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(ctx context.Context, r
 
 func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(ctx context.Context, req OpenAIAccountScheduleRequest) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	decision := OpenAIAccountScheduleDecision{}
-	req.PreserveStickyBinding = s.openAIImageSizeSpilloverKeepsStickyBinding(ctx, req.GroupID, req.SessionHash)
+	preserveGuardianParentBinding := preserveOpenAIGuardianParentBinding(ctx, req.SessionHash)
+	req.PreserveStickyBinding = req.PreserveStickyBinding || preserveGuardianParentBinding || s.openAIImageSizeSpilloverKeepsStickyBinding(ctx, req.GroupID, req.SessionHash)
 	req.RequirePrivacySet = s.openAIGroupRequiresPrivacySet(ctx, req.GroupID)
+	if strings.TrimSpace(req.PreviousResponseID) == "" {
+		req.GuardianParentAccountID = s.resolveOpenAIGuardianParentAccountID(ctx, req.GroupID)
+	}
 	scheduler := s.getOpenAIAccountScheduler(ctx)
 	if scheduler == nil {
-		if req.PreserveStickyBinding {
-			req.SessionHash = ""
-		}
 		if req.UseUpstreamTokenCost {
 			req.Controls = s.schedulerControls(ctx)
 		}
 		decision.Layer = openAIAccountScheduleLayerLoadBalance
+		if req.GuardianParentAccountID > 0 {
+			if s.checkChannelPricingRestriction(ctx, req.GroupID, req.RequestedModel) {
+				slog.Warn("channel pricing restriction blocked request", "group_id", derefGroupID(req.GroupID), "model", req.RequestedModel)
+				return nil, decision, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, req.RequestedModel)
+			}
+			parentReq := req
+			parentReq.StickyAccountID = req.GuardianParentAccountID
+			parentReq.PreserveStickyBinding = true
+			fallbackScheduler := &defaultOpenAIAccountScheduler{service: s, stats: newOpenAIAccountRuntimeStats()}
+			selection, _, err := fallbackScheduler.selectBySessionHash(ctx, parentReq)
+			if err != nil {
+				return nil, decision, err
+			}
+			if selection != nil && selection.Account != nil {
+				decision.Layer = openAIAccountScheduleLayerGuardianParent
+				decision.StickySessionHit = true
+				decision.SelectedAccountID = selection.Account.ID
+				decision.SelectedAccountType = selection.Account.Type
+				return selection, decision, nil
+			}
+		}
+		if req.PreserveStickyBinding {
+			req.SessionHash = ""
+		}
 		if selection, hit, err := s.selectLegacyAccountByPreviousResponse(ctx, req); err != nil {
 			return nil, decision, err
 		} else if hit {

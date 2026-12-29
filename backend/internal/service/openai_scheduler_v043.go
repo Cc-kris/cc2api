@@ -126,16 +126,102 @@ func openAIQuotaHeadroomFactor(account *Account, now time.Time) float64 {
 	if account == nil || len(account.Extra) == 0 || openAIQuotaHeadroomSnapshotStale(account.Extra, now) {
 		return openAIQuotaHeadroomNeutralFactor
 	}
-	used, ok := resolveAccountExtraNumber(account.Extra, "codex_primary_used_percent", "codex_7d_used_percent")
-	if !ok || openAIQuotaWindowResetAny(account.Extra, now, "primary", "7d") {
+	window5h, window7d := openAICanonicalQuotaWindows(account.Extra, now)
+	if !window7d.hasUsed || window7d.reset {
 		return openAIQuotaHeadroomNeutralFactor
 	}
-	factor := 1 - clamp01(used/100)
-	if secondary, ok := resolveAccountExtraNumber(account.Extra, "codex_secondary_used_percent", "codex_5h_used_percent"); ok && !openAIQuotaWindowResetAny(account.Extra, now, "secondary", "5h") && (1-clamp01(secondary/100)) < openAIQuotaHeadroomSecondaryLowRemain {
-		factor *= openAIQuotaHeadroomNeutralFactor
+	factor := 1 - clamp01(window7d.usedPercent/100)
+	if window5h.hasUsed && !window5h.reset {
+		remaining := 1 - clamp01(window5h.usedPercent/100)
+		if remaining < openAIQuotaHeadroomSecondaryLowRemain {
+			factor *= openAIQuotaHeadroomNeutralFactor
+		}
 	}
 	return factor
 }
+
+type openAICanonicalQuotaWindow struct {
+	usedPercent float64
+	hasUsed     bool
+	resetAt     time.Time
+	hasResetAt  bool
+	reset       bool
+}
+
+// openAICanonicalQuotaWindows 优先读取 codex_5h/codex_7d 规范字段；
+// 历史原始字段复用写入端 Normalize 的窗口分类，并将用量与同源窗口重置时间配对。
+func openAICanonicalQuotaWindows(extra map[string]any, now time.Time) (window5h, window7d openAICanonicalQuotaWindow) {
+	if len(extra) == 0 {
+		return window5h, window7d
+	}
+	readWindow := func(prefix string) openAICanonicalQuotaWindow {
+		var w openAICanonicalQuotaWindow
+		if used, ok := resolveAccountExtraNumber(extra, "codex_"+prefix+"_used_percent"); ok {
+			w.usedPercent = used
+			w.hasUsed = true
+		}
+		if resetAt, ok := openAICodexWindowResetAt(extra, prefix); ok {
+			w.resetAt = resetAt
+			w.hasResetAt = true
+			w.reset = !now.Before(resetAt)
+		}
+		return w
+	}
+
+	window5h = readWindow("5h")
+	window7d = readWindow("7d")
+	hasCanonical5h := window5h.hasUsed || window5h.hasResetAt
+	hasCanonical7d := window7d.hasUsed || window7d.hasResetAt
+	if hasCanonical5h && hasCanonical7d {
+		return window5h, window7d
+	}
+
+	// 使用哨兵指针复用 Normalize 的 primary/secondary 窗口分类，
+	// 即使历史账号仅有 reset_at/window_minutes 而缺少 used_percent 也能准确识别 5h/7d 归属。
+	primaryTag, secondaryTag := 1, 2
+	snapshot := &OpenAICodexUsageSnapshot{
+		PrimaryResetAfterSeconds:   &primaryTag,
+		SecondaryResetAfterSeconds: &secondaryTag,
+	}
+	if minutes := parseExtraInt(extra["codex_primary_window_minutes"]); minutes > 0 {
+		snapshot.PrimaryWindowMinutes = &minutes
+	}
+	if minutes := parseExtraInt(extra["codex_secondary_window_minutes"]); minutes > 0 {
+		snapshot.SecondaryWindowMinutes = &minutes
+	}
+	normalized := snapshot.Normalize()
+	if normalized == nil {
+		return window5h, window7d
+	}
+	raw5hPrefix, raw7dPrefix := "secondary", "primary"
+	if normalized.Reset5hSeconds == &primaryTag {
+		raw5hPrefix, raw7dPrefix = "primary", "secondary"
+	}
+	if !hasCanonical5h {
+		window5h = readWindow(raw5hPrefix)
+	}
+	if !hasCanonical7d {
+		window7d = readWindow(raw7dPrefix)
+	}
+	return window5h, window7d
+}
+
+// openAISchedulingResetWindowEnd 优先返回未来的规范 Codex 5h 重置时间（兼容 raw-only 规范分类），
+// 回退到会话窗口结束时间。
+func openAISchedulingResetWindowEnd(account *Account, now time.Time) (time.Time, bool) {
+	if account == nil {
+		return time.Time{}, false
+	}
+	window5h, _ := openAICanonicalQuotaWindows(account.Extra, now)
+	if window5h.hasResetAt && now.Before(window5h.resetAt) {
+		return window5h.resetAt, true
+	}
+	if end := account.SessionWindowEnd; end != nil && now.Before(*end) {
+		return *end, true
+	}
+	return time.Time{}, false
+}
+
 func resolveAccountExtraNumber(extra map[string]any, keys ...string) (float64, bool) {
 	for _, key := range keys {
 		if value, ok := extra[key]; ok {
@@ -150,12 +236,4 @@ func resolveAccountExtraNumber(extra map[string]any, keys ...string) (float64, b
 func openAIQuotaHeadroomSnapshotStale(extra map[string]any, now time.Time) bool {
 	t, err := parseTime(fmt.Sprint(extra["codex_usage_updated_at"]))
 	return err != nil || now.Sub(t) >= openAIQuotaHeadroomSnapshotStaleAfter
-}
-func openAIQuotaWindowResetAny(extra map[string]any, now time.Time, windows ...string) bool {
-	for _, w := range windows {
-		if openAIQuotaWindowReset(extra, w, now) {
-			return true
-		}
-	}
-	return false
 }
