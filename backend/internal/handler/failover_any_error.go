@@ -44,7 +44,7 @@ func anyErrorSameAccountRetryLimit(ctx context.Context, cfg *config.Config, fail
 
 // anyErrorSameAccountRetryLimitEnabled 在已确认开关生效时计算同账号重试次数。
 func anyErrorSameAccountRetryLimitEnabled(cfg *config.Config, failoverErr *service.UpstreamFailoverError) int {
-	if cfg == nil || failoverErr == nil || failoverErr.IsCredentialFailure() || failoverErr.SafeToFailoverAfterWrite || failoverErr.SameAccountRetryBudgetExhausted || failoverErr.Reason == service.GatewayFailureReasonPoolStatus || failoverErr.Reason == service.GatewayFailureReasonNonJSONResponse || isDeterministicAccountError(failoverErr) {
+	if cfg == nil || failoverErr == nil || failoverErr.IsCredentialFailure() || failoverErr.IsOpenAIRequestBodyTooLarge() || failoverErr.SafeToFailoverAfterWrite || failoverErr.SameAccountRetryBudgetExhausted || failoverErr.Reason == service.GatewayFailureReasonPoolStatus || failoverErr.Reason == service.GatewayFailureReasonNonJSONResponse || isDeterministicAccountError(failoverErr) {
 		return 0
 	}
 	n := cfg.Gateway.FailoverSameAccountRetries
@@ -54,26 +54,38 @@ func anyErrorSameAccountRetryLimitEnabled(cfg *config.Config, failoverErr *servi
 	if n > 5 {
 		return 5
 	}
+	if capLimit := failoverErr.EffectiveSameAccountRetryCap(); capLimit > 0 && capLimit < n {
+		return capLimit
+	}
 	return n
 }
 
 // sameAccountRetryLimit 合并池模式重试与 FailoverOnAnyError 重试：
 // 上游已标记 RetryableOnSameAccount 时沿用账号池模式配置，否则使用全局配置。
+// 错误专属硬上限与显式 0 预算共同约束最终次数。
 func sameAccountRetryLimit(ctx context.Context, cfg *config.Config, account *service.Account, failoverErr *service.UpstreamFailoverError) int {
 	// Once output is committed, continue on a different account rather than
 	// spending the pre-output retry budget on the same broken stream.
-	if failoverErr != nil && (failoverErr.IsCredentialFailure() || failoverErr.SafeToFailoverAfterWrite || failoverErr.SameAccountRetryBudgetExhausted || failoverErr.Reason == service.AnthropicMessagesForeignOAuthReason) {
+	if failoverErr != nil && (failoverErr.IsCredentialFailure() || failoverErr.IsOpenAIRequestBodyTooLarge() || failoverErr.SafeToFailoverAfterWrite || failoverErr.SameAccountRetryBudgetExhausted || failoverErr.Reason == service.AnthropicMessagesForeignOAuthReason) {
 		return 0
 	}
 	if isPoolHTTPStatusFailure(account, failoverErr) {
 		if failoverErr.RetryableOnSameAccount && account.IsPoolModeRetryableStatus(failoverErr.StatusCode) {
-			return account.GetPoolModeRetryCount()
+			return effectiveSameAccountRetryLimit(failoverErr, account)
 		}
 		return 0
 	}
 	limit := anyErrorSameAccountRetryLimit(ctx, cfg, failoverErr)
 	if failoverErr != nil && failoverErr.RetryableOnSameAccount && account != nil {
-		limit = max(limit, account.GetPoolModeRetryCount())
+		poolLimit := effectiveSameAccountRetryLimit(failoverErr, account)
+		if poolLimit > limit {
+			limit = poolLimit
+		}
+	}
+	if failoverErr != nil && limit > 0 {
+		if capLimit := failoverErr.EffectiveSameAccountRetryCap(); capLimit > 0 && capLimit < limit {
+			limit = capLimit
+		}
 	}
 	return limit
 }

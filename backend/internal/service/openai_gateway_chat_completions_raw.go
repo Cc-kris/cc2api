@@ -307,16 +307,11 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 			})
 			s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.StatusCode, resp.Header, respBody)
 			if s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
-				return nil, &UpstreamFailoverError{
-					StatusCode:             resp.StatusCode,
-					ResponseBody:           respBody,
-					ResponseHeaders:        resp.Header.Clone(),
-					RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
-				}
+				return nil, newGrokUpstreamFailoverError(account, resp.StatusCode, resp.Header, respBody)
 			}
 			return s.handleChatCompletionsErrorResponse(resp, c, account)
 		}
-		if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) {
+		if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) && !isOpenAIContextWindowError(upstreamMsg, respBody) && !isOpenAIRequestBodyTooLargeError(resp.StatusCode, upstreamMsg, respBody) {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			return nil, poolModeStatusFailover(resp, account)
 		}
@@ -350,12 +345,9 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 				Message:            upstreamMsg,
 				Detail:             upstreamDetail,
 			})
-			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
-			return nil, &UpstreamFailoverError{
-				StatusCode:             resp.StatusCode,
-				ResponseBody:           respBody,
-				RetryableOnSameAccount: account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody),
-			}
+			shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, upstreamModel)
+			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody))
+			return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, shouldDisable, retryableOnSameAccount)
 		}
 		return s.handleChatCompletionsErrorResponse(resp, c, account)
 	}
@@ -434,6 +426,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	pendingLines := make([]string, 0, 8)
 	refusalDetector := newOpenAIChatSilentRefusalDetector()
 	requireUsage := requiresBillableGrokChatUsage(account, originalModel, billingModel, upstreamModel, channelRequestedModelFromGin(c))
+	var terminal openAIRawStreamTerminalState
 
 	writeLine := func(line string) {
 		if clientDisconnected {
@@ -476,7 +469,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	for scanner.Scan() {
 		line := scanner.Text()
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
-			if strings.TrimSpace(payload) == "[DONE]" {
+			trimmedPayload := strings.TrimSpace(payload)
+			terminal.ObserveDataLine(trimmedPayload)
+			if trimmedPayload == "[DONE]" {
 				if lacksUsage() {
 					return nil, missingUsage()
 				}
@@ -503,6 +498,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 					firstTokenMs = &elapsed
 				}
 			}
+		} else {
+			terminal.ObserveNonDataLine(line)
 		}
 		refusalDetector.ObserveSSELine(line)
 
@@ -518,20 +515,74 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
-	if lacksUsage() && scanner.Err() == nil {
+	resultWithUsage := func() *OpenAIForwardResult {
+		return &OpenAIForwardResult{
+			RequestID:                   requestID,
+			Usage:                       usage,
+			Model:                       originalModel,
+			BillingModel:                billingModel,
+			UpstreamModel:               upstreamModel,
+			UpstreamResponseModel:       ObservedUpstreamResponseModel(c),
+			UpstreamResponseServiceTier: tierObserver.ServiceTier(),
+			ReasoningEffort:             reasoningEffort,
+			ServiceTier:                 serviceTier,
+			Stream:                      true,
+			Duration:                    time.Since(startTime),
+			FirstTokenMs:                firstTokenMs,
+		}
+	}
+
+	scanErr := scanner.Err()
+	if lacksUsage() && scanErr == nil {
 		return nil, missingUsage()
 	}
-	if err := scanner.Err(); err != nil {
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			logger.L().Warn("openai chat_completions raw: stream read error",
-				zap.Error(err),
-				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
-			)
+	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
+		logger.L().Warn("openai chat_completions raw: stream read error",
+			zap.Error(scanErr),
+			zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
+		)
+	}
+	if scanErr == nil && !clientDisconnected && !clientOutputStarted && refusalDetector.IsSilentRefusal() {
+		return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
+	}
+
+	var reqCtx context.Context
+	if c != nil && c.Request != nil {
+		reqCtx = c.Request.Context()
+	}
+	clientAborted := clientDisconnected ||
+		errors.Is(scanErr, context.Canceled) ||
+		errors.Is(scanErr, context.DeadlineExceeded) ||
+		(reqCtx != nil && reqCtx.Err() != nil)
+
+	if !clientAborted && (terminal.IsTruncated() || (scanErr != nil && !terminal.Terminated())) {
+		cause := scanErr
+		if cause == nil {
+			cause = ErrOpenAIUpstreamStreamTruncated
 		}
-	} else if !clientDisconnected && !clientOutputStarted {
-		if refusalDetector.IsSilentRefusal() {
-			return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
+		logger.L().Warn("openai chat_completions raw: upstream stream truncated before terminal chunk",
+			zap.Error(cause),
+			zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
+			zap.Int64("account_id", account.ID),
+			zap.String("upstream_model", upstreamModel),
+			zap.Bool("saw_sse_data", terminal.sawDataLine),
+			zap.Bool("saw_non_sse_content", terminal.sawNonSSEContent),
+			zap.Bool("client_output_started", clientOutputStarted),
+		)
+		if !clientOutputStarted {
+			return nil, newOpenAIRawStreamTruncatedFailoverError(c, account, requestID, cause)
 		}
+		classifiedErr := newOpenAIUpstreamStreamReadError(cause)
+		recordOpenAIRawStreamTruncation(c, account, requestID, cause, "http_error")
+		if c != nil {
+			if code, message, ok := OpenAIUpstreamStreamReadErrorDetails(classifiedErr); ok {
+				MarkOpsStreamFailure(c, "upstream_error", code, message, http.StatusBadGateway)
+			}
+		}
+		return resultWithUsage(), classifiedErr
+	}
+
+	if scanErr == nil && !clientDisconnected && !clientOutputStarted {
 		if len(pendingLines) > 0 {
 			writeStreamHeaders()
 			for _, pending := range pendingLines {
@@ -551,20 +602,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
-	return &OpenAIForwardResult{
-		RequestID:                   requestID,
-		Usage:                       usage,
-		Model:                       originalModel,
-		BillingModel:                billingModel,
-		UpstreamModel:               upstreamModel,
-		UpstreamResponseModel:       ObservedUpstreamResponseModel(c),
-		UpstreamResponseServiceTier: tierObserver.ServiceTier(),
-		ReasoningEffort:             reasoningEffort,
-		ServiceTier:                 serviceTier,
-		Stream:                      true,
-		Duration:                    time.Since(startTime),
-		FirstTokenMs:                firstTokenMs,
-	}, nil
+	return resultWithUsage(), nil
 }
 
 // ensureOpenAIChatStreamUsage 确保 raw Chat Completions 流式请求会让上游返回 usage。

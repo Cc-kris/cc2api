@@ -8,6 +8,7 @@ import (
 )
 
 type upstreamErrorModelKey struct{}
+type upstreamErrorCanonicalModelKey struct{}
 type upstreamErrorOutcomeKey struct{}
 type upstreamErrorOutcome struct{ modelOnly bool }
 
@@ -19,6 +20,24 @@ func withUpstreamErrorRequestedModel(ctx context.Context, requestedModel string)
 		return context.WithValue(ctx, upstreamErrorModelKey{}, model)
 	}
 	return ctx
+}
+
+func withUpstreamErrorCanonicalModel(ctx context.Context, canonicalModel string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if model := strings.TrimSpace(canonicalModel); model != "" {
+		return context.WithValue(ctx, upstreamErrorCanonicalModelKey{}, model)
+	}
+	return ctx
+}
+
+func upstreamErrorCanonicalModel(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	model, _ := ctx.Value(upstreamErrorCanonicalModelKey{}).(string)
+	return strings.TrimSpace(model)
 }
 
 func upstreamErrorModelContext(ctx context.Context, models []string) context.Context {
@@ -36,6 +55,9 @@ func upstreamErrorRequestedModel(ctx context.Context) string {
 }
 
 func upstreamErrorModel(ctx context.Context, account *Account) string {
+	if canonical := upstreamErrorCanonicalModel(ctx); canonical != "" {
+		return canonical
+	}
 	model := upstreamErrorRequestedModel(ctx)
 	if account != nil && model != "" {
 		model = account.GetMappedModel(model)

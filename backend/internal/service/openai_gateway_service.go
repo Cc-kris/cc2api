@@ -419,6 +419,21 @@ type OpenAIForwardResult struct {
 	wsReplayInputExists bool
 }
 
+// SucceededForScheduling reports whether the forward attempt completed without
+// an upstream terminal failure event so model-scoped transient failure streaks
+// are only cleared on genuine success.
+func (r *OpenAIForwardResult) SucceededForScheduling() bool {
+	if r == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(r.UpstreamTerminalEvent)) {
+	case "response.failed", "error":
+		return false
+	default:
+		return true
+	}
+}
+
 type OpenAIWSRetryMetricsSnapshot struct {
 	RetryAttemptsTotal            int64 `json:"retry_attempts_total"`
 	RetryBackoffMsTotal           int64 `json:"retry_backoff_ms_total"`
@@ -541,6 +556,7 @@ type OpenAIGatewayService struct {
 	openaiWSPassthroughDialer     openAIWSClientDialer
 	openaiAccountStats            *openAIAccountRuntimeStats
 	openaiModelTransient          *openAIAccountModelTransientState
+	openaiModelTransientOnce      sync.Once
 
 	openaiWSFallbackUntil               sync.Map // key: int64(accountID), value: time.Time
 	openaiHTTPRetryOnce                 sync.Map // key: int64(accountID), value: struct{}; prevents recursive stream reconnect retry
@@ -1780,7 +1796,7 @@ func isOpenAIAccountEligibleForRequest(account *Account, requestedModel string, 
 }
 
 func isOpenAIAccountEligibleForRequestWithContext(ctx context.Context, account *Account, requestedModel string, requireCompact bool) bool {
-	if account == nil || !account.IsSchedulable() || !account.IsOpenAI() || openAIRequestModelRateLimited(account, requestedModel, requireCompact) {
+	if account == nil || !account.IsSchedulable() || !account.IsOpenAI() || openAIRequestModelRateLimitedWithContext(ctx, account, requestedModel, requireCompact) {
 		return false
 	}
 	if paused, reason := shouldAutoPauseOpenAIAccountByQuota(ctx, account); paused {
@@ -2041,7 +2057,7 @@ func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsOnce(ctx conte
 	}
 
 	if selected == nil {
-		return nil, openAISelectionModelCooldownError(noAvailableOpenAISelectionError(requestedModel, compactBlocked), accounts, requestedModel, requireCompact, excludedIDs)
+		return nil, openAISelectionModelCooldownErrorWithContext(ctx, noAvailableOpenAISelectionError(requestedModel, compactBlocked), accounts, requestedModel, requireCompact, excludedIDs)
 	}
 
 	if req.Controls.LowUpstreamRatePriorityEnabled {
@@ -2103,7 +2119,7 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 	if !isOpenAIAccountEligibleForRequestWithContext(ctx, account, requestedModel, false) {
 		return nil
 	}
-	if s.isOpenAIAccountRuntimeBlocked(account) {
+	if s.isOpenAIAccountRequestRuntimeBlocked(account, requestedModel) {
 		_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 		return nil
 	}
@@ -2406,7 +2422,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 					} else if !isCompositeAccountModelRouteAllowed(ctx, account) {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
-					} else if s.isOpenAIAccountRuntimeBlocked(account) {
+					} else if s.isOpenAIAccountRequestRuntimeBlocked(account, requestedModel) {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 					} else if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, account, requestedModel, requireCompact) {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
@@ -2460,7 +2476,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		if !acc.IsSchedulable() {
 			continue
 		}
-		if s.isOpenAIAccountRuntimeBlocked(acc) {
+		if s.isOpenAIAccountRequestRuntimeBlocked(acc, requestedModel) {
 			continue
 		}
 		if paused, reason := shouldAutoPauseOpenAIAccountByQuota(ctx, acc); paused {
@@ -2473,7 +2489,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		if vetoed, _ := openAIImageSizeVetoReason(ctx, acc); vetoed {
 			continue
 		}
-		if requestedModel != "" && (!supportsOpenAIRequestModel(acc, requestedModel, requireCompact) || openAIRequestModelRateLimited(acc, requestedModel, requireCompact)) {
+		if (requestedModel != "" && !supportsOpenAIRequestModel(acc, requestedModel, requireCompact)) || openAIRequestModelRateLimitedWithContext(ctx, acc, requestedModel, requireCompact) {
 			continue
 		}
 		if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, acc, requestedModel, requireCompact) {
@@ -2487,7 +2503,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	}
 
 	if len(candidates) == 0 {
-		return nil, openAISelectionModelCooldownError(ErrNoAvailableAccounts, accounts, requestedModel, requireCompact, excludedIDs)
+		return nil, openAISelectionModelCooldownErrorWithContext(ctx, ErrNoAvailableAccounts, accounts, requestedModel, requireCompact, excludedIDs)
 	}
 
 	accountLoads := make([]AccountWithConcurrency, 0, len(candidates))
@@ -2724,7 +2740,7 @@ func (s *OpenAIGatewayService) resolveFreshSchedulableOpenAIAccount(ctx context.
 	if (s.rateLimitService != nil && s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, fresh)) || !isOpenAIAccountEligibleForRequestWithContext(ctx, fresh, requestedModel, requireCompact) {
 		return nil
 	}
-	if s.isOpenAIAccountRuntimeBlocked(fresh) {
+	if s.isOpenAIAccountRequestRuntimeBlocked(fresh, requestedModel) {
 		return nil
 	}
 	if s.isOpenAIProxyStreamQuarantined(ctx, fresh) {
@@ -2776,7 +2792,7 @@ func (s *OpenAIGatewayService) validateOpenAIDBAccount(ctx context.Context, late
 	if s.isOpenAITeamDurablyBlocked(ctx, latest) {
 		return nil
 	}
-	if s.isOpenAIAccountRuntimeBlocked(latest) {
+	if s.isOpenAIAccountRequestRuntimeBlocked(latest, requestedModel) {
 		return nil
 	}
 	if s.isOpenAIProxyStreamQuarantined(ctx, latest) {
@@ -2959,6 +2975,18 @@ func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(ctx context.
 	if detected, _, _ := detectOpenAICyberPolicy(upstreamBody); detected {
 		return false
 	}
+	// 上下文超限是确定性请求失败，换号无意义且不能降账号健康
+	if isOpenAIContextWindowError(upstreamMsg, upstreamBody) {
+		return false
+	}
+	// 非上下文窗口 413 属于账号/网关侧请求体上限，必须禁同号重试并切到其他账号
+	if isOpenAIRequestBodyTooLargeError(statusCode, upstreamMsg, upstreamBody) {
+		return true
+	}
+	// 请求级容量削减应允许按故障转移策略恢复
+	if isOpenAIRequestScopedCapacityShed(upstreamMsg, upstreamBody) {
+		return true
+	}
 	// 内容审核 / 图片用户错误：换号无意义，直接返回给用户（不受任意错误换号开关影响）
 	if statusCode < 500 && isUserContentRejectionBody(upstreamBody) {
 		return false
@@ -2997,9 +3025,11 @@ func (s *OpenAIGatewayService) clearOpenAIHTTPStreamRetry(accountID int64) {
 	s.openaiHTTPRetryOnce.Delete(accountID)
 }
 
-func (s *OpenAIGatewayService) handleFailoverSideEffects(ctx context.Context, resp *http.Response, account *Account) {
-	body, _ := s.readUpstreamErrorBodyWithError(resp)
-	s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body)
+func (s *OpenAIGatewayService) handleFailoverSideEffects(ctx context.Context, resp *http.Response, account *Account, responseBody []byte, canonicalModel ...string) bool {
+	if resp == nil {
+		return false
+	}
+	return s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, responseBody, canonicalModel...)
 }
 
 func applyCodexClientMetadataToBody(body []byte, account *Account) ([]byte, bool, error) {
@@ -3048,6 +3078,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	apiKeyID := getAPIKeyIDFromContext(c)
 	logCodexCLIOnlyDetection(ctx, c, account, apiKeyID, restrictionResult, body)
 	if restrictionResult.Enabled && !restrictionResult.Matched {
+		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
 		writeOpenAIJSONResponse(c, http.StatusForbidden, gin.H{
 			"error": gin.H{
 				"type":    "forbidden_error",
@@ -3197,6 +3228,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// 当前仅支持 WSv2；WSv1 命中时直接返回错误，避免出现“配置可开但行为不确定”。
 	if wsDecision.Transport == OpenAIUpstreamTransportResponsesWebsocket {
 		if c != nil {
+			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
 			writeOpenAIJSONResponse(c, http.StatusBadRequest, gin.H{
 				"error": gin.H{
 					"type":    "invalid_request_error",
@@ -3430,7 +3462,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// (possibly multi-megabyte) payload.
 	imagePermissionIntent, imageIntent := openAIPassthroughImageIntent(reqModel, body, !imageGenerationAllowed)
 	if imagePermissionIntent && !imageGenerationAllowed {
-		setOpsUpstreamError(c, http.StatusForbidden, ImageGenerationPermissionMessage(), "")
+		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
 		writeOpenAIJSONResponse(c, http.StatusForbidden, gin.H{
 			"error": gin.H{
 				"type":    "permission_error",
@@ -3469,7 +3501,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// The body-based explicit intent was already decided above; after mapping
 	// only the model name can newly become an image model.
 	if !imageGenerationAllowed && IsImageGenerationPermissionIntent(openAIResponsesEndpoint, billingModel, nil) {
-		setOpsUpstreamError(c, http.StatusForbidden, ImageGenerationPermissionMessage(), "")
+		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
 		writeOpenAIJSONResponse(c, http.StatusForbidden, gin.H{"error": gin.H{
 			"type": "permission_error", "message": ImageGenerationPermissionMessage(),
 		}})
@@ -3844,7 +3876,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			(reqBody != nil && IsImageGenerationPermissionIntentMap(openAIResponsesEndpoint, "", reqBody))
 	}
 	if !imageGenerationAllowed && imagePermissionIntent {
-		setOpsUpstreamError(c, http.StatusForbidden, ImageGenerationPermissionMessage(), "")
+		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
 		writeOpenAIJSONResponse(c, http.StatusForbidden, gin.H{
 			"error": gin.H{
 				"type":    "permission_error",
@@ -4337,7 +4369,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				}
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Skip non-WSv2 invalid_encrypted_content retry because encrypted reasoning items are missing (account: %s)", account.Name)
 			}
-			if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) {
+			if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) && !isOpenAIContextWindowError(upstreamMsg, respBody) && !isOpenAIRequestBodyTooLargeError(resp.StatusCode, upstreamMsg, respBody) {
 				return nil, poolModeStatusFailover(resp, account)
 			}
 			if s.shouldFailoverOpenAIUpstreamResponse(ctx, resp.StatusCode, upstreamMsg, respBody) {
@@ -4362,9 +4394,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					Detail:             upstreamDetail,
 				})
 
-				s.handleFailoverSideEffects(ctx, resp, account)
-				retryableOnSameAccount := account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody))
-				return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, false, retryableOnSameAccount)
+				shouldDisable := s.handleFailoverSideEffects(ctx, resp, account, respBody, upstreamModel)
+				retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody))
+				return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, shouldDisable, retryableOnSameAccount)
 			}
 			// cyber_policy：标记供 handler 事后审计/计费/会话屏蔽，错误体按上游原样透传。
 			if detected, code, msg := detectOpenAICyberPolicy(respBody); detected {
@@ -4597,7 +4629,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 	}
 	if imagePermissionIntent {
-		setOpsUpstreamError(c, http.StatusForbidden, ImageGenerationPermissionMessage(), "")
+		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
 		writeOpenAIJSONResponse(c, http.StatusForbidden, gin.H{
 			"error": gin.H{
 				"type":    "permission_error",
@@ -4724,6 +4756,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			if requestRecoveryRetried && !compactRetried {
 				return nil, err
 			}
+			if isExplicitOpenAICompactRequest(c, body) && !openAIUnarySSEAlreadyCommitted(c) && (c == nil || c.Writer == nil || !c.Writer.Written()) {
+				return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
+			}
 			safeErr := sanitizeUpstreamErrorMessage(err.Error())
 			setOpsUpstreamError(c, 0, safeErr, "")
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -4767,14 +4802,19 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				continue
 			}
 		}
+		var errBodyReadErr error
+		isCompactPreCommit := isExplicitOpenAICompactRequest(c, body) && !openAIUnarySSEAlreadyCommitted(c) && (c == nil || c.Writer == nil || !c.Writer.Written())
 		if resp.StatusCode == http.StatusBadRequest || (resp.StatusCode == http.StatusNotFound &&
-			compactFallbackTarget(c, account, reqModel, body, compactRetried) != "") {
+			s.resolveOpenAICompactFallbackTarget(c, account, reqModel, body, compactRetried) != "") {
 			errBody, readErr := s.readUpstreamErrorBodyWithError(resp)
 			_ = resp.Body.Close()
+			if readErr != nil {
+				errBodyReadErr = readErr
+			}
 			if readErr == nil && retryCompact(resp, resp.StatusCode, errBody) {
 				continue
 			}
-			if readErr != nil && resp.StatusCode == http.StatusBadRequest && !requestRecoveryRetried {
+			if readErr != nil && (isCompactPreCommit || (resp.StatusCode == http.StatusBadRequest && !requestRecoveryRetried)) {
 				return nil, readErr
 			}
 			resp.Body = io.NopCloser(bytes.NewReader(errBody))
@@ -4817,6 +4857,12 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			// error body for existing passthrough policy when no code matched.
 			errBody, readErr := s.readUpstreamErrorBodyWithError(resp)
 			_ = resp.Body.Close()
+			if readErr != nil {
+				errBodyReadErr = readErr
+				if isCompactPreCommit {
+					return nil, readErr
+				}
+			}
 			if readErr == nil {
 				if accessErr := s.handleOpenAIHTTPAccessState(ctx, c, account, resp, errBody, true); accessErr != nil {
 					return nil, accessErr
@@ -4831,7 +4877,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if resp.StatusCode == 400 {
 			errBody, _ := s.readUpstreamErrorBodyWithError(resp)
 			rawMessage := extractUpstreamErrorMessage(errBody)
-			contextWindow := isOpenAIContextWindowErrorLocal(rawMessage, errBody)
+			contextWindow := isOpenAIContextWindowError(rawMessage, errBody)
 			if contextWindow || (!isOpenAITransientProcessingError(resp.StatusCode, rawMessage, errBody) && !isOpenAIModelUnavailableError(errBody)) {
 				upstreamMsg := sanitizeUpstreamErrorMessage(rawMessage)
 				setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
@@ -4846,6 +4892,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 					// Keep the 400 and the actionable context-window explanation without
 					// exposing provider-supplied text to the caller.
 					writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, resp.Header, "The input exceeds the context window")
+					return nil, wrapOpenAIContextWindowError(fmt.Errorf("upstream rejected request: %d", resp.StatusCode))
 				} else if !writeOpenAICompactSSEBridge(c, resp.StatusCode, errBody) {
 					// Every other non-failover 400 here is a deterministic client fault:
 					// structured and message-only bodies both collapse into the generic
@@ -4859,25 +4906,32 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			}
 			resp.Body = io.NopCloser(bytes.NewReader(errBody))
 		}
-		if account.IsPoolMode() && resp.StatusCode >= 400 && account.IsPoolModeRetryableStatus(resp.StatusCode) && !peekUserContentRejection(resp) {
-			return nil, poolModeStatusFailover(resp, account)
-		}
 		if resp.StatusCode >= 400 {
-			// 透传模式默认保持原样代理；但 429/529 属于网关必须兜底的
-			// 上游容量类错误，应先触发多账号 failover 以维持基础 SLA。
-			if shouldFailoverOpenAIPassthroughResponse(resp.StatusCode) {
-				return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body)
+			errBody, readErr := s.readUpstreamErrorBodyWithError(resp)
+			_ = resp.Body.Close()
+			if readErr == nil {
+				readErr = errBodyReadErr
+			}
+			if readErr != nil && isExplicitOpenAICompactRequest(c, body) && !openAIUnarySSEAlreadyCommitted(c) && (c == nil || c.Writer == nil || !c.Writer.Written()) {
+				return nil, readErr
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(errBody))
+			if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(errBody) && !isOpenAIContextWindowError("", errBody) && !isOpenAIRequestBodyTooLargeError(resp.StatusCode, "", errBody) {
+				return nil, poolModeStatusFailover(resp, account)
+			}
+			isCompactPreCommit5xx := isExplicitOpenAICompactRequest(c, body) && !openAIUnarySSEAlreadyCommitted(c) && (c == nil || c.Writer == nil || !c.Writer.Written()) &&
+				(resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout)
+			// 透传模式默认保持原样代理；容量错误、413 请求体限制、Compact 提交前 502/503/504
+			// 以及 API-key 瞬时 5xx 应先触发多账号 failover，且此时尚未写入下游响应。
+			if isCompactPreCommit5xx || shouldFailoverOpenAIPassthroughResponse(account, resp.StatusCode, errBody) {
+				return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body, errBody)
 			}
 			if failoverOnAnyHTTPError(ctx, s.cfg, resp.StatusCode) {
-				// 先读出错误体判断是否为内容审核/用户错误（这类不换号），再重新包装供后续处理读取
-				errBody, _ := s.readUpstreamErrorBodyWithError(resp)
-				_ = resp.Body.Close()
-				resp.Body = io.NopCloser(bytes.NewReader(errBody))
-				if !isUserContentRejectionBody(errBody) {
-					return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body)
+				if !isUserContentRejectionBody(errBody) && !isOpenAIContextWindowError("", errBody) {
+					return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body, errBody)
 				}
 			}
-			return nil, s.handleErrorResponsePassthrough(ctx, resp, c, account, body)
+			return nil, s.handleErrorResponsePassthrough(ctx, resp, c, account, body, errBody)
 		}
 		if mapping, ok := openAIResponsesClientToolMapping(c); ok && clientRequestedStream && reqStream && isEventStreamResponse(resp.Header) {
 			maxLineSize := defaultMaxLineSize
@@ -5133,9 +5187,37 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	return req, nil
 }
 
-func shouldFailoverOpenAIPassthroughResponse(statusCode int) bool {
+func shouldFailoverOpenAIPassthroughResponse(account *Account, statusCode int, responseBody []byte) bool {
+	if hit, _, _ := detectOpenAICyberPolicy(responseBody); hit {
+		return false
+	}
+	if isOpenAIContextWindowError("", responseBody) {
+		return false
+	}
+	if isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {
+		return true
+	}
+	if isOpenAIRequestBodyTooLargeError(statusCode, "", responseBody) {
+		return true
+	}
+	if isOpenAIRequestScopedCapacityShed("", responseBody) {
+		return true
+	}
+	if account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode) {
+		return true
+	}
 	switch statusCode {
 	case http.StatusTooManyRequests, 529:
+		return true
+	}
+	if account == nil || account.Type != AccountTypeAPIKey {
+		return false
+	}
+	switch statusCode {
+	case http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
 		return true
 	default:
 		return false
@@ -5148,8 +5230,14 @@ func (s *OpenAIGatewayService) handleFailoverErrorResponsePassthrough(
 	c *gin.Context,
 	account *Account,
 	requestBody []byte,
+	preReadBody ...[]byte,
 ) error {
-	body, _ := s.readUpstreamErrorBodyWithError(resp)
+	var body []byte
+	if len(preReadBody) > 0 {
+		body = preReadBody[0]
+	} else {
+		body, _ = s.readUpstreamErrorBodyWithError(resp)
+	}
 	body = s.redactAgentIdentitySensitiveBody(ctx, account, body)
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
@@ -5164,7 +5252,9 @@ func (s *OpenAIGatewayService) handleFailoverErrorResponsePassthrough(
 	}
 	setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, upstreamDetail)
 	logOpenAIInstructionsRequiredDebug(ctx, c, account, resp.StatusCode, upstreamMsg, requestBody, body)
-	_ = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body)
+	reqModel := strings.TrimSpace(gjson.GetBytes(requestBody, "model").String())
+	canonicalModel := canonicalOpenAIAccountSchedulingModel(account, reqModel)
+	shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, canonicalModel)
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 		ProxyID:              opsUpstreamProxyID(account),
 		ProxyName:            opsUpstreamProxyName(account),
@@ -5179,11 +5269,8 @@ func (s *OpenAIGatewayService) handleFailoverErrorResponsePassthrough(
 		Detail:               upstreamDetail,
 		UpstreamResponseBody: upstreamDetail,
 	})
-	return &UpstreamFailoverError{
-		StatusCode:      resp.StatusCode,
-		ResponseBody:    body,
-		ResponseHeaders: resp.Header.Clone(),
-	}
+	retryableOnSameAccount := !shouldDisable && account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
+	return s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, body, upstreamMsg, shouldDisable, retryableOnSameAccount)
 }
 
 func writeOpenAIPassthroughErrorHeaders(dst, src http.Header) {
@@ -5251,8 +5338,14 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	c *gin.Context,
 	account *Account,
 	requestBody []byte,
+	preReadBody ...[]byte,
 ) error {
-	body, _ := s.readUpstreamErrorBodyWithError(resp)
+	var body []byte
+	if len(preReadBody) > 0 {
+		body = preReadBody[0]
+	} else {
+		body, _ = s.readUpstreamErrorBodyWithError(resp)
+	}
 	body = s.redactAgentIdentitySensitiveBody(ctx, account, body)
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
@@ -5269,7 +5362,9 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	logOpenAIInstructionsRequiredDebug(ctx, c, account, resp.StatusCode, upstreamMsg, requestBody, body)
 	// 透传模式保留原始上游错误响应，但运行态账号状态仍需更新，
 	// 避免粘性路由继续复用刚被限流的账号。
-	_ = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body)
+	reqModel := strings.TrimSpace(gjson.GetBytes(requestBody, "model").String())
+	canonicalModel := canonicalOpenAIAccountSchedulingModel(account, reqModel)
+	_ = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, canonicalModel)
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 		ProxyID:              opsUpstreamProxyID(account),
 		ProxyName:            opsUpstreamProxyName(account),
@@ -5286,7 +5381,11 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	})
 
 	writeSanitizedOpenAIPassthroughError(c, resp.StatusCode, resp.Header)
-	return fmt.Errorf("upstream error: %d (client response sanitized)", resp.StatusCode)
+	err := fmt.Errorf("upstream error: %d (client response sanitized)", resp.StatusCode)
+	if isOpenAIContextWindowError(upstreamMsg, body) {
+		return wrapOpenAIContextWindowError(err)
+	}
+	return err
 }
 
 func isOpenAIPassthroughAllowedRequestHeader(lowerKey string, allowTimeoutHeaders bool) bool {
@@ -5499,7 +5598,7 @@ func openAIStreamFailedEventErrorCode(payload []byte) string {
 // outranks the generic permission wording so it can reach the account failover
 // path instead of being treated as a request-scoped 403.
 func openAIStreamFailedEventSemanticStatus(payload []byte, message string) int {
-	if isOpenAIContextWindowErrorLocal(message, payload) {
+	if isOpenAIContextWindowError(message, payload) {
 		return http.StatusBadRequest
 	}
 	code := openAIStreamFailedEventErrorCode(payload)
@@ -5589,6 +5688,10 @@ func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool 
 	if detected, _, _ := detectOpenAICyberPolicy(payload); detected {
 		return false
 	}
+	// 上下文窗口超限属于确定性请求错误，绝不换号
+	if isOpenAIContextWindowError(message, payload) {
+		return false
+	}
 	// response.failed 承载于 HTTP 200。限流语义优先于 invalid_request 这类通用 type，
 	// 让它和普通 HTTP 429 一样进入 429 重试策略（上游 85a27fae3）。
 	if openAIStreamFailureStatus(payload, message) == http.StatusTooManyRequests {
@@ -5625,6 +5728,14 @@ func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool 
 	return true
 }
 
+func openAIStreamFailedEventRetryableOnSameAccount(account *Account, payload []byte, message string) bool {
+	if account == nil || !account.IsPoolMode() {
+		return false
+	}
+	statusCode := openAIStreamFailureStatus(payload, message)
+	return account.IsPoolModeRetryableStatus(statusCode) || isOpenAITransientProcessingError(http.StatusBadRequest, message, payload)
+}
+
 // handleOpenAIStreamTerminalAccountSideEffects applies account-wide health
 // updates for a terminal failure that was already delivered (or is about to be
 // synthesized) on a committed stream. Callers invoke it once per turn so a bare
@@ -5635,6 +5746,7 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
 	payload []byte,
 	message string,
 	headers http.Header,
+	canonicalModel ...string,
 ) (int, bool) {
 	statusCode := openAIStreamFailureStatus(payload, message)
 	switch statusCode {
@@ -5643,12 +5755,27 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
 			return statusCode, false
 		}
 		fallthrough
+	case http.StatusServiceUnavailable:
+		if statusCode == http.StatusServiceUnavailable && (account == nil || account.Platform != PlatformOpenAI || !isOpenAIRequestScopedCapacityShed(message, payload)) {
+			return statusCode, false
+		}
+		fallthrough
 	case http.StatusUnauthorized, http.StatusTooManyRequests, 529:
 		var ctx context.Context = context.Background()
 		if c != nil && c.Request != nil {
 			ctx = c.Request.Context()
 		}
-		return statusCode, s.handleOpenAIAccountUpstreamError(ctx, account, statusCode, headers, payload)
+		model := firstRequestedModel(canonicalModel)
+		if model == "" {
+			model = firstNonEmpty(gjson.GetBytes(payload, "model").String(), gjson.GetBytes(payload, "response.model").String())
+		}
+		accountHeaders := headers
+		if statusCode == http.StatusTooManyRequests {
+			// 普通模型的流式 429 不能继承外层 HTTP 200 的全局 quota 快照；
+			// 只有 OAuth/SetupToken 的 Spark 配额 429 才需要保留 headers 读取明确的 5h/7d reset。
+			accountHeaders = openAIWSSemantic429Headers(account, model, headers)
+		}
+		return statusCode, s.handleOpenAIAccountUpstreamError(ctx, account, statusCode, accountHeaders, payload, model)
 	default:
 		return statusCode, false
 	}
@@ -5663,18 +5790,28 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverError(
 	message string,
 	responseHeaders ...http.Header,
 ) *UpstreamFailoverError {
+	return s.newOpenAIStreamFailoverErrorWithModel(c, account, passthrough, upstreamRequestID, payload, message, "", responseHeaders...)
+}
+
+func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(
+	c *gin.Context,
+	account *Account,
+	passthrough bool,
+	upstreamRequestID string,
+	payload []byte,
+	message string,
+	canonicalModel string,
+	responseHeaders ...http.Header,
+) *UpstreamFailoverError {
 	message = sanitizeUpstreamErrorMessage(strings.TrimSpace(message))
 	if message == "" {
 		message = "OpenAI stream disconnected before completion"
 	}
-	// 流内 failed 事件承载于 HTTP 200，响应头是正常配额快照而非限流信号，
-	// 不写账号级限流/封禁状态；重试与切号由 failover 引擎按
-	// StatusCode/RetryableOnSameAccount 决定。
-	statusCode := openAIStreamFailureStatus(payload, message)
 	var headers http.Header
 	if len(responseHeaders) > 0 && responseHeaders[0] != nil {
 		headers = responseHeaders[0].Clone()
 	}
+	statusCode, shouldDisable := s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payload, message, headers, canonicalModel)
 	detail := ""
 	if len(payload) > 0 && s != nil && s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
 		maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
@@ -5713,16 +5850,25 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverError(
 			"message": message,
 		},
 	})
-	return &UpstreamFailoverError{
-		StatusCode:             statusCode,
-		ResponseBody:           body,
-		ResponseHeaders:        headers,
-		RetryableOnSameAccount: account != nil && account.IsPoolMode(),
+	retryableOnSameAccount := openAIStreamFailedEventRetryableOnSameAccount(account, payload, message)
+	classificationHeaders := headers
+	if statusCode == http.StatusTooManyRequests {
+		model := strings.TrimSpace(canonicalModel)
+		if model == "" {
+			model = firstNonEmpty(gjson.GetBytes(payload, "model").String(), gjson.GetBytes(payload, "response.model").String())
+		}
+		classificationHeaders = openAIWSSemantic429Headers(account, model, headers)
 	}
+	failoverErr := s.newOpenAIAccountFailoverErrorWithClassificationHeaders(account, statusCode, headers, classificationHeaders, payload, message, shouldDisable, retryableOnSameAccount)
+	if failoverErr.IsCredentialFailure() || failoverErr.RequestScopedTransient {
+		return failoverErr
+	}
+	failoverErr.ResponseBody = body
+	return failoverErr
 }
 
-func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(c *gin.Context, resp *http.Response, account *Account, passthrough bool, terminalType string, payload []byte, message string) *UpstreamFailoverError {
-	if account == nil || openAIUnarySSEAlreadyCommitted(c) || isOpenAIContextWindowErrorLocal(message, payload) {
+func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(c *gin.Context, resp *http.Response, account *Account, passthrough bool, terminalType string, payload []byte, message string, canonicalModel ...string) *UpstreamFailoverError {
+	if account == nil || openAIUnarySSEAlreadyCommitted(c) || isOpenAIContextWindowError(message, payload) {
 		return nil
 	}
 	// 检测 cyber_policy 并标记
@@ -5747,7 +5893,7 @@ func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(c *gin.Contex
 		headers = resp.Header
 		requestID = strings.TrimSpace(resp.Header.Get("x-request-id"))
 	}
-	return s.newOpenAIStreamFailoverError(c, account, passthrough, requestID, payload, message, headers)
+	return s.newOpenAIStreamFailoverErrorWithModel(c, account, passthrough, requestID, payload, message, firstRequestedModel(canonicalModel), headers)
 }
 
 func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
@@ -5763,7 +5909,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	// Snapshot the effective model for this attempt's Ops attribution.
 	SetOpsUpstreamModel(c, mappedModel)
 	// V04：仅守护首个有效输出之前的空闲/无输出前缀；之后归原有流处理器与计费。
-	if err := s.guardResponsesFirstOutput(ctx, resp, c, account, true); err != nil {
+	if err := s.guardResponsesFirstOutput(ctx, resp, c, account, true, mappedModel); err != nil {
 		return nil, err
 	}
 	writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -5786,6 +5932,12 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
+	// 首条真实客户端输出前启动 SSE 心跳保活，避免长思考/代理缓冲导致客户端超时断开；
+	// 心跳字节由 OpenAICompactKeepaliveAdjustedWrittenSize 排除，不触发 clientOutputStarted。
+	stopPreOutputKeepalive := func() {}
+	if s.cfg != nil && s.cfg.Gateway.StreamKeepaliveInterval > 0 {
+		stopPreOutputKeepalive = startOpenAISSEKeepalive(c, time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)
+	}
 
 	usage := &OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
@@ -5797,6 +5949,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	terminalEventType := ""
 	var billingPayload []byte
 	sawFailedEvent := false
+	sawContextWindowFailure := false
 	failedMessage := ""
 	clientOutputStarted := false
 	responseID := ""
@@ -5826,6 +5979,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 	}
 	defer func() {
+		stopPreOutputKeepalive()
 		// On a nonterminal EOF/read error the handler may append response.failed.
 		// Separate it from an already-written residual; never release pendingLines
 		// here, since a staged preamble must remain eligible for failover.
@@ -5993,6 +6147,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					continue
 				}
 				failedMessage = extractOpenAISSEErrorMessage(dataBytes)
+				if isOpenAIContextWindowError(failedMessage, dataBytes) {
+					sawContextWindowFailure = true
+				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
 				if !outputStarted {
 					// Account access state is an account-level fact and outranks a
@@ -6002,7 +6159,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 							return resultWithUsage(), s.newOpenAIAccountAccessStateFailover(ctx, c, account, http.StatusForbidden, upstreamRequestID, true)
 						}
 					} else if !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
-						return resultWithUsage(), s.newOpenAIStreamFailoverError(c, account, true, upstreamRequestID, dataBytes, failedMessage, resp.Header)
+						return resultWithUsage(), s.newOpenAIStreamFailoverErrorWithModel(c, account, true, upstreamRequestID, dataBytes, failedMessage, mappedModel, resp.Header)
 					}
 					if !cyberHit {
 						if ruleErr := writeOpenAIResponseFailedRule(c, account, true, upstreamRequestID, dataBytes, writeChatCompletionsError); ruleErr != nil {
@@ -6013,15 +6170,18 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					// Output is already on the wire; settle transient account health
 					// once here. Access-state is resolved before any write, so a
 					// committed response must not retroactively block the account.
-					s.handleOpenAIStreamTerminalAccountSideEffects(c, account, dataBytes, failedMessage, resp.Header)
+					s.handleOpenAIStreamTerminalAccountSideEffects(c, account, dataBytes, failedMessage, resp.Header, mappedModel)
 				}
 				forceFlushFailedEvent = true
 				sawFailedEvent = true
 			}
 			if eventType == "error" && !sawFailedEvent {
 				message := extractOpenAISSEErrorMessage(dataBytes)
+				if isOpenAIContextWindowError(message, dataBytes) {
+					sawContextWindowFailure = true
+				}
 				if !openAIStreamClientOutputStarted(c, clientOutputStarted) && !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, message) {
-					return resultWithUsage(), s.newOpenAIStreamFailoverError(c, account, true, upstreamRequestID, dataBytes, message, resp.Header)
+					return resultWithUsage(), s.newOpenAIStreamFailoverErrorWithModel(c, account, true, upstreamRequestID, dataBytes, message, mappedModel, resp.Header)
 				}
 				if synthesizeBareError {
 					bareErrorPayload = append(bareErrorPayload[:0], dataBytes...)
@@ -6084,6 +6244,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				pendingLines = append(pendingLines, line)
 				continue
 			}
+			if !clientOutputStarted {
+				stopPreOutputKeepalive()
+			}
 			if !clientOutputStarted && len(pendingLines) > 0 {
 				if !writePendingLines() {
 					return resultWithUsage(), bufferedWriter.err
@@ -6105,6 +6268,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			}
 		}
 	}
+	stopPreOutputKeepalive()
 	if terminalFrameComplete && terminalSupersededBareError && !clientDisconnected {
 		if trailer := readOpenAIBareErrorDoneTrailer(resp, documentScanner.nextLine); trailer != "" {
 			if _, err := fmt.Fprintln(w, trailer+"\n"); err == nil {
@@ -6116,7 +6280,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		if clientOutputStarted && !clientDisconnected {
 			MarkResponseCommitted(c)
 		}
-		return resultWithUsage(), errors.New("upstream stream ended after an error event")
+		err := errors.New("upstream stream ended after an error event")
+		if sawContextWindowFailure {
+			err = wrapOpenAIContextWindowError(err)
+		}
+		return resultWithUsage(), err
 	}
 	if err := documentScanner.Err(); err != nil {
 		if (sawDone || sawTerminalEvent) && !sawFailedEvent {
@@ -6124,7 +6292,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			return resultWithUsage(), nil
 		}
 		if sawFailedEvent {
-			return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
+			failErr := fmt.Errorf("upstream response failed: %s", failedMessage)
+			if sawContextWindowFailure {
+				failErr = wrapOpenAIContextWindowError(failErr)
+			}
+			return resultWithUsage(), failErr
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
@@ -6160,16 +6332,21 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		return resultWithUsage(), fmt.Errorf("stream read error: %w", err)
 	}
 	if sawFailedEvent {
-		return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
+		failErr := fmt.Errorf("upstream response failed: %s", failedMessage)
+		if sawContextWindowFailure {
+			failErr = wrapOpenAIContextWindowError(failErr)
+		}
+		return resultWithUsage(), failErr
 	}
 	if len(bareErrorPayload) > 0 && !isOpenAIStreamAccountAccessState(account, bareErrorPayload) {
 		// The bare error never became an authoritative terminal. Apply the
 		// account-health decision exactly once for this turn, even when the
 		// client already disconnected. A committed stream must not retroactively
 		// block an access-state account.
-		s.handleOpenAIStreamTerminalAccountSideEffects(c, account, bareErrorPayload, failedMessage, resp.Header)
+		s.handleOpenAIStreamTerminalAccountSideEffects(c, account, bareErrorPayload, failedMessage, resp.Header, mappedModel)
 	}
 	if len(bareErrorPayload) > 0 && !clientDisconnected {
+		stopPreOutputKeepalive()
 		// Responses streams terminate with response.failed rather than a bare
 		// error. Replace the deferred error after draining [DONE], so failover
 		// and account-state decisions above keep their existing semantics.
@@ -6193,7 +6370,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 		flushPendingOutput()
 		sawFailedEvent = true
-		return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
+		failErr := fmt.Errorf("upstream response failed: %s", failedMessage)
+		if sawContextWindowFailure {
+			failErr = wrapOpenAIContextWindowError(failErr)
+		}
+		return resultWithUsage(), failErr
 	}
 	if !clientDisconnected && !sawDone && !sawTerminalEvent && ctx.Err() == nil {
 		logger.FromContext(ctx).With(
@@ -6329,7 +6510,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 	}
 	bodyText, terminal := inspectOpenAIUnarySSE(string(body))
 	if terminal.kind == "response.failed" || terminal.kind == "error" {
-		return nil, s.handleOpenAIUnarySSETerminalFailure(c, resp, firstOpenAIResponseAccount(accounts), true, terminal)
+		return nil, s.handleOpenAIUnarySSETerminalFailure(c, resp, firstOpenAIResponseAccount(accounts), true, terminal, mappedModel)
 	}
 	finalResponse := terminal.response
 	ok := finalResponse != nil
@@ -6795,6 +6976,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		"upstream_error",
 		"Upstream request failed",
 	); matched {
+		MarkResponseCommitted(c)
 		writeOpenAIJSONResponse(c, status, gin.H{
 			"error": gin.H{
 				"type":    errType,
@@ -6804,10 +6986,16 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		if upstreamMsg == "" {
 			upstreamMsg = errMsg
 		}
+		var err error
 		if upstreamMsg == "" {
-			return nil, fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
+			err = fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
+		} else {
+			err = fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, upstreamMsg)
 		}
-		return nil, fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, upstreamMsg)
+		if isOpenAIContextWindowError(upstreamMsg, body) {
+			return nil, wrapOpenAIContextWindowError(err)
+		}
+		return nil, err
 	}
 
 	// Check custom error codes
@@ -6824,16 +7012,23 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 			Message:            upstreamMsg,
 			Detail:             upstreamDetail,
 		})
+		MarkResponseCommitted(c)
 		writeOpenAIJSONResponse(c, http.StatusInternalServerError, gin.H{
 			"error": gin.H{
 				"type":    "upstream_error",
 				"message": "Upstream gateway error",
 			},
 		})
+		var err error
 		if upstreamMsg == "" {
-			return nil, fmt.Errorf("upstream error: %d (not in custom error codes)", resp.StatusCode)
+			err = fmt.Errorf("upstream error: %d (not in custom error codes)", resp.StatusCode)
+		} else {
+			err = fmt.Errorf("upstream error: %d (not in custom error codes) message=%s", resp.StatusCode, upstreamMsg)
 		}
-		return nil, fmt.Errorf("upstream error: %d (not in custom error codes) message=%s", resp.StatusCode, upstreamMsg)
+		if isOpenAIContextWindowError(upstreamMsg, body) {
+			return nil, wrapOpenAIContextWindowError(err)
+		}
+		return nil, err
 	}
 
 	// Handle upstream error (mark account status)
@@ -6862,6 +7057,23 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		}
 	}
 
+	if isOpenAIContextWindowError(upstreamMsg, body) {
+		msg := upstreamMsg
+		if msg == "" {
+			msg = "The input exceeds the context window"
+		}
+		MarkResponseCommitted(c)
+		if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
+			writeOpenAIJSONResponse(c, resp.StatusCode, gin.H{
+				"error": gin.H{
+					"type":    "invalid_request_error",
+					"code":    "context_length_exceeded",
+					"message": msg,
+				},
+			})
+		}
+		return nil, wrapOpenAIContextWindowError(fmt.Errorf("upstream rejected request: %d", resp.StatusCode))
+	}
 	if isOpenAIDeterministicClientError(resp.StatusCode) {
 		if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 			writeOpenAIUpstreamClientError(c, resp.StatusCode, body, upstreamMsg)
@@ -6964,14 +7176,21 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		c, account.Platform, resp.StatusCode, body,
 		http.StatusBadGateway, "api_error", "Upstream request failed",
 	); matched {
+		MarkResponseCommitted(c)
 		writeError(c, status, errType, errMsg)
 		if upstreamMsg == "" {
 			upstreamMsg = errMsg
 		}
+		var err error
 		if upstreamMsg == "" {
-			return nil, fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
+			err = fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
+		} else {
+			err = fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, upstreamMsg)
 		}
-		return nil, fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, upstreamMsg)
+		if isOpenAIContextWindowError(upstreamMsg, body) {
+			return nil, wrapOpenAIContextWindowError(err)
+		}
+		return nil, err
 	}
 
 	// Check custom error codes — if the account does not handle this status,
@@ -6989,11 +7208,18 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 			Message:            upstreamMsg,
 			Detail:             upstreamDetail,
 		})
+		MarkResponseCommitted(c)
 		writeError(c, http.StatusInternalServerError, "api_error", "Upstream gateway error")
+		var err error
 		if upstreamMsg == "" {
-			return nil, fmt.Errorf("upstream error: %d (not in custom error codes)", resp.StatusCode)
+			err = fmt.Errorf("upstream error: %d (not in custom error codes)", resp.StatusCode)
+		} else {
+			err = fmt.Errorf("upstream error: %d (not in custom error codes) message=%s", resp.StatusCode, upstreamMsg)
 		}
-		return nil, fmt.Errorf("upstream error: %d (not in custom error codes) message=%s", resp.StatusCode, upstreamMsg)
+		if isOpenAIContextWindowError(upstreamMsg, body) {
+			return nil, wrapOpenAIContextWindowError(err)
+		}
+		return nil, err
 	}
 
 	// Track rate limits and decide whether to trigger secondary failover.
@@ -7022,6 +7248,11 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 			ResponseBody:           body,
 			RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 		}
+	}
+
+	if isOpenAIContextWindowError(upstreamMsg, body) {
+		writeError(c, resp.StatusCode, "invalid_request_error", upstreamMsg)
+		return nil, wrapOpenAIContextWindowError(fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg))
 	}
 
 	// Map status code to error type and write response
@@ -7071,7 +7302,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	// Snapshot the effective model for this attempt's Ops attribution.
 	SetOpsUpstreamModel(c, mappedModel)
 	// V04：仅守护首个有效输出之前的空闲/无输出前缀；之后归原有流处理器与计费。
-	if err := s.guardResponsesFirstOutput(ctx, resp, c, account, false); err != nil {
+	if err := s.guardResponsesFirstOutput(ctx, resp, c, account, false, mappedModel); err != nil {
 		return nil, err
 	}
 	if s.responseHeaderFilter != nil {
@@ -7169,6 +7400,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	terminalEventType := ""
 	var billingPayload []byte
 	sawFailedEvent := false
+	sawContextWindowFailure := false
 	failedMessage := ""
 	clientOutputStarted := false
 	synthesizeBareError := account.IsOpenAIOAuthLike()
@@ -7229,26 +7461,38 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		attachObservedOpenAIUsage(foErr, usage, originalModel, mappedModel)
 		return foErr
 	}
-	sendErrorEvent := func(reason string) {
-		if errorEventSent || clientDisconnected || openAIStreamClientOutputStarted(c, clientOutputStarted) {
-			// The Responses handler writes one protocol terminal for committed failures.
+	sendErrorEvent := func(code, message string) {
+		if errorEventSent || clientDisconnected || sawFailedEvent {
 			return
 		}
 		errorEventSent = true
-		bufferedWriter.Reset() // Do not commit an unfinished, output-free upstream event.
-		payload := `{"type":"error","sequence_number":0,"error":{"type":"upstream_error","message":` + strconv.Quote(reason) + `,"code":` + strconv.Quote(reason) + `}}`
+		code = strings.TrimSpace(code)
+		if code == "" {
+			code = "upstream_error"
+		}
+		message = sanitizeUpstreamErrorMessage(strings.TrimSpace(message))
+		if message == "" {
+			message = code
+		}
+		if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
+			bufferedWriter.Reset() // Do not commit an unfinished, output-free upstream event.
+		} else if eventInProgress {
+			if err := bufferedWriter.WriteByte('\n'); err != nil {
+				clientDisconnected = true
+				return
+			}
+			eventInProgress = false
+		}
+		payload := `{"type":"error","sequence_number":0,"code":` + strconv.Quote(code) + `,"message":` + strconv.Quote(message) + `,"param":null}`
+		if _, err := bufferedWriter.WriteString("event: error\ndata: " + payload + "\n\n"); err != nil {
+			clientDisconnected = true
+			return
+		}
 		if err := flushBuffered(); err != nil {
 			clientDisconnected = true
 			return
 		}
-		if _, err := bufferedWriter.WriteString("data: " + payload + "\n\n"); err != nil {
-			clientDisconnected = true
-			return
-		}
-		if err := flushBuffered(); err != nil {
-			clientDisconnected = true
-			return
-		}
+		MarkResponseCommitted(c)
 		clientOutputStarted = true
 		lastDownstreamWriteAt = time.Now()
 	}
@@ -7280,7 +7524,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			if bareErrorSideEffectsPending {
 				bareErrorSideEffectsPending = false
 				if !isOpenAIStreamAccountAccessState(account, bareErrorPayload) {
-					s.handleOpenAIStreamTerminalAccountSideEffects(c, account, bareErrorPayload, failedMessage, resp.Header)
+					s.handleOpenAIStreamTerminalAccountSideEffects(c, account, bareErrorPayload, failedMessage, resp.Header, mappedModel)
 				}
 			}
 			if !clientDisconnected {
@@ -7316,7 +7560,11 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			if clientOutputStarted && !clientDisconnected {
 				MarkResponseCommitted(c)
 			}
-			return resultWithUsage(), errors.New("upstream stream ended after an error event")
+			err := errors.New("upstream stream ended after an error event")
+			if sawContextWindowFailure {
+				err = wrapOpenAIContextWindowError(err)
+			}
+			return resultWithUsage(), err
 		}
 		if sawTerminalEvent && !sawFailedEvent {
 			s.clearOpenAIProxyStreamDisconnect(account)
@@ -7348,7 +7596,11 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
 		}
 		if sawFailedEvent {
-			return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
+			failErr := fmt.Errorf("upstream response failed: %s", failedMessage)
+			if sawContextWindowFailure {
+				failErr = wrapOpenAIContextWindowError(failErr)
+			}
+			return resultWithUsage(), failErr
 		}
 		logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, terminalEventType, clientDisconnected)
 		return resultWithUsage(), nil
@@ -7375,7 +7627,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		if failure := s.grokPreOutputIdleFailover(c, account, upstreamRequestID, streamInterval, clientOutputStarted); failure != nil {
 			return resultWithUsage(), failure
 		}
-		sendErrorEvent("stream_timeout")
+		if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
+			sendErrorEvent("stream_timeout", "Upstream response stream timed out")
+		}
 		return resultWithUsage(), fmt.Errorf("stream data interval timeout")
 	}
 	handleScanErr := func(scanErr error) (*openaiStreamingResult, error, bool) {
@@ -7410,7 +7664,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		}
 		if errors.Is(scanErr, bufio.ErrTooLong) {
 			logger.LegacyPrintf("service.openai_gateway", "SSE line too long: account=%d max_size=%d error=%v", account.ID, maxLineSize, scanErr)
-			sendErrorEvent("response_too_large")
+			sendErrorEvent("response_too_large", "Upstream response exceeded the size limit")
 			return resultWithUsage(), scanErr, true
 		}
 		if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
@@ -7428,8 +7682,10 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		if clientDisconnected {
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete after disconnect: %w", scanErr), true
 		}
-		sendErrorEvent("stream_read_error")
-		return resultWithUsage(), fmt.Errorf("stream read error: %w", scanErr), true
+		errCode, errMsg := classifyOpenAIUpstreamStreamReadError(scanErr)
+		MarkOpsStreamFailure(c, errCode, "stream_read", errMsg, http.StatusBadGateway)
+		sendErrorEvent(errCode, errMsg)
+		return resultWithUsage(), newOpenAIUpstreamStreamReadError(scanErr), true
 	}
 	processSSELine := func(line string, queueDrained bool) {
 		if streamFailoverErr != nil {
@@ -7589,9 +7845,12 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			}
 			if eventType == "error" && !sawFailedEvent {
 				message := extractOpenAISSEErrorMessage(dataBytes)
+				if isOpenAIContextWindowError(message, dataBytes) {
+					sawContextWindowFailure = true
+				}
 				if !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, message) {
 					if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
-						streamFailoverErr = s.newOpenAIStreamFailoverError(c, account, false, upstreamRequestID, dataBytes, message, resp.Header)
+						streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, dataBytes, message, mappedModel, resp.Header)
 						return
 					}
 					if foErr := interruptForContinuation("upstream bare error mid-stream: " + message); foErr != nil {
@@ -7618,6 +7877,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				bareErrorPayload = nil
 				bareErrorSideEffectsPending = false
 				failedMessage = extractOpenAISSEErrorMessage(dataBytes)
+				if isOpenAIContextWindowError(failedMessage, dataBytes) {
+					sawContextWindowFailure = true
+				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
 				if !outputStarted {
 					// Account access state is an account-level fact and outranks a
@@ -7630,7 +7892,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 						}
 					} else if !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
 						sawFailedEvent = true
-						streamFailoverErr = s.newOpenAIStreamFailoverError(c, account, false, upstreamRequestID, dataBytes, failedMessage, resp.Header)
+						streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, dataBytes, failedMessage, mappedModel, resp.Header)
 						return
 					}
 					if !cyberHit {
@@ -7643,7 +7905,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 					// Output is already on the wire; settle transient account health
 					// once here. Access-state is resolved before any write, so a
 					// committed response must not retroactively block the account.
-					s.handleOpenAIStreamTerminalAccountSideEffects(c, account, dataBytes, failedMessage, resp.Header)
+					s.handleOpenAIStreamTerminalAccountSideEffects(c, account, dataBytes, failedMessage, resp.Header, mappedModel)
 				}
 				// 已开始输出后上游返回 response.failed：可重试类错误换号续写
 				if !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
@@ -8412,7 +8674,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 	}
 	bodyText, terminal := inspectOpenAIUnarySSE(string(body))
 	if terminal.kind == "response.failed" || terminal.kind == "error" {
-		return nil, s.handleOpenAIUnarySSETerminalFailure(c, resp, firstOpenAIResponseAccount(accounts), false, terminal)
+		return nil, s.handleOpenAIUnarySSETerminalFailure(c, resp, firstOpenAIResponseAccount(accounts), false, terminal, mappedModel)
 	}
 	grokSearchCounterFromContext(c).observeSSE(bodyText)
 	finalResponse := terminal.response

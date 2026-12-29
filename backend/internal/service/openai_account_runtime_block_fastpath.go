@@ -44,6 +44,47 @@ type OpenAIOAuth429FailoverState struct {
 	grokOAuth429FollowupPending bool
 }
 
+type openAIOAuth429Disposition uint8
+
+const (
+	openAIOAuth429Transient openAIOAuth429Disposition = iota
+	openAIOAuth429Quota5h
+	openAIOAuth429Quota7d
+	openAIOAuth429QuotaReset
+)
+
+// classifyOpenAIOAuth429 distinguishes genuine quota exhaustion from transient
+// 429 throttling. Only an exhausted 5h/7d window (>=100%) or an explicit body
+// reset timestamp counts as quota exhaustion.
+func classifyOpenAIOAuth429(headers http.Header, responseBody []byte) (openAIOAuth429Disposition, *time.Time) {
+	if snapshot := ParseCodexRateLimitHeaders(headers); snapshot != nil {
+		if normalized := snapshot.Normalize(); normalized != nil {
+			if normalized.Used7dPercent != nil && *normalized.Used7dPercent >= 100 {
+				if normalized.Reset7dSeconds != nil {
+					resetAt := time.Now().Add(time.Duration(*normalized.Reset7dSeconds) * time.Second)
+					return openAIOAuth429Quota7d, &resetAt
+				}
+				return openAIOAuth429Quota7d, nil
+			}
+			if normalized.Used5hPercent != nil && *normalized.Used5hPercent >= 100 {
+				if normalized.Reset5hSeconds != nil {
+					resetAt := time.Now().Add(time.Duration(*normalized.Reset5hSeconds) * time.Second)
+					return openAIOAuth429Quota5h, &resetAt
+				}
+				return openAIOAuth429Quota5h, nil
+			}
+		}
+	}
+	if resetAt := calculateOpenAI429ResetTime(headers); resetAt != nil {
+		return openAIOAuth429QuotaReset, resetAt
+	}
+	if resetUnix := parseOpenAIRateLimitResetTime(responseBody); resetUnix != nil {
+		resetAt := time.Unix(*resetUnix, 0)
+		return openAIOAuth429QuotaReset, &resetAt
+	}
+	return openAIOAuth429Transient, nil
+}
+
 // GrokOAuth429FollowupPending reports that the request is on its last eligible account.
 func (s *OpenAIOAuth429FailoverState) GrokOAuth429FollowupPending() bool {
 	return s != nil && s.grokOAuth429FollowupPending
@@ -57,6 +98,33 @@ func isGrokOAuthAccount(account *Account) bool {
 	return account != nil && account.Platform == PlatformGrok && account.Type == AccountTypeOAuth
 }
 
+func (s *OpenAIGatewayService) applyOpenAITeamRuntimeBlock(stateCtx context.Context, account *Account, statusCode int, responseBody []byte) bool {
+	if s == nil || account == nil || s.rateLimitService == nil {
+		return false
+	}
+	if (s.rateLimitService.settingService != nil && !s.rateLimitService.settingService.IsOpenAITeamLinkedResolverEnabled(stateCtx)) ||
+		account.Platform != PlatformOpenAI ||
+		!IsOpenAITeamWorkspaceDeactivated(statusCode, responseBody) ||
+		strings.TrimSpace(account.GetChatGPTAccountID()) == "" {
+		return false
+	}
+	teamID := account.GetChatGPTAccountID()
+	active, err := s.rateLimitService.HasActiveOpenAITeamBlockForTeam(stateCtx, teamID)
+	if err != nil {
+		slog.Error("openai_team_workspace_durable_state_check_failed", "account_id", account.ID, "team_id", teamID, "error", err)
+		s.BlockAccountScheduling(account, time.Now().Add(openAITeamRuntimeBlockRecheckInterval), "team_workspace_persistence_failed")
+	} else if active {
+		until := time.Now().Add(openAITeamBlockTTL)
+		s.BlockOpenAITeamScheduling(teamID, until)
+		s.BlockAccountScheduling(account, until, "team_workspace_deactivated")
+	} else {
+		// A duplicate response ID can point at an already-cleared event.
+		// Do not recreate an unbounded Team cache entry from stale evidence.
+		s.BlockAccountScheduling(account, time.Now().Add(openAITeamRuntimeBlockRecheckInterval), "team_workspace_stale_duplicate")
+	}
+	return true
+}
+
 func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte, requestedModel ...string) bool {
 	// Any non-2xx upstream HTTP response means the model request was actually sent.
 	if s != nil {
@@ -65,10 +133,41 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(statusCode, responseBody) {
 		return false
 	}
+	if account != nil && account.Platform == PlatformOpenAI && isOpenAIContextWindowError("", responseBody) {
+		return false
+	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
 	if ctx != nil && ctx.Err() != nil {
 		stateCtx = context.WithValue(stateCtx, ollamaCloudUsageSuppressActivityKey{}, true)
+	}
+
+	// Team 联动熔断必须先于容量削减、model-not-found、图片限流与临时不可调度规则的早退。
+	if s != nil && account != nil && s.rateLimitService != nil {
+		if teamAlreadyHandled, _ := ctx.Value(openAITeamDeactivationHandledContextKey{}).(bool); teamAlreadyHandled {
+			if !s.applyOpenAITeamRuntimeBlock(stateCtx, account, statusCode, responseBody) {
+				s.BlockAccountScheduling(account, time.Time{}, "upstream_disable")
+			}
+			return true
+		}
+		if s.rateLimitService.HandleOpenAITeamWorkspaceDeactivation(stateCtx, account, statusCode, headers, responseBody) {
+			if !s.applyOpenAITeamRuntimeBlock(stateCtx, account, statusCode, responseBody) {
+				s.BlockAccountScheduling(account, time.Time{}, "upstream_disable")
+			}
+			return true
+		}
+	}
+
+	// Capacity shedding describes this request, not account health. Keep the
+	// account schedulable while the request-local retry budget handles recovery,
+	// unless an explicit model-scoped cooldown rule matches the actual error.
+	if account != nil && account.Platform == PlatformOpenAI && isOpenAIRequestScopedCapacityShed("", responseBody) {
+		model := firstRequestedModel(requestedModel)
+		if s != nil && s.rateLimitService != nil && model != "" {
+			modelCtx := withUpstreamErrorCanonicalModel(stateCtx, model)
+			return s.rateLimitService.HandleOpenAICapacityShedModelCooldown(modelCtx, account, statusCode, responseBody)
+		}
+		return false
 	}
 
 	// Self-built images requests always carry a matching image_generation tool, so a
@@ -78,6 +177,26 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	if isOpenAIImagesSelfBuiltRequest(ctx) && isOpenAIImageCapabilityLossError(statusCode, responseBody) {
 		if s != nil && s.rateLimitService != nil {
 			_ = s.rateLimitService.HandleOpenAIImageCapabilityLoss(stateCtx, account, statusCode, responseBody)
+		}
+		return false
+	}
+
+	// Image generation 429s only cool down the openai:image_generation scope
+	// and must not park the whole OpenAI account for text requests.
+	if account != nil && account.Platform == PlatformOpenAI && isOpenAIImageRateLimitError(statusCode, responseBody) {
+		if s != nil && s.rateLimitService != nil {
+			_ = s.rateLimitService.HandleOpenAIImageRateLimit(stateCtx, account, statusCode, headers, responseBody)
+		}
+		return false
+	}
+
+	// Spark OAuth 429s only cool down the Spark model scope so normal Codex
+	// models on the same account remain schedulable.
+	if statusCode == http.StatusTooManyRequests && isOpenAIOAuthAccount(account) &&
+		len(requestedModel) > 0 && isCodexSparkModel(requestedModel[0]) &&
+		(account == nil || !account.IsPoolMode()) {
+		if s != nil && s.rateLimitService != nil {
+			_ = s.rateLimitService.HandleOpenAICodexSparkRateLimit(stateCtx, account, requestedModel[0], statusCode, headers, responseBody)
 		}
 		return false
 	}
@@ -95,23 +214,24 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		return shouldDisable
 	}
 	if shouldDisable {
-		if (s.rateLimitService.settingService == nil || s.rateLimitService.settingService.IsOpenAITeamLinkedResolverEnabled(stateCtx)) && account.Platform == PlatformOpenAI && IsOpenAITeamWorkspaceDeactivated(statusCode, responseBody) && strings.TrimSpace(account.GetChatGPTAccountID()) != "" {
-			teamID := account.GetChatGPTAccountID()
-			active, err := s.rateLimitService.HasActiveOpenAITeamBlockForTeam(stateCtx, teamID)
-			if err != nil {
-				slog.Error("openai_team_workspace_durable_state_check_failed", "account_id", account.ID, "team_id", teamID, "error", err)
-				s.BlockAccountScheduling(account, time.Now().Add(openAITeamRuntimeBlockRecheckInterval), "team_workspace_persistence_failed")
-			} else if active {
-				until := time.Now().Add(openAITeamBlockTTL)
-				s.BlockOpenAITeamScheduling(teamID, until)
-				s.BlockAccountScheduling(account, until, "team_workspace_deactivated")
-			} else {
-				// A duplicate response ID can point at an already-cleared event.
-				// Do not recreate an unbounded Team cache entry from stale evidence.
-				s.BlockAccountScheduling(account, time.Now().Add(openAITeamRuntimeBlockRecheckInterval), "team_workspace_stale_duplicate")
-			}
-		} else {
+		if !s.applyOpenAITeamRuntimeBlock(stateCtx, account, statusCode, responseBody) {
 			s.BlockAccountScheduling(account, time.Time{}, "upstream_disable")
+		}
+	} else if !(account.IsPoolMode() && !account.IsCustomErrorCodesEnabled()) &&
+		account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey &&
+		shouldCooldownOpenAITransientUpstreamError(statusCode, responseBody) {
+		model := firstRequestedModel(requestedModel)
+		if model != "" {
+			decision := s.recordOpenAIAccountModelTransientFailure(account, model, time.Now())
+			if decision.FailureStreak > 0 {
+				slog.Warn("openai_model_transient_state",
+					"account_id", account.ID,
+					"model", openAIAccountModelTransientModel(model),
+					"failure_streak", decision.FailureStreak,
+					"cooldown_ms", decision.Cooldown.Milliseconds(),
+					"block_scope", "account_model",
+				)
+			}
 		}
 	}
 	return shouldDisable
@@ -140,34 +260,30 @@ func canonicalOpenAIAccountSchedulingModel(account *Account, requestedModel stri
 }
 
 func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context, account *Account, headers http.Header, responseBody []byte) {
-	if s == nil || !isOpenAIOAuthAccount(account) {
+	if s == nil || !isOpenAIOAuthAccount(account) || account.IsShadow() {
 		return
 	}
 	s.recordOpenAIOAuth429()
-	// While the gateway's same-account retry window is active, do not park the
-	// account: doing so would make the next same-account retry ineligible and
-	// silently turn same-account recovery into an account switch.
-	if s.openAIOAuth429RetryWindowActive(account) {
+	disposition, resetAt := classifyOpenAIOAuth429(headers, responseBody)
+	// While the gateway's same-account retry window is active for a transient
+	// 429, do not park the account. Genuine 5h/7d quota exhaustion or explicit
+	// quota reset signals pause the account immediately.
+	if disposition == openAIOAuth429Transient && s.openAIOAuth429RetryWindowActive(account) {
 		return
 	}
 
 	now := time.Now()
 	cooldownUntil := now.Add(openAIOAuth429FallbackCooldown)
-	if s.rateLimitService != nil {
-		if resetAt := s.rateLimitService.calculateOpenAI429ResetTime(headers); resetAt != nil && resetAt.After(now) {
-			cooldownUntil = *resetAt
-		} else if resetUnix := parseOpenAIRateLimitResetTime(responseBody); resetUnix != nil {
-			if resetAt := time.Unix(*resetUnix, 0); resetAt.After(now) {
-				cooldownUntil = resetAt
-			}
-		} else {
-			// 没有配额耗尽信号时只能使用可配置的 429 兜底冷却；兜底被关闭则不阻塞账号。
-			cooldown, ok := s.rateLimitService.get429FallbackCooldown(ctx, account)
-			if !ok || cooldown <= 0 {
-				return
-			}
-			cooldownUntil = now.Add(cooldown)
+	if resetAt != nil && resetAt.After(now) {
+		cooldownUntil = *resetAt
+	} else if s.rateLimitService != nil {
+		// 没有配额耗尽信号时只能使用可配置的 429 兜底冷却；兜底被关闭则清窗口且不阻塞账号。
+		cooldown, ok := s.rateLimitService.get429FallbackCooldown(ctx, account)
+		if !ok || cooldown <= 0 {
+			s.openaiOAuth429RetryStartedAt.Delete(account.ID)
+			return
 		}
+		cooldownUntil = now.Add(cooldown)
 	}
 	s.BlockAccountScheduling(account, cooldownUntil, "429")
 	// The window is exhausted and the account is parked; a future 429 after the
@@ -189,10 +305,28 @@ func (s *OpenAIGatewayService) shouldRetryOpenAIOAuth429OnSameAccount(account *A
 	return s.openAIOAuth429RetryWindowActive(account)
 }
 
+func (s *OpenAIGatewayService) shouldRetryOpenAIOAuth429OnSameAccountWithResponse(
+	account *Account,
+	statusCode int,
+	shouldDisable bool,
+	headers http.Header,
+	responseBody []byte,
+) bool {
+	if !s.shouldRetryOpenAIOAuth429OnSameAccount(account, statusCode, shouldDisable) {
+		return false
+	}
+	disposition, _ := classifyOpenAIOAuth429(headers, responseBody)
+	return disposition == openAIOAuth429Transient
+}
+
 // ShouldRetryOpenAIOAuth429 lets RateLimitService defer persistent account
 // cooldown until the gateway's same-account retry window is exhausted.
-func (s *OpenAIGatewayService) ShouldRetryOpenAIOAuth429(account *Account, _ http.Header, _ []byte) bool {
+func (s *OpenAIGatewayService) ShouldRetryOpenAIOAuth429(account *Account, headers http.Header, responseBody []byte) bool {
 	if s == nil || !isOpenAIOAuth429RetryEligible(account) || s.isOpenAIAccountRuntimeBlocked(account) {
+		return false
+	}
+	disposition, _ := classifyOpenAIOAuth429(headers, responseBody)
+	if disposition != openAIOAuth429Transient {
 		return false
 	}
 	return s.openAIOAuth429RetryWindowActive(account)
@@ -353,6 +487,57 @@ func (s *OpenAIGatewayService) isOpenAIAccountRuntimeBlocked(account *Account) b
 	s.openaiAccountRuntimeBlockUntil.Delete(account.ID)
 	s.openaiAccountRuntimeBlockGeneration.Store(account.ID, s.openaiAccountRuntimeBlockSequence.Add(1))
 	return false
+}
+
+func (s *OpenAIGatewayService) getOpenAIAccountModelTransientState() *openAIAccountModelTransientState {
+	if s == nil {
+		return nil
+	}
+	s.openaiModelTransientOnce.Do(func() {
+		if s.openaiModelTransient == nil {
+			s.openaiModelTransient = newOpenAIAccountModelTransientState(openAIModelTransientDefaultMax)
+		}
+	})
+	return s.openaiModelTransient
+}
+
+func openAIAccountModelTransientModel(canonicalModel string) string {
+	return normalizeOpenAIAccountModelTransientModel(canonicalModel)
+}
+
+func (s *OpenAIGatewayService) recordOpenAIAccountModelTransientFailure(account *Account, canonicalModel string, now time.Time) openAIAccountModelTransientDecision {
+	if s == nil || account == nil {
+		return openAIAccountModelTransientDecision{}
+	}
+	state := s.getOpenAIAccountModelTransientState()
+	if state == nil {
+		return openAIAccountModelTransientDecision{}
+	}
+	return state.recordFailure(account.ID, openAIAccountModelTransientModel(canonicalModel), now)
+}
+
+func (s *OpenAIGatewayService) clearOpenAIAccountModelTransientState(accountID int64, model string) {
+	state := s.getOpenAIAccountModelTransientState()
+	if state == nil {
+		return
+	}
+	state.recordSuccess(accountID, model)
+}
+
+func (s *OpenAIGatewayService) isOpenAIAccountModelRuntimeBlocked(account *Account, requestedModel string) bool {
+	if s == nil || account == nil {
+		return false
+	}
+	state := s.getOpenAIAccountModelTransientState()
+	if state == nil {
+		return false
+	}
+	canonicalModel := canonicalOpenAIAccountSchedulingModel(account, requestedModel)
+	return state.isBlocked(account.ID, openAIAccountModelTransientModel(canonicalModel), time.Now())
+}
+
+func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Account, requestedModel string) bool {
+	return s != nil && (s.isOpenAIAccountRuntimeBlocked(account) || s.isOpenAIAccountModelRuntimeBlocked(account, requestedModel))
 }
 
 // BlockOpenAITeamScheduling immediately protects all local scheduler

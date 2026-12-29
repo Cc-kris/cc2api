@@ -1181,7 +1181,7 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 			countExclusion("platform_mismatch")
 			continue
 		}
-		if s.service.isOpenAIAccountRuntimeBlocked(account) {
+		if s.service.isOpenAIAccountRequestRuntimeBlocked(account, req.RequestedModel) {
 			countExclusion("runtime_blocked")
 			continue
 		}
@@ -1209,7 +1209,7 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 	}
 	if len(filtered) == 0 {
 		slog.Warn("openai_scheduler_no_available_accounts", "pool", len(accounts), "filtered", exclusions, "group_id", derefGroupID(req.GroupID), "model", req.RequestedModel)
-		return nil, 0, 0, 0, openAISelectionModelCooldownError(noAvailableOpenAISelectionError(req.RequestedModel, false), accounts, req.RequestedModel, req.RequireCompact, req.ExcludedIDs)
+		return nil, 0, 0, 0, openAISelectionModelCooldownErrorWithContext(ctx, noAvailableOpenAISelectionError(req.RequestedModel, false), accounts, req.RequestedModel, req.RequireCompact, req.ExcludedIDs)
 	}
 
 	loadMap := map[int64]*AccountLoadInfo{}
@@ -1348,7 +1348,7 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	if s != nil && s.service != nil && s.service.rateLimitService != nil && s.service.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account) {
 		return false, "quota_threshold"
 	}
-	if s != nil && s.service != nil && s.service.isOpenAIAccountRuntimeBlocked(account) {
+	if s != nil && s.service != nil && s.service.isOpenAIAccountRequestRuntimeBlocked(account, req.RequestedModel) {
 		return false, "runtime_blocked"
 	}
 	// Quota auto-pause must run before TopK truncation so paused accounts cannot
@@ -1367,7 +1367,7 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	if req.RequestedModel != "" && !supportsOpenAIRequestModel(account, req.RequestedModel, req.RequireCompact) {
 		return false, "model_not_supported"
 	}
-	if openAIRequestModelRateLimited(account, req.RequestedModel, req.RequireCompact) {
+	if openAIRequestModelRateLimitedWithContext(ctx, account, req.RequestedModel, req.RequireCompact) {
 		return false, "model_rate_limited"
 	}
 	if req.GroupID != nil && s != nil && s.service != nil && s.service.needsUpstreamChannelRestrictionCheck(ctx, req.GroupID) && s.service.isUpstreamModelRestrictedByChannel(ctx, *req.GroupID, account, req.RequestedModel, req.RequireCompact) {
@@ -1576,13 +1576,71 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForCapability(
 	return s.selectCompatiblePlatformAccount(ctx, groupID, sessionHash, requestedModel, excludedIDs, requiredCapability, platform)
 }
 
+// SelectAccountForTokenCount selects an account for a non-billable token-count
+// request without acquiring or waiting for a generation concurrency slot.
+func (s *OpenAIGatewayService) SelectAccountForTokenCount(
+	ctx context.Context,
+	groupID *int64,
+	sessionHash string,
+	requestedModel string,
+	requiredCapability OpenAIEndpointCapability,
+	platform string,
+) (*Account, error) {
+	ctx = WithProfitControlSuppressed(ctx)
+	ctx = s.withOpenAIQuotaAutoPauseContext(ctx)
+	normalizedPlatform := strings.TrimSpace(platform)
+	if normalizedPlatform == "" {
+		normalizedPlatform = PlatformOpenAI
+	}
+	if target, ok := compositePlatformForGroup(ctx, groupID); ok {
+		normalizedPlatform = target
+	}
+	if normalizedPlatform == PlatformOpenAI {
+		return s.selectAccountForModelWithExclusions(ctx, OpenAIAccountScheduleRequest{
+			GroupID:            groupID,
+			SessionHash:        sessionHash,
+			RequestedModel:     requestedModel,
+			RequiredCapability: requiredCapability,
+		}, nil)
+	}
+	candidates, _, err := s.listEligibleCompatiblePlatformCandidates(
+		ctx, groupID, sessionHash, requestedModel, nil, requiredCapability, normalizedPlatform,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if len(candidates) == 0 {
+		return nil, ErrNoAvailableAccounts
+	}
+	return candidates[0], nil
+}
+
 // ReportOpenAIAccountScheduleModelResult preserves the local scheduler API and
 // clears model-scoped transient failures after a successful call.
 func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleModelResult(accountID int64, model string, success bool, firstTokenMs *int) {
-	if success && s != nil && s.openaiModelTransient != nil {
-		s.openaiModelTransient.recordSuccess(accountID, normalizeOpenAIAccountModelTransientModel(model))
+	if success && s != nil {
+		s.clearOpenAIAccountModelTransientState(accountID, normalizeOpenAIAccountModelTransientModel(model))
 	}
 	s.ReportOpenAIAccountScheduleResult(accountID, success, firstTokenMs)
+}
+
+// ReportOpenAIAccountScheduleResultWithModel reports one scheduling attempt
+// outcome along with the canonical model key so model-scoped transient failure
+// streaks are cleared on success.
+func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResultWithModel(accountID int64, model string, success bool, firstTokenMs *int) {
+	s.ReportOpenAIAccountScheduleModelResult(accountID, model, success, firstTokenMs)
+}
+
+// ReportOpenAIAccountScheduleResultForAccountWithModel is the model-aware
+// counterpart of ReportOpenAIAccountScheduleResultForAccount.
+func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResultForAccountWithModel(account *Account, model string, success bool, firstTokenMs *int, observedErr ...error) bool {
+	if account == nil {
+		return false
+	}
+	if success && s != nil {
+		s.clearOpenAIAccountModelTransientState(account.ID, normalizeOpenAIAccountModelTransientModel(model))
+	}
+	return s.ReportOpenAIAccountScheduleResultForAccount(account, success, firstTokenMs, observedErr...)
 }
 
 // selectAccountWithScheduler 包一层代理断流熔断的 fail-open（上游 da49ce3f2，V02-T06）：
@@ -1774,6 +1832,13 @@ func (s *OpenAIGatewayService) isOpenAIAccountTransportCompatible(account *Accou
 	return s.getOpenAIWSProtocolResolver().Resolve(account).Transport == requiredTransport
 }
 
+// ShouldSkipOpenAISchedulerFailureReport reports whether an attempt failure is
+// deterministic to the caller's request (such as exceeding the model's context
+// window) and must not penalize OpenAI account scheduler health.
+func ShouldSkipOpenAISchedulerFailureReport(err error) bool {
+	return IsOpenAIContextWindowRejection(err)
+}
+
 func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(accountID int64, success bool, firstTokenMs *int) {
 	if success {
 		s.openaiOAuth429RetryStartedAt.Delete(accountID)
@@ -1792,6 +1857,9 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(accountID int64
 // account is an eligible pool API-key account. Each attempt must call this once.
 func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResultForAccount(account *Account, success bool, firstTokenMs *int, observedErr ...error) bool {
 	if account == nil {
+		return false
+	}
+	if !success && len(observedErr) > 0 && ShouldSkipOpenAISchedulerFailureReport(observedErr[0]) {
 		return false
 	}
 	healthTripped := false

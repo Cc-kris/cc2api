@@ -46,7 +46,6 @@ func (s *OpenAIGatewayService) openAIFirstOutputTimeout(ctx context.Context) tim
 	}
 	return time.Duration(seconds) * time.Second
 }
-
 func (s *OpenAIGatewayService) openAIFirstOutputTimeoutForEffort(reasoningEffort string) time.Duration {
 	if s == nil || s.cfg == nil {
 		return 0
@@ -101,7 +100,7 @@ func (s *OpenAIGatewayService) newOpenAIFirstOutputTimeoutError(
 		SafeToFailoverAfterWrite: true,
 	}
 }
-func (s *OpenAIGatewayService) guardResponsesFirstOutput(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, passthrough bool) error {
+func (s *OpenAIGatewayService) guardResponsesFirstOutput(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, passthrough bool, canonicalModel ...string) error {
 	var idle time.Duration
 	if s.cfg != nil {
 		idle = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
@@ -144,13 +143,18 @@ func (s *OpenAIGatewayService) guardResponsesFirstOutput(ctx context.Context, re
 	if message == "" {
 		message = r.reason
 	}
-	failure := s.newOpenAIStreamFailoverError(c, account, passthrough, resp.Header.Get("x-request-id"), r.payload, message)
+	model := firstRequestedModel(canonicalModel)
+	failure := s.newOpenAIStreamFailoverErrorWithModel(c, account, passthrough, resp.Header.Get("x-request-id"), r.payload, message, model, resp.Header)
 	failure.StatusCode = r.status
 	failure.Reason = GatewayFailureReasonPreOutput
 	failure.ResponseHeaders = resp.Header.Clone()
 	// Metadata and capacity are not account health failures. Let the common
 	// handler own the sole retry budget; don't enter the internal disconnect loop.
-	failure.RetryableOnSameAccount = account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(r.status)
+	// Preserve explicit model-cooldown denials (!RetryableOnSameAccount) and
+	// OAuth 429 bounded retry windows (!SameAccountRetryDeadline.IsZero()).
+	if failure.RetryableOnSameAccount && failure.SameAccountRetryDeadline.IsZero() {
+		failure.RetryableOnSameAccount = account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(r.status)
+	}
 	// Keep the canonical error envelope produced above. Replacing it with a
 	// response.failed event loses error.type and breaks V02 failover diagnostics.
 	return failure

@@ -216,14 +216,143 @@ func TestOpenAIWSErrorEvent_SparkQuotaUsesHandshakeQuotaHeaders(t *testing.T) {
 	headers.Set("x-codex-primary-window-minutes", "10080")
 	payload := []byte(`{"type":"error","error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}`)
 
-	// AC105：同号重试窗口内不落持久限流；过期窗口以验证 spark 持久化路径仍保留握手头。
-	svc.openaiOAuth429RetryStartedAt.Store(account.ID, time.Now().Add(-openAIOAuth429RetryWindow-time.Second))
 	svc.persistOpenAIWSRateLimitSignal(context.Background(), account, headers, payload, "rate_limit_exceeded", "rate_limit_error", "quota exhausted", "gpt-5.3-codex-spark")
 
-	// Spark OAuth 保留握手 quota 头，沿用现有账号级 quota 重置时间。
+	// Spark OAuth 保留握手 quota 头，但仅写入 Spark 模型级冷却，不阻塞整个账号。
+	require.Equal(t, 1, repo.setModelRateLimitCalls)
+	require.Equal(t, "gpt-5.3-codex-spark", repo.lastModelRateLimitKey)
+	require.Greater(t, time.Until(repo.lastModelRateLimitTill), 6*24*time.Hour)
+	require.Zero(t, repo.rateLimitCalls)
+	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+}
+
+func TestOAuth429_BlocksImmediatelyWhenSevenDayQuotaExhausted(t *testing.T) {
+	repo := &openAI429ModelRateLimitRepo{}
+	rateLimits := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+	svc := &OpenAIGatewayService{rateLimitService: rateLimits}
+	rateLimits.SetAccountRuntimeBlocker(svc)
+	account := &Account{ID: 423, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	headers := http.Header{}
+	headers.Set("x-codex-primary-used-percent", "100")
+	headers.Set("x-codex-primary-reset-after-seconds", "604800")
+	headers.Set("x-codex-primary-window-minutes", "10080")
+	headers.Set("x-codex-secondary-used-percent", "20")
+	headers.Set("x-codex-secondary-reset-after-seconds", "3600")
+	headers.Set("x-codex-secondary-window-minutes", "300")
+
+	shouldDisable := svc.handleOpenAIAccountUpstreamError(context.Background(), account, http.StatusTooManyRequests, headers, []byte(`{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}`))
+
+	require.False(t, shouldDisable)
+	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
 	require.Equal(t, 1, repo.rateLimitCalls)
 	require.Greater(t, time.Until(repo.lastRateLimitReset), 6*24*time.Hour)
-	require.Zero(t, repo.setModelRateLimitCalls)
+	require.False(t, svc.ShouldRetryOpenAIOAuth429(account, headers, nil))
+}
+
+func TestOAuth429_RetriesWhenTransientAndClearsRetryWindowWhenFallbackDisabled(t *testing.T) {
+	repo := &openAI429ModelRateLimitRepo{}
+	settingRepo := newMockSettingRepo()
+	settingRepo.data[SettingKeyRateLimit429CooldownSettings] = `{"enabled":false,"cooldown_seconds":12}`
+	rateLimits := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+	rateLimits.SetSettingService(NewSettingService(settingRepo, &config.Config{}))
+	svc := &OpenAIGatewayService{rateLimitService: rateLimits}
+	rateLimits.SetAccountRuntimeBlocker(svc)
+	account := &Account{ID: 424, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	headers := http.Header{"Retry-After": []string{"1"}}
+
+	require.True(t, svc.ShouldRetryOpenAIOAuth429(account, headers, []byte(`{"error":{"type":"rate_limit_error","message":"try again"}}`)))
+	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+
+	// Expire retry window: disabled fallback must clear retry started marker without blocking.
+	svc.openaiOAuth429RetryStartedAt.Store(account.ID, time.Now().Add(-openAIOAuth429RetryWindow-time.Second))
+	svc.markOpenAIOAuth429RateLimited(context.Background(), account, headers, []byte(`{"detail":"Rate limit exceeded"}`))
+	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+	_, hasRetryMarker := svc.openaiOAuth429RetryStartedAt.Load(account.ID)
+	require.False(t, hasRetryMarker)
+	require.Zero(t, repo.rateLimitCalls)
+}
+
+func TestOpenAI429_SparkModelIsolationAndStreamHeaders(t *testing.T) {
+	t.Run("spark_quota_only_blocks_spark_model", func(t *testing.T) {
+		repo := &openAI429ModelRateLimitRepo{}
+		rateLimits := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+		svc := &OpenAIGatewayService{rateLimitService: rateLimits}
+		rateLimits.SetAccountRuntimeBlocker(svc)
+		account := &Account{ID: 435, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+		headers := http.Header{}
+		headers.Set("x-codex-primary-used-percent", "100")
+		headers.Set("x-codex-primary-reset-after-seconds", "604800")
+		headers.Set("x-codex-primary-window-minutes", "10080")
+
+		disabled := svc.handleOpenAIAccountUpstreamError(context.Background(), account, http.StatusTooManyRequests, headers,
+			[]byte(`{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}`), "gpt-5.3-codex-spark")
+		require.False(t, disabled)
+		require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+		require.Zero(t, repo.rateLimitCalls)
+		require.Equal(t, 1, repo.setModelRateLimitCalls)
+		require.Equal(t, "gpt-5.3-codex-spark", repo.lastModelRateLimitKey)
+		require.Greater(t, time.Until(repo.lastModelRateLimitTill), 6*24*time.Hour)
+	})
+
+	t.Run("spark_transient_uses_short_fallback", func(t *testing.T) {
+		repo := &openAI429ModelRateLimitRepo{}
+		rateLimits := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+		svc := &OpenAIGatewayService{rateLimitService: rateLimits}
+		rateLimits.SetAccountRuntimeBlocker(svc)
+		account := &Account{ID: 436, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+		headers := http.Header{}
+		headers.Set("x-codex-primary-used-percent", "37")
+		headers.Set("x-codex-primary-reset-after-seconds", "604800")
+		headers.Set("x-codex-primary-window-minutes", "10080")
+
+		svc.handleOpenAIAccountUpstreamError(context.Background(), account, http.StatusTooManyRequests, headers,
+			[]byte(`{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}`), "gpt-5.3-codex-spark")
+		require.Equal(t, 1, repo.setModelRateLimitCalls)
+		require.Less(t, time.Until(repo.lastModelRateLimitTill), time.Minute)
+		require.Greater(t, time.Until(repo.lastModelRateLimitTill), time.Second)
+	})
+
+	t.Run("stream_429_clears_ordinary_headers_and_keeps_spark_headers", func(t *testing.T) {
+		headers := http.Header{}
+		headers.Set("x-codex-primary-used-percent", "100")
+		headers.Set("x-codex-primary-reset-after-seconds", "604800")
+		headers.Set("x-codex-primary-window-minutes", "10080")
+		payload := []byte(`{"type":"error","error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}`)
+
+		repoOrd := &openAI429ModelRateLimitRepo{}
+		rlOrd := NewRateLimitService(repoOrd, nil, &config.Config{}, nil, nil)
+		svcOrd := &OpenAIGatewayService{rateLimitService: rlOrd}
+		rlOrd.SetAccountRuntimeBlocker(svcOrd)
+		accOrd := &Account{ID: 437, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+		status, _ := svcOrd.handleOpenAIStreamTerminalAccountSideEffects(nil, accOrd, payload, "rate limit", headers, "gpt-5.4")
+		require.Equal(t, http.StatusTooManyRequests, status)
+		require.False(t, svcOrd.isOpenAIAccountRuntimeBlocked(accOrd), "ordinary stream 429 must clear HTTP-200 quota headers")
+		require.Zero(t, repoOrd.rateLimitCalls)
+
+		repoSpark := &openAI429ModelRateLimitRepo{}
+		rlSpark := NewRateLimitService(repoSpark, nil, &config.Config{}, nil, nil)
+		svcSpark := &OpenAIGatewayService{rateLimitService: rlSpark}
+		rlSpark.SetAccountRuntimeBlocker(svcSpark)
+		accSpark := &Account{ID: 438, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+		failoverErr := svcSpark.newOpenAIStreamFailoverErrorWithModel(nil, accSpark, false, "", payload, "quota exhausted", "gpt-5.3-codex-spark", headers)
+		require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
+		require.Zero(t, repoSpark.rateLimitCalls)
+		require.Equal(t, 1, repoSpark.setModelRateLimitCalls)
+		require.Equal(t, "gpt-5.3-codex-spark", repoSpark.lastModelRateLimitKey)
+		require.False(t, svcSpark.isOpenAIAccountRuntimeBlocked(accSpark))
+	})
+
+	t.Run("spark_shadow_skipped_by_global_fastpath", func(t *testing.T) {
+		svc := &OpenAIGatewayService{}
+		parentID := int64(900)
+		shadow := &Account{ID: 439, Platform: PlatformOpenAI, Type: AccountTypeOAuth, ParentAccountID: &parentID}
+		headers := http.Header{}
+		headers.Set("x-codex-primary-used-percent", "100")
+		headers.Set("x-codex-primary-reset-after-seconds", "3600")
+		headers.Set("x-codex-primary-window-minutes", "300")
+		svc.markOpenAIOAuth429RateLimited(context.Background(), shadow, headers, nil)
+		require.False(t, svc.isOpenAIAccountRuntimeBlocked(shadow))
+	})
 }
 
 func TestOpenAIWSDialHTTP429KeepsHandshakeQuotaHeaders(t *testing.T) {

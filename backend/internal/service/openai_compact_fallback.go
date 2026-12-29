@@ -51,28 +51,41 @@ func isExplicitOpenAICompactRequest(c *gin.Context, body []byte) bool {
 
 // compactFallbackTarget uses only an explicit mapping on this OpenAI account.
 func compactFallbackTarget(c *gin.Context, account *Account, requestedModel string, body []byte, alreadyRetried bool) string {
+	return compactFallbackTargetWithDefault(c, account, requestedModel, body, alreadyRetried, "")
+}
+
+func (s *OpenAIGatewayService) resolveOpenAICompactFallbackTarget(c *gin.Context, account *Account, requestedModel string, body []byte, alreadyRetried bool) string {
+	defaultFallback := ""
+	if s != nil && s.cfg != nil {
+		defaultFallback = strings.TrimSpace(s.cfg.Gateway.OpenAICompactModel)
+	}
+	return compactFallbackTargetWithDefault(c, account, requestedModel, body, alreadyRetried, defaultFallback)
+}
+
+func compactFallbackTargetWithDefault(c *gin.Context, account *Account, requestedModel string, body []byte, alreadyRetried bool, defaultFallback string) string {
 	if alreadyRetried || account == nil || !account.IsOpenAI() || c == nil || c.Writer == nil ||
 		c.Writer.Written() || IsResponseCommitted(c) || !isExplicitOpenAICompactRequest(c, body) {
 		return ""
 	}
-	mapped, matched := account.ResolveCompactMappedModel(strings.TrimSpace(requestedModel))
-	mapped = strings.TrimSpace(mapped)
 	current := strings.TrimSpace(gjson.GetBytes(body, "model").String())
-	if !matched || mapped == "" || current == "" || strings.EqualFold(mapped, current) ||
-		isRetiredOpenAISubscriptionModel(account, mapped) || isOpenAIImageGenerationModel(mapped) {
+	if current == "" {
 		return ""
 	}
-	return mapped
+	candidate := ""
+	if mapped, matched := account.ResolveCompactMappedModel(strings.TrimSpace(requestedModel)); matched {
+		candidate = strings.TrimSpace(mapped)
+	} else if defaultFallback = strings.TrimSpace(defaultFallback); defaultFallback != "" {
+		candidate = strings.TrimSpace(resolveOpenAIAccountUpstreamModelForRequest(account, defaultFallback, false))
+	}
+	if candidate == "" || strings.EqualFold(candidate, current) ||
+		isRetiredOpenAISubscriptionModel(account, candidate) || isOpenAIImageGenerationModel(candidate) {
+		return ""
+	}
+	return candidate
 }
 
 func isOpenAIContextWindowErrorLocal(message string, body []byte) bool {
-	for _, field := range []string{"error.code", "response.error.code", "code"} {
-		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, field).String()), "context_length_exceeded") {
-			return true
-		}
-	}
-	text := strings.ToLower(strings.TrimSpace(message) + " " + strings.TrimSpace(string(body)))
-	return strings.Contains(text, "context length") || strings.Contains(text, "context window") || strings.Contains(text, "maximum context")
+	return isOpenAIContextWindowError(message, body)
 }
 
 func isOpenAICompactModelFailure(statusCode int, body []byte) bool {
@@ -101,7 +114,7 @@ func isOpenAICompactModelFailure(statusCode int, body []byte) bool {
 	// an unknown specific failure, preserve it rather than retrying on a phrase.
 	for _, field := range []string{"code", "type"} {
 		switch strings.ToLower(strings.TrimSpace(failure.Get(field).String())) {
-		case "context_length_exceeded", "model_not_found", "model_not_available", "unsupported_model", "invalid_model":
+		case "context_length_exceeded", "context_too_large", "model_not_found", "model_not_available", "unsupported_model", "invalid_model":
 			return true
 		case "", "null", "invalid_request_error", "bad_request", "error":
 		default:
@@ -159,7 +172,7 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
 	if ctx.Err() != nil || retried || !isExplicitOpenAICompactRequest(c, body) || !isOpenAICompactModelFailure(status, payload) {
 		return nil, ""
 	}
-	model := compactFallbackTarget(c, account, requestedModel, body, retried)
+	model := s.resolveOpenAICompactFallbackTarget(c, account, requestedModel, body, retried)
 	if model == "" {
 		return nil, ""
 	}
@@ -238,7 +251,11 @@ func (s *OpenAIGatewayService) finishOpenAICompactFallbackSignal(c *gin.Context,
 	writeOpenAIJSONResponse(c, http.StatusBadRequest, gin.H{"error": gin.H{
 		"type": openAIUpstreamClientErrorFallbackType, "code": code, "message": clientMessage,
 	}})
-	return errors.New(clientMessage)
+	err := errors.New(clientMessage)
+	if code == "context_length_exceeded" || isOpenAIContextWindowError(clientMessage, signal.payload) {
+		return wrapOpenAIContextWindowError(err)
+	}
+	return err
 }
 
 // Use only recognized structured reasons. Do not echo upstream messages, params,

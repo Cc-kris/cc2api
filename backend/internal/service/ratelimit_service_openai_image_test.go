@@ -300,3 +300,48 @@ func TestRateLimitServiceHandleOpenAIImageCapabilityLossUsesConfiguredCooldown(t
 	require.Equal(t, openAIImageGenerationRateLimitKey, repo.modelRateLimitCalls[0].scope)
 	require.WithinDuration(t, before.Add(7*time.Minute), repo.modelRateLimitCalls[0].resetAt, time.Second)
 }
+
+func TestImageCapability_HandleOpenAIImageRateLimit_ResetPriorityAndIsolation(t *testing.T) {
+	require.Equal(t, "openai:image_generation", openAIImageGenerationRateLimitKey)
+
+	t.Run("retry_after_wins_over_body", func(t *testing.T) {
+		repo := &openAIImageRateLimitRepoStub{}
+		svc := &RateLimitService{accountRepo: repo}
+		account := &Account{ID: 221, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+		headers := http.Header{"Retry-After": {"12"}}
+		body := []byte(`{"error":{"type":"rate_limit_exceeded","message":"Rate limit reached for gpt-image-2-codex on input-images per min. Please try again in 2s."}}`)
+		before := time.Now()
+		require.True(t, svc.HandleOpenAIImageRateLimit(context.Background(), account, http.StatusTooManyRequests, headers, body))
+		require.Len(t, repo.modelRateLimitCalls, 1)
+		require.Equal(t, openAIImageGenerationRateLimitKey, repo.modelRateLimitCalls[0].scope)
+		require.WithinDuration(t, before.Add(12*time.Second), repo.modelRateLimitCalls[0].resetAt, time.Second)
+		require.True(t, account.isModelRateLimitedWithContext(WithOpenAIImageGenerationIntent(context.Background()), "gpt-5.4"))
+		require.True(t, account.isModelRateLimitedWithContext(context.Background(), "gpt-image-2"))
+		require.False(t, account.isModelRateLimitedWithContext(context.Background(), "gpt-5.4"), "text requests without image intent stay schedulable")
+	})
+
+	t.Run("try_again_in_body_parsed", func(t *testing.T) {
+		repo := &openAIImageRateLimitRepoStub{}
+		svc := &RateLimitService{accountRepo: repo}
+		account := &Account{ID: 222, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+		body := []byte(`{"error":{"type":"rate_limit_exceeded","message":"Rate limit reached for gpt-image-2-codex (for limit gpt-image) on input-images per min. Please try again in 2s."}}`)
+		before := time.Now()
+		require.True(t, svc.HandleOpenAIImageRateLimit(context.Background(), account, http.StatusTooManyRequests, http.Header{}, body))
+		require.Len(t, repo.modelRateLimitCalls, 1)
+		require.WithinDuration(t, before.Add(2*time.Second), repo.modelRateLimitCalls[0].resetAt, time.Second)
+	})
+
+	t.Run("defaults_to_one_minute_and_does_not_block_whole_account", func(t *testing.T) {
+		repo := &openAIImageRateLimitRepoStub{}
+		rl := &RateLimitService{accountRepo: repo}
+		svc := &OpenAIGatewayService{rateLimitService: rl}
+		account := &Account{ID: 223, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+		body := []byte(`{"error":{"type":"rate_limit_exceeded","message":"Rate limit reached for gpt-image-2-codex (for limit gpt-image) on input-images per min."}}`)
+		before := time.Now()
+		disabled := svc.handleOpenAIAccountUpstreamError(context.Background(), account, http.StatusTooManyRequests, http.Header{}, body, "gpt-image-2")
+		require.False(t, disabled)
+		require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+		require.Len(t, repo.modelRateLimitCalls, 1)
+		require.WithinDuration(t, before.Add(time.Minute), repo.modelRateLimitCalls[0].resetAt, time.Second)
+	})
+}
