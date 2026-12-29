@@ -278,7 +278,7 @@ func (s *OpsService) prepareErrorLogInput(ctx context.Context, entry *OpsInsertE
 		entry.ErrorType = "api_error"
 	}
 
-	entry.ErrorMessage = redactGeminiCredentialText(entry.ErrorMessage)
+	entry.ErrorMessage = SanitizeOpsErrorText(entry.ErrorMessage)
 
 	// Sanitize + truncate error_body to avoid storing sensitive data.
 	if strings.TrimSpace(entry.ErrorBody) != "" {
@@ -295,7 +295,7 @@ func (s *OpsService) prepareErrorLogInput(ctx context.Context, entry *OpsInsertE
 	}
 	if entry.UpstreamErrorMessage != nil {
 		msg := strings.TrimSpace(*entry.UpstreamErrorMessage)
-		msg = sanitizeUpstreamErrorMessage(msg)
+		msg = SanitizeOpsErrorText(msg)
 		msg = truncateString(msg, 2048)
 		if strings.TrimSpace(msg) == "" {
 			entry.UpstreamErrorMessage = nil
@@ -377,12 +377,30 @@ const (
 )
 
 func sanitizeOpsUpstreamErrors(entry *OpsInsertErrorLogInput) error {
-	if entry == nil || len(entry.UpstreamErrors) == 0 {
+	if entry == nil {
 		return nil
 	}
 
-	events := make([]*OpsUpstreamErrorEvent, 0, len(entry.UpstreamErrors))
-	for _, ev := range entry.UpstreamErrors {
+	sourceEvents := entry.UpstreamErrors
+	if len(sourceEvents) == 0 {
+		if entry.UpstreamErrorsJSON == nil {
+			return nil
+		}
+		raw := strings.TrimSpace(*entry.UpstreamErrorsJSON)
+		if raw == "" {
+			entry.UpstreamErrorsJSON = nil
+			return nil
+		}
+		var decoded []*OpsUpstreamErrorEvent
+		if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+			entry.UpstreamErrorsJSON = nil
+			return nil
+		}
+		sourceEvents = decoded
+	}
+
+	events := make([]*OpsUpstreamErrorEvent, 0, len(sourceEvents))
+	for _, ev := range sourceEvents {
 		if ev != nil {
 			events = append(events, ev)
 		}
@@ -427,9 +445,12 @@ func sanitizeOpsUpstreamErrors(entry *OpsInsertErrorLogInput) error {
 
 		out.Platform = truncateString(strings.TrimSpace(out.Platform), 32)
 		out.AccountName = truncateString(strings.TrimSpace(out.AccountName), 128)
-		out.ProxyName = truncateString(strings.TrimSpace(out.ProxyName), 128)
+		out.ProxyName = SanitizeProxyNameForLog(out.ProxyName)
+		if out.ProxyID != nil && out.ProxyName == "" {
+			out.ProxyName = opsProxyNameUnnamed
+		}
 		out.UpstreamRequestID = truncateString(strings.TrimSpace(out.UpstreamRequestID), 128)
-		out.UpstreamURL = truncateString(strings.TrimSpace(out.UpstreamURL), urlMaxLen)
+		out.UpstreamURL = truncateString(safeUpstreamURL(out.UpstreamURL), urlMaxLen)
 		if body := strings.TrimSpace(out.UpstreamResponseBody); keepBody && body != "" {
 			out.UpstreamResponseBody, _ = sanitizeErrorBodyForStorage(body, OpsErrorLogQueueBodyMaxBytes)
 		} else {
@@ -447,7 +468,7 @@ func sanitizeOpsUpstreamErrors(entry *OpsInsertErrorLogInput) error {
 			out.AtUnixMs = 0
 		}
 
-		msg := sanitizeUpstreamErrorMessage(strings.TrimSpace(out.Message))
+		msg := SanitizeOpsErrorText(strings.TrimSpace(out.Message))
 		msg = truncateString(msg, messageMaxLen)
 		out.Message = msg
 
@@ -936,7 +957,7 @@ func sanitizeAndTrimJSONPayload(raw []byte, maxBytes int) (jsonString string, tr
 	}
 
 	decoded = redactSensitiveJSON(decoded)
-	credentialRedacted, err := json.Marshal(redactGeminiCredentialJSON(decoded, 0))
+	credentialRedacted, err := json.Marshal(redactOpsCredentialJSON(decoded, 0))
 	if err != nil {
 		return "", false, bytesLen
 	}
@@ -1241,11 +1262,11 @@ func redactOpsErrorLogDetailCredentials(detail *OpsErrorLogDetail) {
 	if detail == nil {
 		return
 	}
-	detail.Message = redactGeminiCredentialText(detail.Message)
-	detail.ErrorBody = redactGeminiCredentialText(detail.ErrorBody)
-	detail.UpstreamErrorMessage = redactGeminiCredentialText(detail.UpstreamErrorMessage)
-	detail.UpstreamErrorDetail = redactGeminiCredentialText(detail.UpstreamErrorDetail)
-	detail.UpstreamErrors = redactGeminiCredentialText(detail.UpstreamErrors)
+	detail.Message = SanitizeOpsErrorText(detail.Message)
+	detail.ErrorBody = SanitizeOpsErrorText(detail.ErrorBody)
+	detail.UpstreamErrorMessage = SanitizeOpsErrorText(detail.UpstreamErrorMessage)
+	detail.UpstreamErrorDetail = SanitizeOpsErrorText(detail.UpstreamErrorDetail)
+	detail.UpstreamErrors = SanitizeOpsErrorText(detail.UpstreamErrors)
 	redactOpsErrorLogDetailTextFields(reflect.ValueOf(detail).Elem())
 }
 
@@ -1286,11 +1307,8 @@ func sanitizeErrorBodyForStorage(raw string, maxBytes int) (sanitized string, tr
 		return out, trunc
 	}
 
-	// Non-JSON: best-effort truncate.
-	if maxBytes > 0 && len(raw) > maxBytes {
-		return truncateString(raw, maxBytes), true
-	}
-	return raw, false
+	// Non-JSON: redact secrets and replace unparseable/truncated payloads safely.
+	return SanitizeOpsNonJSONPayload(raw, maxBytes)
 }
 
 func opsUnifiedErrorResultFromDetail(detail *OpsErrorLogDetail) string {

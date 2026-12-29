@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
@@ -796,13 +797,69 @@ func (inputs bufferedAnthropicToolInputs) add(index int, input *json.RawMessage,
 }
 
 // writeResponsesError writes an error response in OpenAI Responses API format.
+// When SSE admission heartbeats were already flushed (without a semantic
+// response), it emits one protocol-compliant response.failed SSE frame instead
+// of appending bare JSON onto the event stream.
 func writeResponsesError(c *gin.Context, statusCode int, code, message string) {
+	if c == nil || c.Writer == nil || IsResponseCommitted(c) {
+		return
+	}
+	if GatewayStreamHasOnlyHeartbeats(c) {
+		MarkOpsStreamError(c, code, message, statusCode)
+		writeResponsesHeartbeatSSEFailed(c, code, message)
+		return
+	}
+	if c.Writer.Written() && isSSEContentTypeHeader(c.Writer.Header().Get("Content-Type")) {
+		if continuation := StreamContinuationFromContext(c); continuation != nil && continuation.Active() {
+			continuation.WriteResponsesExhaustedFailure(c, message)
+			return
+		}
+		MarkOpsStreamError(c, code, message, statusCode)
+		writeResponsesHeartbeatSSEFailed(c, code, message)
+		return
+	}
+	MarkResponseCommitted(c)
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
 			"code":    code,
 			"message": message,
 		},
 	})
+}
+
+func isSSEContentTypeHeader(contentType string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(contentType)), "text/event-stream")
+}
+
+func writeResponsesHeartbeatSSEFailed(c *gin.Context, code, message string) {
+	if c == nil || c.Writer == nil || ResponsesTerminalEventWritten(c) || IsResponseCommitted(c) {
+		return
+	}
+	errorCode := mapCompactResponsesErrorCode(code, "")
+	payload, err := json.Marshal(map[string]any{
+		"type":            "response.failed",
+		"sequence_number": 0,
+		"response": map[string]any{
+			"id":         "resp_" + strings.ReplaceAll(uuid.NewString(), "-", ""),
+			"object":     "response",
+			"created_at": time.Now().Unix(),
+			"status":     "failed",
+			"output":     []any{},
+			"error": map[string]any{
+				"code":    errorCode,
+				"message": message,
+			},
+		},
+	})
+	if err != nil {
+		return
+	}
+	_, _ = c.Writer.Write([]byte("event: response.failed\ndata: "))
+	_, _ = c.Writer.Write(payload)
+	_, _ = c.Writer.Write([]byte("\n\n"))
+	c.Writer.Flush()
+	c.Set(openAIResponsesTerminalWrittenKey, true)
+	MarkResponseCommitted(c)
 }
 
 // mapUpstreamStatusCode maps upstream HTTP status codes to appropriate client-facing codes.

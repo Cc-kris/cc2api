@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1084,4 +1085,294 @@ func TestNormalizeOpsErrorType_KeepsGeminiInBandSignalTypes(t *testing.T) {
 	} {
 		require.Equal(t, errType, normalizeOpsErrorType(errType, "PROHIBITED_CONTENT"), errType)
 	}
+}
+
+type opsAdvancedSettingsRepoStub struct {
+	service.SettingRepository
+	advanced string
+}
+
+func (r *opsAdvancedSettingsRepoStub) GetValue(_ context.Context, key string) (string, error) {
+	if key == service.SettingKeyOpsAdvancedSettings && r.advanced != "" {
+		return r.advanced, nil
+	}
+	return "", service.ErrSettingNotFound
+}
+
+func (r *opsAdvancedSettingsRepoStub) Set(_ context.Context, _ string, _ string) error {
+	return nil
+}
+
+func newOpsServiceWithAdvancedJSON(advancedJSON string) *service.OpsService {
+	return service.NewOpsService(nil, &opsAdvancedSettingsRepoStub{advanced: advancedJSON}, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+}
+
+func TestOpsErrorLoggerMiddleware_ClientCanceled499Filtering(t *testing.T) {
+	t.Run("skips_pure_499_when_ignore_context_canceled_enabled", func(t *testing.T) {
+		setupGeminiOpsErrorLogTestQueue(t)
+		gin.SetMode(gin.TestMode)
+		ops := newOpsServiceWithAdvancedJSON(`{"ignore_context_canceled":true}`)
+
+		router := gin.New()
+		router.Use(OpsErrorLoggerMiddleware(ops))
+		router.POST("/v1/messages", func(c *gin.Context) {
+			c.Status(statusClientClosedRequest)
+			c.Writer.WriteHeaderNow()
+		})
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", nil).WithContext(reqCtx))
+		require.Equal(t, statusClientClosedRequest, rec.Code)
+		require.Zero(t, OpsErrorLogQueueLength(), "pure client-canceled 499 must be skipped when IgnoreContextCanceled=true")
+	})
+
+	t.Run("records_499_when_upstream_error_already_observed", func(t *testing.T) {
+		setupGeminiOpsErrorLogTestQueue(t)
+		gin.SetMode(gin.TestMode)
+		ops := newOpsServiceWithAdvancedJSON(`{"ignore_context_canceled":true}`)
+
+		router := gin.New()
+		router.Use(OpsErrorLoggerMiddleware(ops))
+		router.POST("/v1/responses", func(c *gin.Context) {
+			service.SetOpsUpstreamError(c, http.StatusServiceUnavailable, "upstream overloaded", "")
+			service.AppendOpsUpstreamError(c, service.OpsUpstreamErrorEvent{
+				Platform:           service.PlatformOpenAI,
+				AccountID:          51,
+				UpstreamStatusCode: http.StatusServiceUnavailable,
+				Message:            "upstream overloaded",
+			})
+			c.Status(statusClientClosedRequest)
+			c.Writer.WriteHeaderNow()
+		})
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(reqCtx))
+		require.Equal(t, statusClientClosedRequest, rec.Code)
+		require.Equal(t, int64(1), OpsErrorLogQueueLength(), "499 with prior upstream error must retain upstream evidence")
+		job := <-opsErrorLogQueue
+		require.Equal(t, statusClientClosedRequest, job.entry.StatusCode)
+		require.NotNil(t, job.entry.UpstreamStatusCode)
+		require.Equal(t, http.StatusServiceUnavailable, *job.entry.UpstreamStatusCode)
+	})
+
+	t.Run("records_pure_499_when_ignore_context_canceled_disabled", func(t *testing.T) {
+		setupGeminiOpsErrorLogTestQueue(t)
+		gin.SetMode(gin.TestMode)
+		ops := newOpsServiceWithAdvancedJSON(`{"ignore_context_canceled":false}`)
+
+		router := gin.New()
+		router.Use(OpsErrorLoggerMiddleware(ops))
+		router.POST("/v1/chat/completions", func(c *gin.Context) {
+			c.Status(statusClientClosedRequest)
+			c.Writer.WriteHeaderNow()
+		})
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(reqCtx))
+		require.Equal(t, statusClientClosedRequest, rec.Code)
+		require.Equal(t, int64(1), OpsErrorLogQueueLength())
+		job := <-opsErrorLogQueue
+		require.Equal(t, statusClientClosedRequest, job.entry.StatusCode)
+	})
+}
+
+func TestOpsErrorLoggerMiddleware_RecoveredTelemetryAndSkipMonitoring(t *testing.T) {
+	t.Run("recovered_telemetry_filters_skip_monitoring_attempts_and_keeps_visible_ones", func(t *testing.T) {
+		setupGeminiOpsErrorLogTestQueue(t)
+		gin.SetMode(gin.TestMode)
+		ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+		router := gin.New()
+		router.Use(OpsErrorLoggerMiddleware(ops))
+		router.POST("/v1/messages", func(c *gin.Context) {
+			setOpsRequestContext(c, "claude-sonnet-4-5", false)
+			service.AppendOpsUpstreamError(c, service.OpsUpstreamErrorEvent{
+				Platform:           service.PlatformAnthropic,
+				AccountID:          11,
+				UpstreamStatusCode: http.StatusTooManyRequests,
+				Message:            "hidden by passthrough rule",
+				SkipMonitoring:     true,
+			})
+			service.AppendOpsUpstreamError(c, service.OpsUpstreamErrorEvent{
+				Platform:           service.PlatformAnthropic,
+				AccountID:          12,
+				UpstreamStatusCode: 529,
+				Message:            "overloaded",
+			})
+			c.JSON(http.StatusOK, gin.H{"ok": true})
+		})
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, int64(1), OpsErrorLogQueueLength())
+		job := <-opsErrorLogQueue
+		require.Equal(t, http.StatusOK, job.entry.StatusCode, "recovered telemetry records 200 (excluded from SLA)")
+		require.Equal(t, "provider", job.entry.ErrorOwner)
+		require.Len(t, job.entry.UpstreamErrors, 1)
+		require.Equal(t, int64(12), job.entry.UpstreamErrors[0].AccountID)
+		require.Equal(t, 529, job.entry.UpstreamErrors[0].UpstreamStatusCode)
+	})
+
+	t.Run("recovered_telemetry_skips_when_all_attempts_marked_skip_monitoring", func(t *testing.T) {
+		setupGeminiOpsErrorLogTestQueue(t)
+		gin.SetMode(gin.TestMode)
+		ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+		router := gin.New()
+		router.Use(OpsErrorLoggerMiddleware(ops))
+		router.POST("/v1/messages", func(c *gin.Context) {
+			service.AppendOpsUpstreamError(c, service.OpsUpstreamErrorEvent{
+				AccountID:          11,
+				UpstreamStatusCode: http.StatusTooManyRequests,
+				Message:            "hidden",
+				SkipMonitoring:     true,
+			})
+			c.JSON(http.StatusOK, gin.H{"ok": true})
+		})
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Zero(t, OpsErrorLogQueueLength())
+	})
+
+	t.Run("intermediate_skip_monitoring_does_not_hide_final_visible_failure", func(t *testing.T) {
+		setupGeminiOpsErrorLogTestQueue(t)
+		gin.SetMode(gin.TestMode)
+		ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+		router := gin.New()
+		router.Use(OpsErrorLoggerMiddleware(ops))
+		router.POST("/v1/messages", func(c *gin.Context) {
+			service.AppendOpsUpstreamError(c, service.OpsUpstreamErrorEvent{
+				AccountID:          11,
+				UpstreamStatusCode: http.StatusTooManyRequests,
+				Message:            "ignored first attempt",
+				SkipMonitoring:     true,
+			})
+			service.AppendOpsUpstreamError(c, service.OpsUpstreamErrorEvent{
+				AccountID:          12,
+				UpstreamStatusCode: http.StatusBadGateway,
+				Message:            "final visible failure",
+				SkipMonitoring:     false,
+			})
+			c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "upstream_error", "message": "final visible failure"}})
+		})
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", nil))
+		require.Equal(t, http.StatusBadGateway, rec.Code)
+		require.Equal(t, int64(1), OpsErrorLogQueueLength())
+		job := <-opsErrorLogQueue
+		require.Equal(t, http.StatusBadGateway, job.entry.StatusCode)
+		require.NotNil(t, job.entry.UpstreamStatusCode)
+		require.Equal(t, http.StatusBadGateway, *job.entry.UpstreamStatusCode)
+	})
+}
+
+func TestOpsErrorLoggerMiddleware_BoundedSSEAndSanitization(t *testing.T) {
+	t.Run("detects_terminal_data_at_eof_without_blank_line", func(t *testing.T) {
+		setupGeminiOpsErrorLogTestQueue(t)
+		gin.SetMode(gin.TestMode)
+		ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+		router := gin.New()
+		router.Use(OpsErrorLoggerMiddleware(ops))
+		router.POST("/v1/responses", func(c *gin.Context) {
+			setOpsRequestContext(c, "gpt-5.3", true)
+			c.Header("Content-Type", "text/event-stream")
+			c.Status(http.StatusOK)
+			_, _ = c.Writer.WriteString(`event: response.failed` + "\n" + `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded","message":"overloaded"}}}`)
+		})
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, int64(1), OpsErrorLogQueueLength())
+		job := <-opsErrorLogQueue
+		require.Equal(t, "overloaded_error", job.entry.ErrorType)
+		require.Equal(t, http.StatusServiceUnavailable, job.entry.StatusCode)
+	})
+
+	t.Run("large_terminal_frame_falls_back_to_event_name_and_bounds_probe", func(t *testing.T) {
+		setupGeminiOpsErrorLogTestQueue(t)
+		gin.SetMode(gin.TestMode)
+		ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+		router := gin.New()
+		router.Use(OpsErrorLoggerMiddleware(ops))
+		router.POST("/v1/responses", func(c *gin.Context) {
+			setOpsRequestContext(c, "gpt-5.3", true)
+			c.Header("Content-Type", "text/event-stream")
+			c.Status(http.StatusOK)
+			huge := strings.Repeat("x", opsTerminalSSEFrameProbeLimit+4096)
+			_, _ = c.Writer.WriteString("event: response.failed\ndata: {\"type\":\"response.failed\",\"blob\":\"" + huge + "\"}\n\n")
+		})
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, int64(1), OpsErrorLogQueueLength())
+		job := <-opsErrorLogQueue
+		require.Equal(t, "upstream_error", job.entry.ErrorType)
+		require.Equal(t, "event: response.failed\ndata: {}\n\n", job.entry.ErrorBody)
+		require.NotContains(t, job.entry.ErrorBody, strings.Repeat("x", 64))
+	})
+
+	t.Run("sanitize_ops_sse_data_redacts_json_secrets_and_drops_truncated_json", func(t *testing.T) {
+		redacted := sanitizeOpsSSEDataForPersistence([]byte("event: error\ndata: {\"error\":{\"message\":\"failed\"},\"api_key\":\"sk-live-secret-123\",\"authorization\":\"Bearer secret-tok\"}\n\n"))
+		require.NotContains(t, redacted, "sk-live-secret-123")
+		require.NotContains(t, redacted, "secret-tok")
+		require.Contains(t, redacted, "failed")
+
+		truncated := sanitizeOpsSSEDataForPersistence([]byte("event: error\ndata: {\"api_key\":\"sk-secret-unclosed"))
+		require.NotContains(t, truncated, "sk-secret-unclosed")
+		require.Contains(t, truncated, `{"payload_truncated":true}`)
+	})
+
+	t.Run("oversized_non_terminal_sse_frame_stays_bounded_and_poolable", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		w := acquireOpsCaptureWriter(c.Writer)
+		c.Header("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+
+		chunk := "event: response.output_text.delta\ndata: {\"delta\":\"" + strings.Repeat("a", 64*1024) + "\"}\n\n"
+		_, err := w.WriteString(chunk)
+		require.NoError(t, err)
+		w.finalizeCapture()
+
+		_, found := w.capturedTerminalError()
+		require.False(t, found)
+		require.True(t, shouldPoolOpsCaptureWriterState(w.state), "normal oversized SSE delta must not blow up probe buffers")
+		releaseOpsCaptureWriter(w)
+	})
+
+	t.Run("apply_ops_upstream_fields_clears_stale_status_on_statusless_final_attempt", func(t *testing.T) {
+		staleStatus := http.StatusTooManyRequests
+		staleMsg := "stale rate limit"
+		staleDetail := "stale detail"
+		entry := &service.OpsInsertErrorLogInput{
+			UpstreamStatusCode:   &staleStatus,
+			UpstreamErrorMessage: &staleMsg,
+			UpstreamErrorDetail:  &staleDetail,
+		}
+		applyOpsUpstreamErrorEvents(entry, []*service.OpsUpstreamErrorEvent{
+			{UpstreamStatusCode: http.StatusTooManyRequests, Message: "old 429"},
+			{Stage: string(service.GatewayFailureStageAccountAuth), Message: "token refresh failed"},
+		})
+		require.NotNil(t, entry.UpstreamStatusCode)
+		require.Zero(t, *entry.UpstreamStatusCode)
+		require.NotNil(t, entry.UpstreamErrorMessage)
+		require.Equal(t, "token refresh failed", *entry.UpstreamErrorMessage)
+		require.Nil(t, entry.UpstreamErrorDetail)
+	})
 }

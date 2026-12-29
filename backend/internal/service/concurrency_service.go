@@ -322,22 +322,35 @@ func (s *ConcurrencyService) GetAPIKeyConcurrencyBatch(ctx context.Context, apiK
 // Wait Queue Count Methods
 // ============================================
 
-// IncrementWaitCount attempts to increment the wait queue counter for a user.
-// Returns true if successful, false if the wait queue is full.
-// maxWait should be user.Concurrency + defaultExtraWaitSlots
-func (s *ConcurrencyService) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
-	if s.cache == nil {
-		// Redis not available, allow request
-		return true, nil
+// TryIncrementWaitCount attempts to increment the user wait queue counter and
+// reports both whether waiting is allowed and whether the counter was actually
+// incremented in the cache (counted=true). Callers MUST only decrement when
+// counted is true. When cache is nil, returns (true, false, nil) (fail-open
+// without decrement). Cache errors are returned without swallowing so callers
+// can fail closed (503) and never decrement another request's wait count.
+func (s *ConcurrencyService) TryIncrementWaitCount(ctx context.Context, userID int64, maxWait int) (allowed bool, counted bool, err error) {
+	if s == nil || s.cache == nil {
+		return true, false, nil
 	}
 
 	result, err := s.cache.IncrementWaitCount(ctx, userID, maxWait)
 	if err != nil {
-		// On error, allow the request to proceed (fail open)
 		logger.LegacyPrintf("service.concurrency", "Warning: increment wait count failed for user %d: %v", userID, err)
+		return false, false, err
+	}
+	return result, result, nil
+}
+
+// IncrementWaitCount attempts to increment the wait queue counter for a user.
+// Returns true if successful, false if the wait queue is full.
+// maxWait should be user.Concurrency + defaultExtraWaitSlots
+func (s *ConcurrencyService) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
+	allowed, _, err := s.TryIncrementWaitCount(ctx, userID, maxWait)
+	if err != nil {
+		// On error, allow the request to proceed (fail open)
 		return true, nil
 	}
-	return result, nil
+	return allowed, nil
 }
 
 // DecrementWaitCount decrements the wait queue counter for a user.
@@ -356,18 +369,29 @@ func (s *ConcurrencyService) DecrementWaitCount(ctx context.Context, userID int6
 	}
 }
 
-// IncrementAccountWaitCount increments the wait queue counter for an account.
-func (s *ConcurrencyService) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
-	if s.cache == nil {
-		return true, nil
+// TryIncrementAccountWaitCount attempts to increment the account wait queue
+// counter and reports (allowed, counted, err). Callers MUST only call
+// DecrementAccountWaitCount when counted is true.
+func (s *ConcurrencyService) TryIncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (allowed bool, counted bool, err error) {
+	if s == nil || s.cache == nil {
+		return true, false, nil
 	}
 
 	result, err := s.cache.IncrementAccountWaitCount(ctx, accountID, maxWait)
 	if err != nil {
 		logger.LegacyPrintf("service.concurrency", "Warning: increment wait count failed for account %d: %v", accountID, err)
+		return false, false, err
+	}
+	return result, result, nil
+}
+
+// IncrementAccountWaitCount increments the wait queue counter for an account.
+func (s *ConcurrencyService) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
+	allowed, _, err := s.TryIncrementAccountWaitCount(ctx, accountID, maxWait)
+	if err != nil {
 		return true, nil
 	}
-	return result, nil
+	return allowed, nil
 }
 
 // DecrementAccountWaitCount decrements the wait queue counter for an account.

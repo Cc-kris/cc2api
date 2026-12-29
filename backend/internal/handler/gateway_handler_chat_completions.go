@@ -2,7 +2,9 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -134,34 +136,11 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	routingStart := time.Now()
 
-	// 1. Acquire user concurrency slot
-	maxWait := service.CalculateMaxWait(subject.Concurrency)
-	canWait, err := h.concurrencyHelper.IncrementWaitCount(c.Request.Context(), subject.UserID, maxWait)
-	waitCounted := false
-	if err != nil {
-		reqLog.Warn("gateway.cc.user_wait_counter_increment_failed", zap.Error(err))
-	} else if !canWait {
-		h.chatCompletionsErrorResponse(c, http.StatusTooManyRequests, "rate_limit_error", "Too many pending requests, please retry later")
-		return
-	}
-	if err == nil && canWait {
-		waitCounted = true
-	}
-	defer func() {
-		if waitCounted {
-			h.concurrencyHelper.DecrementWaitCount(c.Request.Context(), subject.UserID)
-		}
-	}()
-
 	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted)
 	if err != nil {
 		reqLog.Warn("gateway.cc.user_slot_acquire_failed", zap.Error(err))
 		h.handleConcurrencyError(c, err, "user", streamStarted)
 		return
-	}
-	if waitCounted {
-		h.concurrencyHelper.DecrementWaitCount(c.Request.Context(), subject.UserID)
-		waitCounted = false
 	}
 	userReleaseFunc = wrapReleaseOnDone(c.Request.Context(), userReleaseFunc)
 	if userReleaseFunc != nil {
@@ -221,8 +200,15 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 	defer sessionTracker.releaseUnserved(context.Background())
 
 	for {
+		if clientDisconnectedBeforeCommit(c) {
+			return
+		}
 		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, selectionSessionHash, selectionModel, fs.FailedAccountIDs, "", int64(0))
 		if err != nil {
+			if clientDisconnectedBeforeCommit(c) {
+				reqLog.Info("gateway.cc.account_select_aborted_client_disconnected", zap.Error(err))
+				return
+			}
 			if len(fs.FailedAccountIDs) == 0 {
 				markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				diagnosis := classifySelectionFailureError(err, classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, selectionModel, reqModel, groupPlatform))
@@ -360,11 +346,15 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				markGatewayClientCanceledStatus(c)
 				return
 			}
-			if !service.IsResponseCommitted(c) {
-				h.ensureForwardErrorResponse(c, streamStarted)
+			upstreamErrorAlreadyCommunicated := gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+			wroteFallback := false
+			if !upstreamErrorAlreadyCommunicated && !service.IsResponseCommitted(c) {
+				wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
 			}
 			reqLog.Error("gateway.cc.forward_failed",
 				zap.Int64("account_id", account.ID),
+				zap.Bool("fallback_error_response_written", wroteFallback),
+				zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
 				zap.Error(err),
 			)
 			return
@@ -414,7 +404,21 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 }
 
 // chatCompletionsErrorResponse writes an error in OpenAI Chat Completions format.
+// When SSE admission heartbeats were already flushed without a semantic response,
+// it emits a single Chat SSE error frame instead of bare JSON.
 func (h *GatewayHandler) chatCompletionsErrorResponse(c *gin.Context, status int, errType, message string) {
+	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
+		return
+	}
+	if gatewayStreamHasOnlyHeartbeats(c) {
+		service.MarkOpsStreamError(c, errType, message, status)
+		writeChatCompletionsSSEError(c, errType, message)
+		return
+	}
+	if c.Writer.Written() {
+		return
+	}
+	service.MarkResponseCommitted(c)
 	c.JSON(status, gin.H{
 		"error": gin.H{
 			"type":    errType,
@@ -423,17 +427,65 @@ func (h *GatewayHandler) chatCompletionsErrorResponse(c *gin.Context, status int
 	})
 }
 
-// handleCCFailoverExhausted writes a failover-exhausted error in CC format.
-func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
-	if writeGrokMissingUsageChatError(c, lastErr, streamStarted) {
+func writeChatCompletionsSSEError(c *gin.Context, errType, message string) {
+	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
 		return
 	}
-	if streamStarted {
+	flusher, ok := c.Writer.(http.Flusher)
+	if !ok {
+		return
+	}
+	payload, err := json.Marshal(gin.H{
+		"error": gin.H{
+			"type":    errType,
+			"message": message,
+		},
+	})
+	if err != nil {
+		return
+	}
+	if _, writeErr := fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", payload); writeErr != nil {
+		_ = c.Error(writeErr)
+	}
+	flusher.Flush()
+	service.MarkResponseCommitted(c)
+}
+
+// handleCCFailoverExhausted writes a failover-exhausted error in CC format.
+func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
+	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
+		return
+	}
+	if writeGrokMissingUsageChatError(c, lastErr, streamStarted) {
 		return
 	}
 	statusCode := http.StatusBadGateway
 	if lastErr != nil && lastErr.StatusCode > 0 {
 		statusCode = lastErr.StatusCode
+	}
+	if streamStarted {
+		if gatewayStreamHasOnlyHeartbeats(c) {
+			if lastErr != nil && lastErr.Reason == service.AntigravityCredentialRejectedReason && lastErr.ClientMessage != "" {
+				clientStatus := lastErr.ClientStatusCode
+				if clientStatus == 0 {
+					clientStatus = http.StatusBadGateway
+				}
+				service.SetOpsUpstreamError(c, clientStatus, lastErr.ClientMessage, "")
+				service.MarkOpsStreamError(c, "authentication_error", lastErr.ClientMessage, clientStatus)
+				writeChatCompletionsSSEError(c, "authentication_error", lastErr.ClientMessage)
+				return
+			}
+			if lastErr != nil && service.IsOpenAISilentRefusalErrorBody(lastErr.ResponseBody) {
+				service.SetOpsUpstreamError(c, statusCode, service.OpenAISilentRefusalClientMessage(), "")
+				service.MarkOpsStreamError(c, "upstream_error", service.OpenAISilentRefusalClientMessage(), http.StatusBadGateway)
+				writeChatCompletionsSSEError(c, "upstream_error", service.OpenAISilentRefusalClientMessage())
+				return
+			}
+			mappedStatus, errType, errMsg := h.mapUpstreamError(statusCode)
+			service.MarkOpsStreamError(c, errType, errMsg, mappedStatus)
+			writeChatCompletionsSSEError(c, errType, errMsg)
+		}
+		return
 	}
 	if lastErr != nil && lastErr.Reason == service.AntigravityCredentialRejectedReason && lastErr.ClientMessage != "" {
 		clientStatus := lastErr.ClientStatusCode

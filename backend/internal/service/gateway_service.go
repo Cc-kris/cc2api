@@ -2667,10 +2667,27 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 	return accounts, useMixed, nil
 }
 
+// WithSingleAntigravityAccountGroupProbe 为请求挂载「分组是否只有一个 antigravity 可调度账号」的延迟判定。
+// 只有 antigravity 账号遇到 503 或模型限流预检查时才会查询；其他平台的请求不读取该判定。
+func (s *GatewayService) WithSingleAntigravityAccountGroupProbe(ctx context.Context, groupID *int64) context.Context {
+	var probeGroupID *int64
+	if groupID != nil {
+		id := *groupID
+		probeGroupID = &id
+	}
+	return WithSingleAccountRetryProbe(ctx, func(probeCtx context.Context) bool {
+		return s.isSingleAntigravityAccountGroup(probeCtx, probeGroupID)
+	})
+}
+
 // IsSingleAntigravityAccountGroup 检查指定分组是否只有一个 antigravity 平台的可调度账号。
-// 用于 Handler 层在首次请求时提前设置 SingleAccountRetry context，
-// 避免单账号分组收到 503 时错误地设置模型限流标记导致后续请求连续快速失败。
 func (s *GatewayService) IsSingleAntigravityAccountGroup(ctx context.Context, groupID *int64) bool {
+	return s.isSingleAntigravityAccountGroup(ctx, groupID)
+}
+
+// isSingleAntigravityAccountGroup 检查指定分组是否只有一个 antigravity 平台的可调度账号。
+// 单账号分组收到 503 时原地重试而不设置模型限流，避免后续请求连续快速失败。
+func (s *GatewayService) isSingleAntigravityAccountGroup(ctx context.Context, groupID *int64) bool {
 	if target, pinned := compositePlatformForGroup(ctx, groupID); pinned && target != PlatformAntigravity {
 		return false
 	}
@@ -11983,6 +12000,8 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	// source of public model IDs.
 	modelSet := make(map[string]struct{})
 	hasAnyMapping := false
+	hasNativeGeminiMapping := false
+	hasUnmappedNativeGemini := false
 	openAIPassthrough := false
 
 	for i := range accounts {
@@ -11992,6 +12011,13 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 			continue
 		}
 		mapping := acc.GetModelMapping()
+		if platform == PlatformGemini && acc.Platform == PlatformGemini {
+			if len(mapping) == 0 {
+				hasUnmappedNativeGemini = true
+			} else {
+				hasNativeGeminiMapping = true
+			}
+		}
 		for model := range mapping {
 			// Accounts pulled in through mixed scheduling only contribute the
 			// models that belong to the listing platform (e.g. an antigravity
@@ -12008,6 +12034,13 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	// catalog, even if another account has a mapping. For a cross-platform
 	// listing, keep mappings from the other accounts.
 	if platform == PlatformOpenAI && openAIPassthrough {
+		hasAnyMapping = false
+	}
+	// A Gemini group with an unmapped native Gemini account (and no explicit
+	// native Gemini whitelist) keeps its unrestricted native catalog; mixed
+	// Antigravity mappings (which always fall back to defaults) must not turn
+	// it into a finite whitelist that bypasses native /v1beta/models discovery.
+	if platform == PlatformGemini && hasUnmappedNativeGemini && !hasNativeGeminiMapping {
 		hasAnyMapping = false
 	}
 	// OpenAI 分组没有任何映射时，回落的默认列表也要去掉对本组已退役的模型（V02-T18，

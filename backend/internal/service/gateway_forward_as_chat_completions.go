@@ -614,8 +614,30 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 }
 
 // writeGatewayCCError writes an error in OpenAI Chat Completions format for
-// the Anthropic-upstream CC forwarding path.
+// the Anthropic-upstream CC forwarding path. When SSE admission heartbeats were
+// already flushed, it emits a single SSE error frame instead of bare JSON.
 func writeGatewayCCError(c *gin.Context, statusCode int, errType, message string) {
+	if c == nil || c.Writer == nil || IsResponseCommitted(c) {
+		return
+	}
+	if GatewayStreamHasOnlyHeartbeats(c) || (c.Writer.Written() && isSSEContentTypeHeader(c.Writer.Header().Get("Content-Type"))) {
+		MarkOpsStreamError(c, errType, message, statusCode)
+		payload, err := json.Marshal(map[string]any{
+			"error": map[string]string{
+				"type":    errType,
+				"message": message,
+			},
+		})
+		if err == nil {
+			_, _ = c.Writer.Write([]byte("event: error\ndata: "))
+			_, _ = c.Writer.Write(payload)
+			_, _ = c.Writer.Write([]byte("\n\n"))
+			c.Writer.Flush()
+		}
+		MarkResponseCommitted(c)
+		return
+	}
+	MarkResponseCommitted(c)
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
 			"type":    errType,

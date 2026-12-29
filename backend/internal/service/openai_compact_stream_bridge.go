@@ -103,7 +103,29 @@ func writeOpenAICompactSSEFailure(c *gin.Context, statusCode int, errorBody []by
 	if code == "" {
 		code = "upstream_error"
 	}
-	writeOpenAICompactSSEFailureMessage(c, statusCode, code, message)
+	writeOpenAICompactSSEFailureMessageWithCode(c, statusCode, "", code, message)
+}
+
+func mapCompactResponsesErrorCode(errType, code string) string {
+	if trimmed := strings.TrimSpace(code); trimmed != "" {
+		return trimmed
+	}
+	switch strings.TrimSpace(errType) {
+	case "rate_limit_error":
+		return "rate_limit_exceeded"
+	case "invalid_request_error":
+		return "invalid_request"
+	case "permission_error":
+		return "permission_denied"
+	case "authentication_error":
+		return "authentication_failed"
+	case "upstream_error":
+		return "upstream_error"
+	case "server_error", "api_error", "":
+		return "server_error"
+	default:
+		return strings.TrimSpace(errType)
+	}
 }
 
 // writeOpenAICompactSSEFailureMessage 写出 response.failed 终止事件。Codex 对
@@ -111,11 +133,16 @@ func writeOpenAICompactSSEFailure(c *gin.Context, statusCode int, errorBody []by
 // 不被识别，会退化为 "stream closed before response.completed" 盲重连）。
 // 同时标记流内错误，保证挂在 200 流上的失败仍进入 ops 错误看板。
 func writeOpenAICompactSSEFailureMessage(c *gin.Context, statusCode int, errType, message string) {
+	writeOpenAICompactSSEFailureMessageWithCode(c, statusCode, errType, "", message)
+}
+
+func writeOpenAICompactSSEFailureMessageWithCode(c *gin.Context, statusCode int, errType, code, message string) {
 	if c == nil {
 		return
 	}
-	SetOpsUpstreamError(c, statusCode, message, errType)
-	if ResponsesTerminalEventWritten(c) {
+	errorCode := mapCompactResponsesErrorCode(errType, code)
+	SetOpsUpstreamError(c, statusCode, message, errorCode)
+	if ResponsesTerminalEventWritten(c) || IsResponseCommitted(c) {
 		return
 	}
 	if !c.Writer.Written() {
@@ -138,7 +165,7 @@ func writeOpenAICompactSSEFailureMessage(c *gin.Context, statusCode int, errType
 			"status":     "failed",
 			"output":     []any{},
 			"error": map[string]any{
-				"code":    errType,
+				"code":    errorCode,
 				"message": message,
 			},
 		},
@@ -151,6 +178,7 @@ func writeOpenAICompactSSEFailureMessage(c *gin.Context, statusCode int, errType
 	_, _ = c.Writer.Write([]byte("\n\n"))
 	c.Writer.Flush()
 	c.Set(openAIResponsesTerminalWrittenKey, true)
+	MarkResponseCommitted(c)
 }
 
 // buildOpenAICompactSSEPayload 把 compact 的 Response JSON 转成 SSE 事件序列：
