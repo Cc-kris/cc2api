@@ -143,6 +143,8 @@ func openAIQuotaHeadroomFactor(account *Account, now time.Time) float64 {
 type openAICanonicalQuotaWindow struct {
 	usedPercent float64
 	hasUsed     bool
+	resetAt     time.Time
+	hasResetAt  bool
 	reset       bool
 }
 
@@ -152,22 +154,34 @@ func openAICanonicalQuotaWindows(extra map[string]any, now time.Time) (window5h,
 	if len(extra) == 0 {
 		return window5h, window7d
 	}
-	if used, ok := resolveAccountExtraNumber(extra, "codex_5h_used_percent"); ok {
-		window5h = openAICanonicalQuotaWindow{usedPercent: used, hasUsed: true, reset: openAIQuotaWindowReset(extra, "5h", now)}
+	readWindow := func(prefix string) openAICanonicalQuotaWindow {
+		var w openAICanonicalQuotaWindow
+		if used, ok := resolveAccountExtraNumber(extra, "codex_"+prefix+"_used_percent"); ok {
+			w.usedPercent = used
+			w.hasUsed = true
+		}
+		if resetAt, ok := openAICodexWindowResetAt(extra, prefix); ok {
+			w.resetAt = resetAt
+			w.hasResetAt = true
+			w.reset = !now.Before(resetAt)
+		}
+		return w
 	}
-	if used, ok := resolveAccountExtraNumber(extra, "codex_7d_used_percent"); ok {
-		window7d = openAICanonicalQuotaWindow{usedPercent: used, hasUsed: true, reset: openAIQuotaWindowReset(extra, "7d", now)}
-	}
-	if window5h.hasUsed && window7d.hasUsed {
+
+	window5h = readWindow("5h")
+	window7d = readWindow("7d")
+	hasCanonical5h := window5h.hasUsed || window5h.hasResetAt
+	hasCanonical7d := window7d.hasUsed || window7d.hasResetAt
+	if hasCanonical5h && hasCanonical7d {
 		return window5h, window7d
 	}
 
-	snapshot := &OpenAICodexUsageSnapshot{}
-	if used, ok := resolveAccountExtraNumber(extra, "codex_primary_used_percent"); ok {
-		snapshot.PrimaryUsedPercent = &used
-	}
-	if used, ok := resolveAccountExtraNumber(extra, "codex_secondary_used_percent"); ok {
-		snapshot.SecondaryUsedPercent = &used
+	// 使用哨兵指针复用 Normalize 的 primary/secondary 窗口分类，
+	// 即使历史账号仅有 reset_at/window_minutes 而缺少 used_percent 也能准确识别 5h/7d 归属。
+	primaryTag, secondaryTag := 1, 2
+	snapshot := &OpenAICodexUsageSnapshot{
+		PrimaryResetAfterSeconds:   &primaryTag,
+		SecondaryResetAfterSeconds: &secondaryTag,
 	}
 	if minutes := parseExtraInt(extra["codex_primary_window_minutes"]); minutes > 0 {
 		snapshot.PrimaryWindowMinutes = &minutes
@@ -179,33 +193,28 @@ func openAICanonicalQuotaWindows(extra map[string]any, now time.Time) (window5h,
 	if normalized == nil {
 		return window5h, window7d
 	}
-	fromRaw := func(used *float64) openAICanonicalQuotaWindow {
-		if used == nil {
-			return openAICanonicalQuotaWindow{}
-		}
-		// Normalize 保留原始字段指针，据此配对同一窗口的用量和重置时间。
-		window := "secondary"
-		if used == snapshot.PrimaryUsedPercent {
-			window = "primary"
-		}
-		return openAICanonicalQuotaWindow{usedPercent: *used, hasUsed: true, reset: openAIQuotaWindowReset(extra, window, now)}
+	raw5hPrefix, raw7dPrefix := "secondary", "primary"
+	if normalized.Reset5hSeconds == &primaryTag {
+		raw5hPrefix, raw7dPrefix = "primary", "secondary"
 	}
-	if !window5h.hasUsed {
-		window5h = fromRaw(normalized.Used5hPercent)
+	if !hasCanonical5h {
+		window5h = readWindow(raw5hPrefix)
 	}
-	if !window7d.hasUsed {
-		window7d = fromRaw(normalized.Used7dPercent)
+	if !hasCanonical7d {
+		window7d = readWindow(raw7dPrefix)
 	}
 	return window5h, window7d
 }
 
-// openAISchedulingResetWindowEnd 优先返回未来的规范 Codex 5h 重置时间，回退到会话窗口结束时间。
+// openAISchedulingResetWindowEnd 优先返回未来的规范 Codex 5h 重置时间（兼容 raw-only 规范分类），
+// 回退到会话窗口结束时间。
 func openAISchedulingResetWindowEnd(account *Account, now time.Time) (time.Time, bool) {
 	if account == nil {
 		return time.Time{}, false
 	}
-	if end, ok := openAICodexWindowResetAt(account.Extra, "5h"); ok && now.Before(end) {
-		return end, true
+	window5h, _ := openAICanonicalQuotaWindows(account.Extra, now)
+	if window5h.hasResetAt && now.Before(window5h.resetAt) {
+		return window5h.resetAt, true
 	}
 	if end := account.SessionWindowEnd; end != nil && now.Before(*end) {
 		return *end, true

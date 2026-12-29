@@ -2107,7 +2107,11 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 		_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 		return nil
 	}
-	account = s.recheckSelectedOpenAIAccountFromDB(ctx, account, requestedModel, requireCompact)
+	account, recheckErr := s.recheckSelectedOpenAIAccountFromDBWithError(ctx, account, requestedModel, requireCompact)
+	if recheckErr != nil {
+		rememberOpenAISelectionFailure(ctx, recheckErr)
+		return nil
+	}
 	if account == nil || !s.openAIAccountMatchesCurrentGroup(ctx, account, groupID) {
 		_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 		return nil
@@ -2388,7 +2392,12 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 					_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 				}
 				if !clearSticky && isOpenAIAccountEligibleForRequestWithContext(ctx, account, requestedModel, false) {
-					account = s.recheckSelectedOpenAIAccountFromDB(ctx, account, requestedModel, requireCompact)
+					var recheckErr error
+					account, recheckErr = s.recheckSelectedOpenAIAccountFromDBWithError(ctx, account, requestedModel, requireCompact)
+					if recheckErr != nil {
+						rememberOpenAISelectionFailure(ctx, recheckErr)
+						return nil, fmt.Errorf("recheck OpenAI selection: %w", recheckErr)
+					}
 					if account == nil {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 					} else if !s.openAIAccountMatchesCurrentGroup(ctx, account, groupID) {

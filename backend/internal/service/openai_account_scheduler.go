@@ -432,7 +432,15 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	ctx = withOpenAIImageSizeStickyAccount(ctx, accountID)
 
 	account, err := s.service.getSchedulableAccount(ctx, accountID)
-	if err != nil || account == nil {
+	if err != nil {
+		if errors.Is(err, ErrAccountNotFound) {
+			clearBinding()
+			return nil, false, nil
+		}
+		rememberOpenAISelectionFailure(ctx, err)
+		return nil, false, fmt.Errorf("recheck OpenAI selection: %w", err)
+	}
+	if account == nil {
 		clearBinding()
 		return nil, false, nil
 	}
@@ -454,6 +462,7 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	}
 	account, err = s.service.recheckSelectedOpenAIAccountFromDBWithError(ctx, account, req.RequestedModel, req.RequireCompact)
 	if err != nil {
+		rememberOpenAISelectionFailure(ctx, err)
 		return nil, false, fmt.Errorf("recheck OpenAI selection: %w", err)
 	}
 	if account == nil || !s.service.openAIAccountMatchesCurrentGroup(ctx, account, req.GroupID) || !s.isAccountTransportCompatible(account, req.RequiredTransport) || !s.isAccountRequestCompatible(ctx, account, req) {

@@ -3,9 +3,11 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math"
 	"sync"
 	"testing"
@@ -485,4 +487,649 @@ func TestOpsSettings_OpenAIQuotaAutoPauseValidationAndSinkWriteThrough(t *testin
 	require.NoError(t, err)
 	require.Equal(t, 0.0, reloaded.OpenAIAccountQuotaAutoPause.DefaultThreshold5h)
 	require.Equal(t, 0.0, reloaded.OpenAIAccountQuotaAutoPause.DefaultThreshold7d)
+}
+
+type blockingQuotaAutoPauseSettingRepo struct {
+	*quotaAutoPauseSettingRepoStub
+	entered chan struct{}
+	release chan struct{}
+	exited  chan struct{}
+	once    sync.Once
+	retVal  string
+	retErr  error
+}
+
+func (r *blockingQuotaAutoPauseSettingRepo) GetValue(ctx context.Context, key string) (string, error) {
+	blocked := false
+	r.once.Do(func() {
+		blocked = true
+		close(r.entered)
+		<-r.release
+		if r.exited != nil {
+			defer close(r.exited)
+		}
+	})
+	if blocked {
+		r.mu.Lock()
+		r.getCalls++
+		val, err := r.retVal, r.retErr
+		r.mu.Unlock()
+		return val, err
+	}
+	return r.quotaAutoPauseSettingRepoStub.GetValue(ctx, key)
+}
+
+type previousResponseRecheckAccountRepo struct {
+	stubOpenAIAccountRepo
+	getByIDErr error
+}
+
+func (r previousResponseRecheckAccountRepo) GetByID(ctx context.Context, id int64) (*Account, error) {
+	if r.getByIDErr != nil {
+		return nil, r.getByIDErr
+	}
+	return r.stubOpenAIAccountRepo.GetByID(ctx, id)
+}
+
+type testJSONLogCapture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *testJSONLogCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+func (c *testJSONLogCapture) Records(t *testing.T) []map[string]any {
+	t.Helper()
+	c.mu.Lock()
+	raw := bytes.TrimSpace(c.buf.Bytes())
+	c.mu.Unlock()
+	if len(raw) == 0 {
+		return nil
+	}
+	lines := bytes.Split(raw, []byte("\n"))
+	records := make([]map[string]any, 0, len(lines))
+	for _, line := range lines {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var rec map[string]any
+		require.NoError(t, json.Unmarshal(line, &rec))
+		records = append(records, rec)
+	}
+	return records
+}
+
+func TestSettingService_OpenAIQuotaAutoPause_T01_StaleRefreshSuccessCannotOverwriteWriteThrough(t *testing.T) {
+	t.Run("stale refresh success loses to SetOpenAIQuotaAutoPauseSettings", func(t *testing.T) {
+		repo := &blockingQuotaAutoPauseSettingRepo{
+			quotaAutoPauseSettingRepoStub: &quotaAutoPauseSettingRepoStub{},
+			entered:                       make(chan struct{}),
+			release:                       make(chan struct{}),
+			retVal:                        `{"openai_account_quota_auto_pause":{"default_threshold_5h":0.35,"default_threshold_7d":0.45}}`,
+		}
+		svc := NewSettingService(repo, &config.Config{})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			svc.refreshOpenAIQuotaAutoPauseSettings(context.Background())
+		}()
+
+		<-repo.entered
+		want := OpsOpenAIAccountQuotaAutoPauseSettings{DefaultThreshold5h: 0.91, DefaultThreshold7d: 0.84}
+		svc.SetOpenAIQuotaAutoPauseSettings(want)
+
+		close(repo.release)
+		<-done
+
+		cached, ok := svc.openAIQuotaAutoPauseSettingsCache.Load().(*cachedOpenAIQuotaAutoPauseSettings)
+		require.True(t, ok)
+		require.True(t, cached.known)
+		require.Equal(t, want, cached.settings)
+		require.Equal(t, want, svc.GetOpenAIQuotaAutoPauseSettings(context.Background()))
+	})
+
+	t.Run("stale ErrSettingNotFound loses to SetOpenAIQuotaAutoPauseSettings", func(t *testing.T) {
+		repo := &blockingQuotaAutoPauseSettingRepo{
+			quotaAutoPauseSettingRepoStub: &quotaAutoPauseSettingRepoStub{},
+			entered:                       make(chan struct{}),
+			release:                       make(chan struct{}),
+			retErr:                        ErrSettingNotFound,
+		}
+		svc := NewSettingService(repo, &config.Config{})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			svc.refreshOpenAIQuotaAutoPauseSettings(context.Background())
+		}()
+
+		<-repo.entered
+		want := OpsOpenAIAccountQuotaAutoPauseSettings{DefaultThreshold5h: 0.88, DefaultThreshold7d: 0.72}
+		svc.SetOpenAIQuotaAutoPauseSettings(want)
+
+		close(repo.release)
+		<-done
+
+		cached, ok := svc.openAIQuotaAutoPauseSettingsCache.Load().(*cachedOpenAIQuotaAutoPauseSettings)
+		require.True(t, ok)
+		require.True(t, cached.known)
+		require.Equal(t, want, cached.settings)
+	})
+
+	t.Run("stale refresh loses to refreshCachedSettings invalidation", func(t *testing.T) {
+		repo := &blockingQuotaAutoPauseSettingRepo{
+			quotaAutoPauseSettingRepoStub: &quotaAutoPauseSettingRepoStub{
+				values: map[string]string{
+					SettingKeyOpsAdvancedSettings: `{"openai_account_quota_auto_pause":{"default_threshold_5h":0.95,"default_threshold_7d":0.90}}`,
+				},
+			},
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+			retVal:  `{"openai_account_quota_auto_pause":{"default_threshold_5h":0.20,"default_threshold_7d":0.25}}`,
+		}
+		svc := NewSettingService(repo, &config.Config{})
+		svc.SetOpenAIQuotaAutoPauseSettings(OpsOpenAIAccountQuotaAutoPauseSettings{DefaultThreshold5h: 0.60, DefaultThreshold7d: 0.65})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			svc.refreshOpenAIQuotaAutoPauseSettings(context.Background())
+		}()
+
+		<-repo.entered
+		svc.refreshCachedSettings(&SystemSettings{})
+
+		close(repo.release)
+		<-done
+
+		cached, ok := svc.openAIQuotaAutoPauseSettingsCache.Load().(*cachedOpenAIQuotaAutoPauseSettings)
+		require.True(t, ok)
+		require.True(t, cached.known)
+		require.Equal(t, int64(0), cached.expiresAt, "stale refresh must not re-extend TTL after active invalidation")
+		require.Equal(t, 0.60, cached.settings.DefaultThreshold5h)
+		require.Equal(t, 0.65, cached.settings.DefaultThreshold7d)
+	})
+}
+
+func TestSettingService_OpenAIQuotaAutoPause_T02_StaleRefreshDBErrorCannotOverwriteWriteThrough(t *testing.T) {
+	t.Run("direct stale DB error loses to write-through", func(t *testing.T) {
+		repo := &blockingQuotaAutoPauseSettingRepo{
+			quotaAutoPauseSettingRepoStub: &quotaAutoPauseSettingRepoStub{},
+			entered:                       make(chan struct{}),
+			release:                       make(chan struct{}),
+			retErr:                        errors.New("db connection timeout"),
+		}
+		svc := NewSettingService(repo, &config.Config{})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			svc.refreshOpenAIQuotaAutoPauseSettings(context.Background())
+		}()
+
+		<-repo.entered
+		want := OpsOpenAIAccountQuotaAutoPauseSettings{DefaultThreshold5h: 0.93, DefaultThreshold7d: 0.87}
+		beforeSet := time.Now()
+		svc.SetOpenAIQuotaAutoPauseSettings(want)
+
+		close(repo.release)
+		<-done
+
+		cached, ok := svc.openAIQuotaAutoPauseSettingsCache.Load().(*cachedOpenAIQuotaAutoPauseSettings)
+		require.True(t, ok)
+		require.True(t, cached.known, "late DB error must never overwrite write-through with known=false")
+		require.Equal(t, want, cached.settings)
+		require.Greater(t, cached.expiresAt, beforeSet.Add(30*time.Second).UnixNano(), "late DB error must not shorten write-through cache TTL")
+	})
+
+	t.Run("SWR background DoChan stale DB error loses to write-through", func(t *testing.T) {
+		capture := &testJSONLogCapture{}
+		prevLogger := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(capture, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+		repo := &blockingQuotaAutoPauseSettingRepo{
+			quotaAutoPauseSettingRepoStub: &quotaAutoPauseSettingRepoStub{},
+			entered:                       make(chan struct{}),
+			release:                       make(chan struct{}),
+			exited:                        make(chan struct{}),
+			retErr:                        errors.New("swr db timeout"),
+		}
+		svc := NewSettingService(repo, &config.Config{})
+
+		// Cold SWR Get spawns background DoChan refresh.
+		require.Equal(t, OpsOpenAIAccountQuotaAutoPauseSettings{}, svc.GetOpenAIQuotaAutoPauseSettings(context.Background()))
+		<-repo.entered
+
+		want := OpsOpenAIAccountQuotaAutoPauseSettings{DefaultThreshold5h: 0.89, DefaultThreshold7d: 0.81}
+		beforeSet := time.Now()
+		svc.SetOpenAIQuotaAutoPauseSettings(want)
+
+		close(repo.release)
+		<-repo.exited
+
+		// Wait deterministically for the background refresh to emit its structured warn log (which runs after commitError).
+		require.Eventually(t, func() bool {
+			return len(capture.Records(t)) > 0
+		}, time.Second, 5*time.Millisecond)
+
+		cached, ok := svc.openAIQuotaAutoPauseSettingsCache.Load().(*cachedOpenAIQuotaAutoPauseSettings)
+		require.True(t, ok)
+		require.True(t, cached.known)
+		require.Equal(t, want, cached.settings)
+		require.Greater(t, cached.expiresAt, beforeSet.Add(30*time.Second).UnixNano())
+	})
+}
+
+func TestOpsSettings_OpenAIQuotaAutoPause_T03_T04_T05_PartialUpdatePreserveAndExplicitZero(t *testing.T) {
+	floatPtr := func(v float64) *float64 { return &v }
+	baseReq := func() *OpsAdvancedSettingsUpdateRequest {
+		d := defaultOpsAdvancedSettings()
+		return &OpsAdvancedSettingsUpdateRequest{
+			DataRetention:                   d.DataRetention,
+			Aggregation:                     d.Aggregation,
+			IgnoreCountTokensErrors:         d.IgnoreCountTokensErrors,
+			IgnoreContextCanceled:           d.IgnoreContextCanceled,
+			IgnoreNoAvailableAccounts:       d.IgnoreNoAvailableAccounts,
+			IgnoreInvalidApiKeyErrors:       d.IgnoreInvalidApiKeyErrors,
+			IgnoreInsufficientBalanceErrors: d.IgnoreInsufficientBalanceErrors,
+			DisplayOpenAITokenStats:         d.DisplayOpenAITokenStats,
+			DisplayAlertEvents:              d.DisplayAlertEvents,
+			AutoRefreshEnabled:              d.AutoRefreshEnabled,
+			AutoRefreshIntervalSec:          d.AutoRefreshIntervalSec,
+		}
+	}
+
+	repo := &quotaAutoPauseSettingRepoStub{values: map[string]string{}}
+	settingSvc := NewSettingService(repo, &config.Config{})
+	opsSvc := &OpsService{settingRepo: repo}
+	opsSvc.SetOpenAIQuotaAutoPauseSettingsSink(settingSvc.SetOpenAIQuotaAutoPauseSettings)
+
+	// Seed persisted 5h=0.92, 7d=0.84.
+	seed := defaultOpsAdvancedSettings()
+	seed.OpenAIAccountQuotaAutoPause = OpsOpenAIAccountQuotaAutoPauseSettings{
+		DefaultThreshold5h: 0.92,
+		DefaultThreshold7d: 0.84,
+	}
+	_, err := opsSvc.UpdateOpsAdvancedSettings(context.Background(), seed)
+	require.NoError(t, err)
+
+	// T03: Legacy PUT omitting openai_account_quota_auto_pause preserves both 5h and 7d.
+	t03 := baseReq()
+	t03.DisplayOpenAITokenStats = true
+	t03.OpenAIAccountQuotaAutoPause = nil
+	updated, err := opsSvc.UpdateOpsAdvancedSettingsWithRequest(context.Background(), t03)
+	require.NoError(t, err)
+	require.True(t, updated.DisplayOpenAITokenStats)
+	require.Equal(t, 0.92, updated.OpenAIAccountQuotaAutoPause.DefaultThreshold5h)
+	require.Equal(t, 0.84, updated.OpenAIAccountQuotaAutoPause.DefaultThreshold7d)
+	require.Equal(t, updated.OpenAIAccountQuotaAutoPause, settingSvc.GetOpenAIQuotaAutoPauseSettings(context.Background()))
+
+	// T04: Updating only 5h preserves 7d, and updating only 7d preserves 5h.
+	t04a := baseReq()
+	t04a.OpenAIAccountQuotaAutoPause = &OpsOpenAIAccountQuotaAutoPauseUpdateRequest{
+		DefaultThreshold5h: floatPtr(0.75),
+	}
+	updated, err = opsSvc.UpdateOpsAdvancedSettingsWithRequest(context.Background(), t04a)
+	require.NoError(t, err)
+	require.Equal(t, 0.75, updated.OpenAIAccountQuotaAutoPause.DefaultThreshold5h)
+	require.Equal(t, 0.84, updated.OpenAIAccountQuotaAutoPause.DefaultThreshold7d)
+
+	t04b := baseReq()
+	t04b.OpenAIAccountQuotaAutoPause = &OpsOpenAIAccountQuotaAutoPauseUpdateRequest{
+		DefaultThreshold7d: floatPtr(0.68),
+	}
+	updated, err = opsSvc.UpdateOpsAdvancedSettingsWithRequest(context.Background(), t04b)
+	require.NoError(t, err)
+	require.Equal(t, 0.75, updated.OpenAIAccountQuotaAutoPause.DefaultThreshold5h)
+	require.Equal(t, 0.68, updated.OpenAIAccountQuotaAutoPause.DefaultThreshold7d)
+
+	// T05: Explicit 0 disables only the targeted window while preserving the other.
+	t05a := baseReq()
+	t05a.OpenAIAccountQuotaAutoPause = &OpsOpenAIAccountQuotaAutoPauseUpdateRequest{
+		DefaultThreshold5h: floatPtr(0),
+	}
+	updated, err = opsSvc.UpdateOpsAdvancedSettingsWithRequest(context.Background(), t05a)
+	require.NoError(t, err)
+	require.Equal(t, 0.0, updated.OpenAIAccountQuotaAutoPause.DefaultThreshold5h)
+	require.Equal(t, 0.68, updated.OpenAIAccountQuotaAutoPause.DefaultThreshold7d)
+
+	t05b := baseReq()
+	t05b.OpenAIAccountQuotaAutoPause = &OpsOpenAIAccountQuotaAutoPauseUpdateRequest{
+		DefaultThreshold5h: floatPtr(0),
+		DefaultThreshold7d: floatPtr(0),
+	}
+	updated, err = opsSvc.UpdateOpsAdvancedSettingsWithRequest(context.Background(), t05b)
+	require.NoError(t, err)
+	require.Equal(t, 0.0, updated.OpenAIAccountQuotaAutoPause.DefaultThreshold5h)
+	require.Equal(t, 0.0, updated.OpenAIAccountQuotaAutoPause.DefaultThreshold7d)
+
+	// Reading persisted config failure must fail closed and never overwrite storage with zeroes.
+	seed.OpenAIAccountQuotaAutoPause = OpsOpenAIAccountQuotaAutoPauseSettings{DefaultThreshold5h: 0.91, DefaultThreshold7d: 0.86}
+	_, err = opsSvc.UpdateOpsAdvancedSettings(context.Background(), seed)
+	require.NoError(t, err)
+	beforeSetCalls := repo.setCalls
+	repo.mu.Lock()
+	repo.getErr = errors.New("db read failed")
+	repo.mu.Unlock()
+
+	_, err = opsSvc.UpdateOpsAdvancedSettingsWithRequest(context.Background(), baseReq())
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrOpsAdvancedSettingsLoadFailed)
+	require.Equal(t, beforeSetCalls, repo.setCalls, "read error must never overwrite persisted settings")
+	require.Equal(t, 0.91, settingSvc.GetOpenAIQuotaAutoPauseSettings(context.Background()).DefaultThreshold5h)
+
+	// Malformed stored JSON (blank/null/corrupt) must also fail closed on partial update.
+	for _, badRaw := range []string{"", "   ", "null", "[]", "{corrupt"} {
+		repo.mu.Lock()
+		repo.getErr = nil
+		repo.values[SettingKeyOpsAdvancedSettings] = badRaw
+		repo.mu.Unlock()
+		_, err = opsSvc.UpdateOpsAdvancedSettingsWithRequest(context.Background(), baseReq())
+		require.ErrorIs(t, err, ErrOpsAdvancedSettingsLoadFailed, "raw=%q", badRaw)
+		require.Equal(t, beforeSetCalls, repo.setCalls, "raw=%q must not overwrite storage", badRaw)
+	}
+}
+
+func TestOpenAIAccountScheduler_PreviousResponse_T07_DBRecheckTimeoutPreservesBindingAndSurfacesError(t *testing.T) {
+	ctx := context.Background()
+	groupID := int64(25)
+	healthySnapshot := &Account{
+		ID: 79, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Status: StatusActive, Schedulable: true, Concurrency: 2,
+		GroupIDs: []int64{groupID},
+		Extra:    map[string]any{"openai_apikey_responses_websockets_v2_enabled": true},
+	}
+
+	for _, tc := range []struct {
+		name      string
+		recheckEr error
+	}{
+		{name: "deadline exceeded", recheckEr: context.DeadlineExceeded},
+		{name: "context canceled", recheckEr: context.Canceled},
+		{name: "generic db error", recheckEr: errors.New("postgres read timeout")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := &stubGatewayCache{}
+			store := NewOpenAIWSStateStore(cache)
+			snapshotCache := &openAISnapshotCacheStub{
+				accountsByID: map[int64]*Account{healthySnapshot.ID: healthySnapshot},
+			}
+			svc := &OpenAIGatewayService{
+				accountRepo:        previousResponseRecheckAccountRepo{getByIDErr: tc.recheckEr},
+				cache:              cache,
+				cfg:                newOpenAIWSV2TestConfig(),
+				rateLimitService:   newOpenAIAdvancedSchedulerRateLimitService("true"),
+				concurrencyService: NewConcurrencyService(stubConcurrencyCache{}),
+				openaiWSStateStore: store,
+				schedulerSnapshot:  &SchedulerSnapshotService{cache: snapshotCache},
+			}
+
+			respID := "resp_prev_t07_" + tc.name
+			require.NoError(t, store.BindResponseAccount(ctx, groupID, respID, healthySnapshot.ID, time.Hour))
+
+			// Direct call surfaces error, records failure in selection budget, and preserves binding.
+			budgetCtx := withOpenAISelectionBudget(ctx)
+			selection, err := svc.SelectAccountByPreviousResponseID(budgetCtx, &groupID, respID, "gpt-5.1", nil, false)
+			require.Nil(t, selection)
+			require.ErrorIs(t, err, tc.recheckEr)
+			require.ErrorIs(t, openAISelectionFailure(budgetCtx), tc.recheckEr)
+			boundID, getErr := store.GetResponseAccount(ctx, groupID, respID)
+			require.NoError(t, getErr)
+			require.Equal(t, healthySnapshot.ID, boundID, "DB recheck error must preserve previous_response_id binding")
+
+			// Full scheduler path must also surface the DB error rather than swallowing it.
+			schedSel, _, schedErr := svc.SelectAccountWithScheduler(ctx, &groupID, respID, "", "gpt-5.1", nil, OpenAIUpstreamTransportAny, false)
+			require.Nil(t, schedSel)
+			require.ErrorIs(t, schedErr, tc.recheckEr)
+			require.NotErrorIs(t, schedErr, ErrNoAvailableAccounts)
+			boundID, getErr = store.GetResponseAccount(ctx, groupID, respID)
+			require.NoError(t, getErr)
+			require.Equal(t, healthySnapshot.ID, boundID)
+		})
+	}
+
+	t.Run("ErrAccountNotFound deletes binding and returns nil error", func(t *testing.T) {
+		cache := &stubGatewayCache{}
+		store := NewOpenAIWSStateStore(cache)
+		snapshotCache := &openAISnapshotCacheStub{
+			accountsByID: map[int64]*Account{healthySnapshot.ID: healthySnapshot},
+		}
+		svc := &OpenAIGatewayService{
+			accountRepo:        previousResponseRecheckAccountRepo{getByIDErr: ErrAccountNotFound},
+			cache:              cache,
+			cfg:                newOpenAIWSV2TestConfig(),
+			concurrencyService: NewConcurrencyService(stubConcurrencyCache{}),
+			openaiWSStateStore: store,
+			schedulerSnapshot:  &SchedulerSnapshotService{cache: snapshotCache},
+		}
+
+		require.NoError(t, store.BindResponseAccount(ctx, groupID, "resp_prev_t07_not_found", healthySnapshot.ID, time.Hour))
+		selection, err := svc.SelectAccountByPreviousResponseID(ctx, &groupID, "resp_prev_t07_not_found", "gpt-5.1", nil, false)
+		require.NoError(t, err)
+		require.Nil(t, selection)
+		boundID, getErr := store.GetResponseAccount(ctx, groupID, "resp_prev_t07_not_found")
+		require.NoError(t, getErr)
+		require.Zero(t, boundID, "confirmed ErrAccountNotFound should delete stale binding")
+	})
+}
+
+func TestOpenAIAccountScheduler_PreviousResponse_T08_DBQuotaAutoPauseRejectsAndPreservesBinding(t *testing.T) {
+	ctx := context.Background()
+	groupID := int64(26)
+	now := time.Now().UTC()
+	fresh := now.Format(time.RFC3339)
+	future := now.Add(time.Hour).Format(time.RFC3339)
+
+	staleBound := &Account{
+		ID: 81, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Status: StatusActive, Schedulable: true, Concurrency: 2, Priority: 0,
+		GroupIDs: []int64{groupID},
+		Extra: map[string]any{
+			"openai_apikey_responses_websockets_v2_enabled": true,
+			"codex_5h_used_percent":                         40.0,
+			"codex_usage_updated_at":                        fresh,
+			"codex_5h_reset_at":                             future,
+		},
+	}
+	dbPaused := Account{
+		ID: 81, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Status: StatusActive, Schedulable: true, Concurrency: 2, Priority: 0,
+		GroupIDs: []int64{groupID},
+		Extra: map[string]any{
+			"openai_apikey_responses_websockets_v2_enabled": true,
+			"codex_5h_used_percent":                         96.0,
+			"codex_usage_updated_at":                        fresh,
+			"codex_5h_reset_at":                             future,
+		},
+	}
+	fallback := Account{
+		ID: 82, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Status: StatusActive, Schedulable: true, Concurrency: 2, Priority: 5,
+		GroupIDs: []int64{groupID},
+		Extra: map[string]any{
+			"openai_apikey_responses_websockets_v2_enabled": true,
+		},
+	}
+
+	settingSvc := NewSettingService(&quotaAutoPauseSettingRepoStub{}, &config.Config{})
+	settingSvc.SetOpenAIQuotaAutoPauseSettings(OpsOpenAIAccountQuotaAutoPauseSettings{DefaultThreshold5h: 0.95})
+
+	cache := &schedulerTestGatewayCache{}
+	store := NewOpenAIWSStateStore(cache)
+	snapshotCache := &openAISnapshotCacheStub{
+		snapshotAccounts: []*Account{staleBound, &fallback},
+		accountsByID:     map[int64]*Account{dbPaused.ID: staleBound, fallback.ID: &fallback},
+	}
+	svc := &OpenAIGatewayService{
+		accountRepo:        schedulerGroupAwareOpenAIAccountRepo{schedulerTestOpenAIAccountRepo{accounts: []Account{dbPaused, fallback}}},
+		cache:              cache,
+		cfg:                newOpenAIWSV2TestConfig(),
+		settingService:     settingSvc,
+		rateLimitService:   newOpenAIAdvancedSchedulerRateLimitService("true"),
+		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{acquireResults: map[int64]bool{81: true, 82: true}}),
+		openaiWSStateStore: store,
+		schedulerSnapshot:  &SchedulerSnapshotService{cache: snapshotCache},
+	}
+
+	require.NoError(t, store.BindResponseAccount(ctx, groupID, "resp_prev_t08_global_pause", dbPaused.ID, time.Hour))
+
+	// Direct helper rejects DB-paused account and keeps binding intact.
+	directSel, directErr := svc.SelectAccountByPreviousResponseID(ctx, &groupID, "resp_prev_t08_global_pause", "gpt-5.1", nil, false)
+	require.NoError(t, directErr)
+	require.Nil(t, directSel)
+	boundID, getErr := store.GetResponseAccount(ctx, groupID, "resp_prev_t08_global_pause")
+	require.NoError(t, getErr)
+	require.Equal(t, dbPaused.ID, boundID)
+
+	// Full scheduler falls back to healthy account 82 while preserving binding to 81.
+	selection, decision, err := svc.SelectAccountWithScheduler(ctx, &groupID, "resp_prev_t08_global_pause", "", "gpt-5.1", nil, OpenAIUpstreamTransportAny, false)
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.Equal(t, fallback.ID, selection.Account.ID)
+	require.Equal(t, openAIAccountScheduleLayerLoadBalance, decision.Layer)
+	if selection.ReleaseFunc != nil {
+		selection.ReleaseFunc()
+	}
+	boundID, getErr = store.GetResponseAccount(ctx, groupID, "resp_prev_t08_global_pause")
+	require.NoError(t, getErr)
+	require.Equal(t, dbPaused.ID, boundID)
+}
+
+func TestSettingService_OpenAIQuotaAutoPause_T10_BlankNullCorruptDistinguishedFromNotFoundAndLogged(t *testing.T) {
+	t.Run("ErrSettingNotFound and legacy JSON object are confirmed valid off state without warnings", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			values map[string]string
+		}{
+			{name: "not found", values: map[string]string{}},
+			{name: "empty object", values: map[string]string{SettingKeyOpsAdvancedSettings: `{}`}},
+			{name: "legacy object missing quota field", values: map[string]string{SettingKeyOpsAdvancedSettings: `{"ignore_context_canceled":true}`}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				capture := &testJSONLogCapture{}
+				prevLogger := slog.Default()
+				slog.SetDefault(slog.New(slog.NewJSONHandler(capture, &slog.HandlerOptions{Level: slog.LevelWarn})))
+				t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+				repo := &quotaAutoPauseSettingRepoStub{values: tc.values}
+				svc := NewSettingService(repo, &config.Config{})
+				got := svc.WarmOpenAIQuotaAutoPauseSettings(context.Background())
+				require.Equal(t, OpsOpenAIAccountQuotaAutoPauseSettings{}, got)
+
+				cached, ok := svc.openAIQuotaAutoPauseSettingsCache.Load().(*cachedOpenAIQuotaAutoPauseSettings)
+				require.True(t, ok)
+				require.True(t, cached.known, "legitimate not-found or legacy JSON object should confirm known=true")
+				require.Empty(t, capture.Records(t))
+			})
+		}
+	})
+
+	invalidValues := []struct {
+		name string
+		raw  string
+	}{
+		{name: "empty string", raw: ""},
+		{name: "whitespace only", raw: "   \n\t  "},
+		{name: "top-level null", raw: "null"},
+		{name: "top-level null with spaces", raw: "  null \n"},
+		{name: "array", raw: "[]"},
+		{name: "number", raw: "123"},
+		{name: "string literal", raw: `"off"`},
+		{name: "corrupt syntax", raw: "{corrupt"},
+	}
+
+	t.Run("cold cache invalid values stay unknown and log structured warning", func(t *testing.T) {
+		for _, tc := range invalidValues {
+			t.Run(tc.name, func(t *testing.T) {
+				capture := &testJSONLogCapture{}
+				prevLogger := slog.Default()
+				slog.SetDefault(slog.New(slog.NewJSONHandler(capture, &slog.HandlerOptions{Level: slog.LevelWarn})))
+				t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+				repo := &quotaAutoPauseSettingRepoStub{
+					values: map[string]string{SettingKeyOpsAdvancedSettings: tc.raw},
+				}
+				svc := NewSettingService(repo, &config.Config{})
+				before := time.Now()
+				got := svc.WarmOpenAIQuotaAutoPauseSettings(context.Background())
+				require.Equal(t, OpsOpenAIAccountQuotaAutoPauseSettings{}, got)
+
+				cached, ok := svc.openAIQuotaAutoPauseSettingsCache.Load().(*cachedOpenAIQuotaAutoPauseSettings)
+				require.True(t, ok)
+				require.False(t, cached.known, "invalid value %q must NOT be confirmed as known=true off state", tc.raw)
+				require.LessOrEqual(t, cached.expiresAt, before.Add(openAIQuotaAutoPauseSettingsErrorTTL+2*time.Second).UnixNano())
+
+				records := capture.Records(t)
+				require.Len(t, records, 1)
+				require.Equal(t, "openai_quota_auto_pause_settings_refresh_failed", records[0]["msg"])
+				require.Equal(t, "warm", records[0]["source"])
+				require.Equal(t, "invalid_json", records[0]["reason"])
+				require.NotEmpty(t, records[0]["error"])
+				require.Equal(t, false, records[0]["retained_prior_confirmed"])
+			})
+		}
+	})
+
+	t.Run("warm cache invalid values and DB errors retain confirmed value and log structured warning", func(t *testing.T) {
+		for _, tc := range invalidValues {
+			t.Run("invalid_"+tc.name, func(t *testing.T) {
+				capture := &testJSONLogCapture{}
+				prevLogger := slog.Default()
+				slog.SetDefault(slog.New(slog.NewJSONHandler(capture, &slog.HandlerOptions{Level: slog.LevelWarn})))
+				t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+				repo := &quotaAutoPauseSettingRepoStub{
+					values: map[string]string{SettingKeyOpsAdvancedSettings: tc.raw},
+				}
+				svc := NewSettingService(repo, &config.Config{})
+				confirmed := OpsOpenAIAccountQuotaAutoPauseSettings{DefaultThreshold5h: 0.87, DefaultThreshold7d: 0.79}
+				svc.SetOpenAIQuotaAutoPauseSettings(confirmed)
+
+				svc.refreshOpenAIQuotaAutoPauseSettings(context.Background())
+				cached, ok := svc.openAIQuotaAutoPauseSettingsCache.Load().(*cachedOpenAIQuotaAutoPauseSettings)
+				require.True(t, ok)
+				require.True(t, cached.known)
+				require.Equal(t, confirmed, cached.settings)
+
+				records := capture.Records(t)
+				require.Len(t, records, 1)
+				require.Equal(t, "openai_quota_auto_pause_settings_refresh_failed", records[0]["msg"])
+				require.Equal(t, "invalid_json", records[0]["reason"])
+				require.NotEmpty(t, records[0]["error"])
+				require.Equal(t, true, records[0]["retained_prior_confirmed"])
+			})
+		}
+
+		t.Run("db read error warm and cold logging", func(t *testing.T) {
+			capture := &testJSONLogCapture{}
+			prevLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(capture, &slog.HandlerOptions{Level: slog.LevelWarn})))
+			t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+			repo := &quotaAutoPauseSettingRepoStub{getErr: errors.New("db unreachable")}
+			svc := NewSettingService(repo, &config.Config{})
+			svc.WarmOpenAIQuotaAutoPauseSettings(context.Background())
+			svc.SetOpenAIQuotaAutoPauseSettings(OpsOpenAIAccountQuotaAutoPauseSettings{DefaultThreshold5h: 0.9})
+			svc.refreshOpenAIQuotaAutoPauseSettings(context.Background())
+
+			records := capture.Records(t)
+			require.Len(t, records, 2)
+			require.Equal(t, "warm", records[0]["source"])
+			require.Equal(t, "db_read_error", records[0]["reason"])
+			require.Equal(t, false, records[0]["retained_prior_confirmed"])
+			require.Contains(t, records[0]["error"], "db unreachable")
+
+			require.Equal(t, "refresh", records[1]["source"])
+			require.Equal(t, "db_read_error", records[1]["reason"])
+			require.Equal(t, true, records[1]["retained_prior_confirmed"])
+			require.Contains(t, records[1]["error"], "db unreachable")
+		})
+	})
 }

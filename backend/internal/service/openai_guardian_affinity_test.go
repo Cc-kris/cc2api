@@ -475,3 +475,214 @@ func TestOpenAIGatewayService_PreviousResponseSimpleModeIgnoresGroupMembership(t
 		selection.ReleaseFunc()
 	}
 }
+
+func TestWithOpenAIGuardianParentAffinity_T11_DuplicateConflictingHeadersFallbackToNormalSelection(t *testing.T) {
+	parentID := "66666666-6666-4666-8666-666666666666"
+	parentHash := DeriveSessionHashFromSeed(parentID)
+	groupID := int64(102051)
+
+	newTestGin := func(setup func(h http.Header)) *gin.Context {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil)
+		setup(c.Request.Header)
+		return c
+	}
+
+	// Duplicate identical headers remain unambiguous and accepted.
+	t.Run("duplicate identical headers allowed", func(t *testing.T) {
+		c := newTestGin(func(h http.Header) {
+			h.Add(openAISubagentHeader, "guardian")
+			h.Add(openAISubagentHeader, "GUARDIAN")
+			h.Add(codexParentThreadIDHeader, parentID)
+			h.Add(codexParentThreadIDHeader, parentID)
+			h.Add(codexTurnMetadataHeader, `{"parent_thread_id":"`+parentID+`","subagent_kind":"guardian"}`)
+			h.Add(codexTurnMetadataHeader, `{"subagent_kind":"GUARDIAN","parent_thread_id":"`+parentID+`"}`)
+		})
+		ctx := WithOpenAIGuardianParentAffinity(context.Background(), c, nil, codexAutoReviewModel)
+		affinity, ok := openAIGuardianParentAffinityFromContext(ctx)
+		require.True(t, ok)
+		require.Equal(t, parentHash, affinity.currentSessionHash)
+	})
+
+	conflictCases := []struct {
+		name  string
+		setup func(h http.Header)
+	}{
+		{
+			name: "duplicate conflicting subagent headers",
+			setup: func(h http.Header) {
+				h.Add(openAISubagentHeader, "guardian")
+				h.Add(openAISubagentHeader, "collab_spawn")
+				h.Set(codexParentThreadIDHeader, parentID)
+			},
+		},
+		{
+			name: "duplicate guardian and review subagent headers",
+			setup: func(h http.Header) {
+				h.Add(openAISubagentHeader, "guardian")
+				h.Add(openAISubagentHeader, "review")
+				h.Set(codexParentThreadIDHeader, parentID)
+			},
+		},
+		{
+			name: "duplicate conflicting parent thread headers",
+			setup: func(h http.Header) {
+				h.Set(openAISubagentHeader, "guardian")
+				h.Add(codexParentThreadIDHeader, parentID)
+				h.Add(codexParentThreadIDHeader, "other-parent-thread")
+			},
+		},
+		{
+			name: "duplicate parent header with blank second value",
+			setup: func(h http.Header) {
+				h.Set(openAISubagentHeader, "guardian")
+				h.Add(codexParentThreadIDHeader, parentID)
+				h.Add(codexParentThreadIDHeader, "")
+			},
+		},
+		{
+			name: "duplicate conflicting turn metadata headers",
+			setup: func(h http.Header) {
+				h.Set(openAISubagentHeader, "guardian")
+				h.Add(codexTurnMetadataHeader, `{"parent_thread_id":"`+parentID+`","subagent_kind":"guardian"}`)
+				h.Add(codexTurnMetadataHeader, `{"parent_thread_id":"other-parent-thread","subagent_kind":"guardian"}`)
+			},
+		},
+		{
+			name: "duplicate turn metadata headers with second malformed",
+			setup: func(h http.Header) {
+				h.Set(openAISubagentHeader, "guardian")
+				h.Set(codexParentThreadIDHeader, parentID)
+				h.Add(codexTurnMetadataHeader, `{"parent_thread_id":"`+parentID+`"}`)
+				h.Add(codexTurnMetadataHeader, `{corrupt`)
+			},
+		},
+	}
+
+	for _, tc := range conflictCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestGin(tc.setup)
+			ctx := WithOpenAIGuardianParentAffinity(context.Background(), c, nil, codexAutoReviewModel)
+			_, ok := openAIGuardianParentAffinityFromContext(ctx)
+			require.False(t, ok, "conflicting headers must abandon parent hint")
+
+			// Verify end-to-end scheduler falls back to normal LB account (priority 0) instead of parent account (priority 10).
+			accounts := []Account{
+				{ID: 39061, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 10, GroupIDs: []int64{groupID}, Credentials: map[string]any{"plan_type": "team"}},
+				{ID: 39062, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0, GroupIDs: []int64{groupID}, Credentials: map[string]any{"plan_type": "team"}},
+			}
+			cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:" + parentHash: 39061}}
+			cfg := &config.Config{}
+			cfg.Gateway.OpenAIWS.LBTopK = 1
+			cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Priority = 1.0
+			svc := &OpenAIGatewayService{
+				accountRepo:        schedulerGroupAwareOpenAIAccountRepo{schedulerTestOpenAIAccountRepo{accounts: accounts}},
+				cache:              cache,
+				cfg:                cfg,
+				rateLimitService:   newGuardianSchedulerRateLimitService("true", ""),
+				concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{acquireResults: map[int64]bool{39061: true, 39062: true}}),
+			}
+			selection, decision, err := svc.SelectAccountWithScheduler(ctx, &groupID, "", "child-t11", codexAutoReviewModel, nil, OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err)
+			require.NotNil(t, selection)
+			require.Equal(t, int64(39062), selection.Account.ID)
+			require.Equal(t, openAIAccountScheduleLayerLoadBalance, decision.Layer)
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+		})
+	}
+}
+
+func TestWithOpenAIGuardianParentAffinity_T12_MalformedMetadataAndNonStringFieldsFallbackToNormalSelection(t *testing.T) {
+	parentID := "77777777-7777-4777-8777-777777777777"
+	parentHash := DeriveSessionHashFromSeed(parentID)
+	groupID := int64(102061)
+
+	newCtx := func(subagent, parentHeader string, setHeaderMeta bool, headerMeta string, body []byte) context.Context {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil)
+		if subagent != "" {
+			c.Request.Header.Set(openAISubagentHeader, subagent)
+		}
+		if parentHeader != "" {
+			c.Request.Header.Set(codexParentThreadIDHeader, parentHeader)
+		}
+		if setHeaderMeta {
+			c.Request.Header.Set(codexTurnMetadataHeader, headerMeta)
+		}
+		return WithOpenAIGuardianParentAffinity(context.Background(), c, body, codexAutoReviewModel)
+	}
+
+	// Missing metadata (header absent + body without client_metadata) still succeeds with valid headers.
+	t.Run("missing metadata accepted", func(t *testing.T) {
+		ctx := newCtx("guardian", parentID, false, "", []byte(`{"model":"codex-auto-review","input":"check"}`))
+		affinity, ok := openAIGuardianParentAffinityFromContext(ctx)
+		require.True(t, ok)
+		require.Equal(t, parentHash, affinity.currentSessionHash)
+	})
+
+	rejectCases := []struct {
+		name          string
+		subagent      string
+		parentHeader  string
+		setHeaderMeta bool
+		headerMeta    string
+		body          []byte
+	}{
+		{name: "header metadata corrupt JSON with valid headers", subagent: "guardian", parentHeader: parentID, setHeaderMeta: true, headerMeta: `{corrupt`},
+		{name: "header metadata blank string", subagent: "guardian", parentHeader: parentID, setHeaderMeta: true, headerMeta: `   `},
+		{name: "header metadata JSON null", subagent: "guardian", parentHeader: parentID, setHeaderMeta: true, headerMeta: `null`},
+		{name: "header metadata JSON array", subagent: "guardian", parentHeader: parentID, setHeaderMeta: true, headerMeta: `[]`},
+		{name: "header metadata duplicate JSON keys", subagent: "guardian", parentHeader: parentID, setHeaderMeta: true, headerMeta: `{"parent_thread_id":"` + parentID + `","parent_thread_id":"other"}`},
+		{name: "header metadata numeric parent_thread_id", subagent: "guardian", setHeaderMeta: true, headerMeta: `{"parent_thread_id":12345,"subagent_kind":"guardian"}`},
+		{name: "header metadata bool parent_thread_id", subagent: "guardian", setHeaderMeta: true, headerMeta: `{"parent_thread_id":true,"subagent_kind":"guardian"}`},
+		{name: "header metadata null parent_thread_id", subagent: "guardian", parentHeader: parentID, setHeaderMeta: true, headerMeta: `{"parent_thread_id":null}`},
+		{name: "header metadata array parent_thread_id", subagent: "guardian", setHeaderMeta: true, headerMeta: `{"parent_thread_id":["` + parentID + `"]}`},
+		{name: "header metadata numeric subagent_kind", subagent: "guardian", parentHeader: parentID, setHeaderMeta: true, headerMeta: `{"parent_thread_id":"` + parentID + `","subagent_kind":1}`},
+		{name: "header metadata array subagent_kind", parentHeader: parentID, setHeaderMeta: true, headerMeta: `{"parent_thread_id":"` + parentID + `","subagent_kind":["guardian"]}`},
+		{name: "header metadata null subagent_kind", subagent: "guardian", parentHeader: parentID, setHeaderMeta: true, headerMeta: `{"parent_thread_id":"` + parentID + `","subagent_kind":null}`},
+		{name: "body corrupt JSON", subagent: "guardian", parentHeader: parentID, body: []byte(`{corrupt`)},
+		{name: "body client_metadata non-object", subagent: "guardian", parentHeader: parentID, body: []byte(`{"client_metadata":"bad"}`)},
+		{name: "body turn metadata non-string number", subagent: "guardian", parentHeader: parentID, body: []byte(`{"client_metadata":{"x-codex-turn-metadata":123}}`)},
+		{name: "body turn metadata corrupt JSON string", subagent: "guardian", parentHeader: parentID, body: []byte(`{"client_metadata":{"x-codex-turn-metadata":"{bad"}}`)},
+		{name: "body turn metadata numeric parent_thread_id", subagent: "guardian", body: []byte(`{"client_metadata":{"x-codex-turn-metadata":"{\"parent_thread_id\":999,\"subagent_kind\":\"guardian\"}"}}`)},
+		{name: "body turn metadata bool subagent_kind", parentHeader: parentID, body: []byte(`{"client_metadata":{"x-codex-turn-metadata":"{\"parent_thread_id\":\"` + parentID + `\",\"subagent_kind\":true}"}}`)},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newCtx(tc.subagent, tc.parentHeader, tc.setHeaderMeta, tc.headerMeta, tc.body)
+			_, ok := openAIGuardianParentAffinityFromContext(ctx)
+			require.False(t, ok, "malformed or non-string metadata must abandon parent hint")
+
+			accounts := []Account{
+				{ID: 39071, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 10, GroupIDs: []int64{groupID}, Credentials: map[string]any{"plan_type": "team"}},
+				{ID: 39072, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0, GroupIDs: []int64{groupID}, Credentials: map[string]any{"plan_type": "team"}},
+			}
+			cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:" + parentHash: 39071}}
+			cfg := &config.Config{}
+			cfg.Gateway.OpenAIWS.LBTopK = 1
+			cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Priority = 1.0
+			svc := &OpenAIGatewayService{
+				accountRepo:        schedulerGroupAwareOpenAIAccountRepo{schedulerTestOpenAIAccountRepo{accounts: accounts}},
+				cache:              cache,
+				cfg:                cfg,
+				rateLimitService:   newGuardianSchedulerRateLimitService("true", ""),
+				concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{acquireResults: map[int64]bool{39071: true, 39072: true}}),
+			}
+			selection, decision, err := svc.SelectAccountWithScheduler(ctx, &groupID, "", "child-t12", codexAutoReviewModel, nil, OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err)
+			require.NotNil(t, selection)
+			require.Equal(t, int64(39072), selection.Account.ID)
+			require.Equal(t, openAIAccountScheduleLayerLoadBalance, decision.Layer)
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+		})
+	}
+}

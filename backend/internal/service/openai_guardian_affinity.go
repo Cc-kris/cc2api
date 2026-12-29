@@ -1,7 +1,9 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -24,27 +26,65 @@ type openAIGuardianParentAffinity struct {
 // WithOpenAIGuardianParentAffinity records a Codex review request's parent
 // thread as a routing hint. The hint is resolved against the current group's
 // sticky-session namespace later; client headers never carry an account ID.
+// Any duplicate conflicting header, malformed metadata JSON, or non-string
+// lineage field abandons the hint and falls back to ordinary selection.
 func WithOpenAIGuardianParentAffinity(ctx context.Context, c *gin.Context, body []byte, requestedModel string) context.Context {
-	if ctx == nil || c == nil || !strings.EqualFold(strings.TrimSpace(requestedModel), codexAutoReviewModel) {
+	if ctx == nil || c == nil || c.Request == nil || !strings.EqualFold(strings.TrimSpace(requestedModel), codexAutoReviewModel) {
 		return ctx
 	}
 
-	headerMetadata := c.GetHeader(codexTurnMetadataHeader)
-	bodyMetadata := openAIRequestPayloadView(body).Get("client_metadata.x-codex-turn-metadata").String()
-	if !hasUnambiguousOpenAICodexReviewSubagent(
-		c.GetHeader(openAISubagentHeader),
-		codexSubagentKindFromMetadata(headerMetadata),
-		codexSubagentKindFromMetadata(bodyMetadata),
-	) {
+	subagentHeader, ok := unambiguousLineageHeaderValue(c.Request.Header, openAISubagentHeader, true)
+	if !ok {
+		return ctx
+	}
+	parentHeader, ok := unambiguousLineageHeaderValue(c.Request.Header, codexParentThreadIDHeader, false)
+	if !ok {
+		return ctx
+	}
+
+	subagentCandidates := make([]string, 0, 4)
+	parentCandidates := make([]string, 0, 4)
+	if subagentHeader != "" {
+		subagentCandidates = append(subagentCandidates, subagentHeader)
+	}
+	if parentHeader != "" {
+		parentCandidates = append(parentCandidates, parentHeader)
+	}
+
+	headerMetaValues := c.Request.Header.Values(codexTurnMetadataHeader)
+	var firstHeaderMetaParent, firstHeaderMetaSubagent string
+	for i, rawHeaderMeta := range headerMetaValues {
+		metaParent, metaSubagent, metaOK := parseCodexTurnMetadataLineage(rawHeaderMeta)
+		if !metaOK {
+			return ctx
+		}
+		if i == 0 {
+			firstHeaderMetaParent = metaParent
+			firstHeaderMetaSubagent = metaSubagent
+		} else if metaParent != firstHeaderMetaParent || metaSubagent != firstHeaderMetaSubagent {
+			return ctx
+		}
+		if metaSubagent != "" {
+			subagentCandidates = append(subagentCandidates, metaSubagent)
+		}
+		if metaParent != "" {
+			parentCandidates = append(parentCandidates, metaParent)
+		}
+	}
+
+	bodyParents, bodySubagents, bodyOK := parseCodexBodyLineageMetadata(body)
+	if !bodyOK {
+		return ctx
+	}
+	subagentCandidates = append(subagentCandidates, bodySubagents...)
+	parentCandidates = append(parentCandidates, bodyParents...)
+
+	if !hasUnambiguousOpenAICodexReviewSubagent(subagentCandidates...) {
 		return ctx
 	}
 
 	parentID := ""
-	for _, candidate := range []string{
-		strings.TrimSpace(c.GetHeader(codexParentThreadIDHeader)),
-		codexParentThreadIDFromMetadata(headerMetadata),
-		codexParentThreadIDFromMetadata(bodyMetadata),
-	} {
+	for _, candidate := range parentCandidates {
 		if candidate == "" {
 			continue
 		}
@@ -67,20 +107,106 @@ func WithOpenAIGuardianParentAffinity(ctx context.Context, c *gin.Context, body 
 	})
 }
 
-func codexParentThreadIDFromMetadata(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || !gjson.Valid(raw) {
-		return ""
+func unambiguousLineageHeaderValue(header http.Header, key string, foldCase bool) (string, bool) {
+	values := header.Values(key)
+	if len(values) == 0 {
+		return "", true
 	}
-	return strings.TrimSpace(gjson.Get(raw, "parent_thread_id").String())
+	normalize := func(v string) string {
+		v = strings.TrimSpace(v)
+		if foldCase {
+			return strings.ToLower(v)
+		}
+		return v
+	}
+	first := normalize(values[0])
+	for _, v := range values[1:] {
+		if normalize(v) != first {
+			return "", false
+		}
+	}
+	return first, true
 }
 
-func codexSubagentKindFromMetadata(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || !gjson.Valid(raw) {
-		return ""
+func parseCodexTurnMetadataLineage(raw string) (parentID string, subagentKind string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !gjson.Valid(trimmed) {
+		return "", "", false
 	}
-	return strings.TrimSpace(gjson.Get(raw, "subagent_kind").String())
+	parsed := gjson.Parse(trimmed)
+	if !parsed.IsObject() || hasDuplicateJSONObjectKeys(parsed) {
+		return "", "", false
+	}
+	parentID, ok = extractStrictOptionalJSONString(parsed, "parent_thread_id")
+	if !ok {
+		return "", "", false
+	}
+	subagentKind, ok = extractStrictOptionalJSONString(parsed, "subagent_kind")
+	if !ok {
+		return "", "", false
+	}
+	subagentKind = strings.ToLower(subagentKind)
+	return parentID, subagentKind, true
+}
+
+func parseCodexBodyLineageMetadata(body []byte) (parents []string, subagents []string, ok bool) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil, nil, true
+	}
+	if !gjson.ValidBytes(body) {
+		return nil, nil, false
+	}
+	payload := openAIRequestPayloadView(body)
+	clientMeta := payload.Get("client_metadata")
+	if !clientMeta.Exists() || clientMeta.Type == gjson.Null {
+		return nil, nil, true
+	}
+	if !clientMeta.IsObject() || hasDuplicateJSONObjectKeys(clientMeta) {
+		return nil, nil, false
+	}
+	if rawMeta := clientMeta.Get(codexTurnMetadataHeader); rawMeta.Exists() {
+		if rawMeta.Type != gjson.String {
+			return nil, nil, false
+		}
+		metaParent, metaSubagent, metaOK := parseCodexTurnMetadataLineage(rawMeta.Str)
+		if !metaOK {
+			return nil, nil, false
+		}
+		if metaParent != "" {
+			parents = append(parents, metaParent)
+		}
+		if metaSubagent != "" {
+			subagents = append(subagents, metaSubagent)
+		}
+	}
+	if subField := clientMeta.Get(openAISubagentHeader); subField.Exists() {
+		if subField.Type != gjson.String {
+			return nil, nil, false
+		}
+		if v := strings.ToLower(strings.TrimSpace(subField.Str)); v != "" {
+			subagents = append(subagents, v)
+		}
+	}
+	if parentField := clientMeta.Get(codexParentThreadIDHeader); parentField.Exists() {
+		if parentField.Type != gjson.String {
+			return nil, nil, false
+		}
+		if v := strings.TrimSpace(parentField.Str); v != "" {
+			parents = append(parents, v)
+		}
+	}
+	return parents, subagents, true
+}
+
+func extractStrictOptionalJSONString(obj gjson.Result, key string) (string, bool) {
+	field := obj.Get(key)
+	if !field.Exists() {
+		return "", true
+	}
+	if field.Type != gjson.String {
+		return "", false
+	}
+	return strings.TrimSpace(field.Str), true
 }
 
 func hasUnambiguousOpenAICodexReviewSubagent(candidates ...string) bool {

@@ -150,3 +150,170 @@ func TestOpenAISchedulingResetWindowEndCanonicalQuota(t *testing.T) {
 	_, ok = openAISchedulingResetWindowEnd(nil, now)
 	require.False(t, ok)
 }
+
+func TestOpenAIScheduler_T09_RawOnlyCanonical5hResetScoresMatchCanonicalAndPreview(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	soon := now.Add(15 * time.Minute)
+	later := now.Add(4 * time.Hour)
+	weekLater := now.Add(5 * 24 * time.Hour)
+	updated := now.Add(-20 * time.Minute)
+
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Reset = 1
+
+	scoreAccounts := func(accounts []Account) map[int64]float64 {
+		ptrs := make([]*Account, len(accounts))
+		for i := range accounts {
+			ptrs[i] = &accounts[i]
+		}
+		scheduler := &defaultOpenAIAccountScheduler{service: &OpenAIGatewayService{cfg: cfg}}
+		plan := scheduler.buildOpenAIAccountLoadPlan(OpenAIAccountScheduleRequest{}, ptrs, nil)
+		scores := make(map[int64]float64, len(plan.candidates))
+		for _, c := range plan.candidates {
+			scores[c.account.ID] = c.score
+		}
+		return scores
+	}
+
+	canonicalAccounts := []Account{
+		{ID: 1, Platform: PlatformOpenAI, GroupIDs: []int64{9}, Extra: map[string]any{"codex_5h_reset_at": soon.Format(time.RFC3339)}},
+		{ID: 2, Platform: PlatformOpenAI, GroupIDs: []int64{9}, Extra: map[string]any{"codex_5h_reset_at": later.Format(time.RFC3339)}},
+	}
+	wantScores := scoreAccounts(canonicalAccounts)
+	require.InDelta(t, 1.0, wantScores[1]-wantScores[2], 1e-9)
+
+	variants := []struct {
+		name     string
+		accounts []Account
+	}{
+		{
+			name: "raw primary=5h with used_percent",
+			accounts: []Account{
+				{
+					ID: 1, Platform: PlatformOpenAI, GroupIDs: []int64{9},
+					Extra: map[string]any{
+						"codex_primary_used_percent":     40.0,
+						"codex_primary_window_minutes":   300,
+						"codex_primary_reset_at":         soon.Format(time.RFC3339),
+						"codex_secondary_used_percent":   20.0,
+						"codex_secondary_window_minutes": 10080,
+						"codex_secondary_reset_at":       weekLater.Format(time.RFC3339),
+						"codex_usage_updated_at":         updated.Format(time.RFC3339),
+					},
+				},
+				{
+					ID: 2, Platform: PlatformOpenAI, GroupIDs: []int64{9},
+					Extra: map[string]any{
+						"codex_primary_used_percent":     40.0,
+						"codex_primary_window_minutes":   300,
+						"codex_primary_reset_at":         later.Format(time.RFC3339),
+						"codex_secondary_used_percent":   20.0,
+						"codex_secondary_window_minutes": 10080,
+						"codex_secondary_reset_at":       weekLater.Format(time.RFC3339),
+						"codex_usage_updated_at":         updated.Format(time.RFC3339),
+					},
+				},
+			},
+		},
+		{
+			name: "raw primary=5h reset-only without used_percent",
+			accounts: []Account{
+				{
+					ID: 1, Platform: PlatformOpenAI, GroupIDs: []int64{9},
+					Extra: map[string]any{
+						"codex_primary_window_minutes": 300,
+						"codex_primary_reset_at":       soon.Format(time.RFC3339),
+					},
+				},
+				{
+					ID: 2, Platform: PlatformOpenAI, GroupIDs: []int64{9},
+					Extra: map[string]any{
+						"codex_primary_window_minutes": 300,
+						"codex_primary_reset_at":       later.Format(time.RFC3339),
+					},
+				},
+			},
+		},
+		{
+			name: "raw secondary=5h with primary=7d",
+			accounts: []Account{
+				{
+					ID: 1, Platform: PlatformOpenAI, GroupIDs: []int64{9},
+					Extra: map[string]any{
+						"codex_primary_used_percent":     20.0,
+						"codex_primary_window_minutes":   10080,
+						"codex_primary_reset_at":         weekLater.Format(time.RFC3339),
+						"codex_secondary_used_percent":   40.0,
+						"codex_secondary_window_minutes": 300,
+						"codex_secondary_reset_at":       soon.Format(time.RFC3339),
+						"codex_usage_updated_at":         updated.Format(time.RFC3339),
+					},
+				},
+				{
+					ID: 2, Platform: PlatformOpenAI, GroupIDs: []int64{9},
+					Extra: map[string]any{
+						"codex_primary_used_percent":     20.0,
+						"codex_primary_window_minutes":   10080,
+						"codex_primary_reset_at":         weekLater.Format(time.RFC3339),
+						"codex_secondary_used_percent":   40.0,
+						"codex_secondary_window_minutes": 300,
+						"codex_secondary_reset_at":       later.Format(time.RFC3339),
+						"codex_usage_updated_at":         updated.Format(time.RFC3339),
+					},
+				},
+			},
+		},
+		{
+			name: "raw primary=5h reset_after_seconds anchored to updated_at",
+			accounts: []Account{
+				{
+					ID: 1, Platform: PlatformOpenAI, GroupIDs: []int64{9},
+					Extra: map[string]any{
+						"codex_primary_window_minutes":      300,
+						"codex_primary_reset_after_seconds": int(soon.Sub(updated).Seconds()),
+						"codex_usage_updated_at":            updated.Format(time.RFC3339),
+					},
+				},
+				{
+					ID: 2, Platform: PlatformOpenAI, GroupIDs: []int64{9},
+					Extra: map[string]any{
+						"codex_primary_window_minutes":      300,
+						"codex_primary_reset_after_seconds": int(later.Sub(updated).Seconds()),
+						"codex_usage_updated_at":            updated.Format(time.RFC3339),
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range variants {
+		t.Run(tc.name, func(t *testing.T) {
+			end1, ok1 := openAISchedulingResetWindowEnd(&tc.accounts[0], now)
+			require.True(t, ok1)
+			require.Equal(t, soon, end1)
+			end2, ok2 := openAISchedulingResetWindowEnd(&tc.accounts[1], now)
+			require.True(t, ok2)
+			require.Equal(t, later, end2)
+
+			gotScores := scoreAccounts(tc.accounts)
+			require.InDelta(t, wantScores[1], gotScores[1], 1e-6)
+			require.InDelta(t, wantScores[2], gotScores[2], 1e-6)
+
+			rl := &RateLimitService{cfg: cfg, accountRepo: schedulerTestOpenAIAccountRepo{accounts: tc.accounts}}
+			preview := rl.PreviewOpenAISchedulerScores(context.Background(), tc.accounts, nil)
+			require.Len(t, preview[1], 1)
+			require.Len(t, preview[2], 1)
+			require.InDelta(t, gotScores[1], preview[1][0].Score, 1e-6)
+			require.InDelta(t, gotScores[2], preview[2][0].Score, 1e-6)
+		})
+	}
+
+	t.Run("raw 7d-only window is not misclassified as 5h reset", func(t *testing.T) {
+		acc := &Account{Extra: map[string]any{
+			"codex_primary_window_minutes": 10080,
+			"codex_primary_reset_at":       weekLater.Format(time.RFC3339),
+		}}
+		_, ok := openAISchedulingResetWindowEnd(acc, now)
+		require.False(t, ok)
+	})
+}
