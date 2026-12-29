@@ -1208,9 +1208,9 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 	if filter != nil {
 		if filter.ClientFailed != nil {
 			if *filter.ClientFailed {
-				clauses = append(clauses, "COALESCE(e.status_code, 0) >= 400")
+				clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) >= 400")
 			} else {
-				clauses = append(clauses, "COALESCE(e.status_code, 0) < 400")
+				clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) < 400")
 			}
 		}
 		if filter.ImpactPlatformSLA != nil {
@@ -1235,11 +1235,11 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 		}
 		switch strings.TrimSpace(strings.ToLower(filter.ErrorResult)) {
 		case service.OpsUnifiedErrorResultFinalFailed:
-			clauses = append(clauses, "COALESCE(e.status_code, 0) >= 400")
+			clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) >= 400")
 		case service.OpsUnifiedErrorResultRecovered:
-			clauses = append(clauses, "COALESCE(e.status_code, 0) > 0 AND COALESCE(e.status_code, 0) < 400")
+			clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) > 0 AND COALESCE(e.upstream_status_code, e.status_code, 0) < 400")
 		case service.OpsUnifiedErrorResultUnknown:
-			clauses = append(clauses, "COALESCE(e.status_code, 0) = 0")
+			clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) = 0")
 		case service.OpsUnifiedErrorResultClientAborted:
 			clauses = append(clauses, opsClientDisconnectConditionFor("e"))
 		}

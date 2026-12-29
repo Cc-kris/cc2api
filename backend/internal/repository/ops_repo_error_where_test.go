@@ -61,11 +61,11 @@ func TestBuildOpsErrorLogsWhere_SemanticFiltersDoNotAddGenericClientStatus(t *te
 
 	impact := true
 	where, _ = buildOpsErrorLogsWhere(&service.OpsErrorLogFilter{ImpactPlatformSLA: &impact, View: "all"})
-	if strings.Count(where, "COALESCE(e.status_code, 0) >= 400") > 1 {
+	if strings.Count(where, "COALESCE(e.upstream_status_code, e.status_code, 0) >= 400") > 1 {
 		t.Fatalf("SLA drill-down should not duplicate generic client status filter: %s", where)
 	}
-	if !strings.Contains(where, "COALESCE(e.status_code, 0) >= 400") {
-		t.Fatalf("SLA condition should still enforce client-visible status: %s", where)
+	if !strings.Contains(where, "COALESCE(e.upstream_status_code, e.status_code, 0) >= 400") {
+		t.Fatalf("SLA condition should still enforce effective status: %s", where)
 	}
 }
 

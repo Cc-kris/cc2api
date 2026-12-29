@@ -245,6 +245,20 @@ func opsEffectiveStatusExprFor(alias string) string {
 	return "COALESCE(" + opsColumn(alias, "upstream_status_code") + ", " + opsColumn(alias, "status_code") + ", 0)"
 }
 
+func opsFailedStatusCondition() string {
+	return opsFailedStatusConditionFor("")
+}
+
+// opsFailedStatusConditionFor defines the single "failed request" status
+// predicate used by ops overview, trends, pre-aggregation, alerts and error
+// lists: a row counts as failed when its effective status (upstream status
+// when observed, otherwise the wire/client status) is >= 400. This covers
+// HTTP 200 responses that carried an in-stream SSE error or a recovered
+// upstream attempt.
+func opsFailedStatusConditionFor(alias string) string {
+	return opsEffectiveStatusExprFor(alias) + " >= 400"
+}
+
 func opsUpstreamLimitedCondition() string {
 	return opsUpstreamLimitedConditionFor("")
 }
@@ -289,7 +303,7 @@ func opsPlatformSLAErrorCondition() string {
 }
 
 func opsPlatformSLAErrorConditionFor(alias string) string {
-	return "COALESCE(" + opsColumn(alias, "status_code") + ", 0) >= 400 AND (" + opsPlatformErrorConditionFor(alias) + " OR " + opsUpstreamErrorConditionFor(alias) + ")"
+	return opsFailedStatusConditionFor(alias) + " AND (" + opsPlatformErrorConditionFor(alias) + " OR " + opsUpstreamErrorConditionFor(alias) + ")"
 }
 
 func opsErrorCategoryCaseExpr() string {
@@ -1058,8 +1072,8 @@ func (r *opsRepository) queryErrorCounts(ctx context.Context, filter *service.Op
 
 	q := `
 SELECT
-  COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400), 0) AS error_total,
-  COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND is_business_limited), 0) AS business_limited,
+  COALESCE(COUNT(*) FILTER (WHERE ` + opsFailedStatusCondition() + `), 0) AS error_total,
+  COALESCE(COUNT(*) FILTER (WHERE ` + opsFailedStatusCondition() + ` AND is_business_limited), 0) AS business_limited,
   COALESCE(COUNT(*) FILTER (WHERE ` + opsPlatformSLAErrorCondition() + `), 0) AS error_sla,
   COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) NOT IN (429, 529)), 0) AS upstream_excl,
   COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) = 429), 0) AS upstream_429,
@@ -1085,10 +1099,10 @@ func (r *opsRepository) queryErrorScopeCounts(ctx context.Context, filter *servi
 	q := `
 SELECT
   COALESCE(COUNT(*) FILTER (WHERE ` + opsPlatformSLAErrorCondition() + `), 0) AS platform_sla_error,
-  COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND ` + opsClientErrorCondition() + `), 0) AS client_error,
-  COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND ` + opsPlatformErrorCondition() + `), 0) AS platform_error,
-  COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND ` + opsUpstreamErrorCondition() + `), 0) AS upstream_error,
-  COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND ` + opsUpstreamLimitedCondition() + `), 0) AS upstream_limited
+  COALESCE(COUNT(*) FILTER (WHERE ` + opsFailedStatusCondition() + ` AND ` + opsClientErrorCondition() + `), 0) AS client_error,
+  COALESCE(COUNT(*) FILTER (WHERE ` + opsFailedStatusCondition() + ` AND ` + opsPlatformErrorCondition() + `), 0) AS platform_error,
+  COALESCE(COUNT(*) FILTER (WHERE ` + opsFailedStatusCondition() + ` AND ` + opsUpstreamErrorCondition() + `), 0) AS upstream_error,
+  COALESCE(COUNT(*) FILTER (WHERE ` + opsFailedStatusCondition() + ` AND ` + opsUpstreamLimitedCondition() + `), 0) AS upstream_limited
 FROM ops_error_logs
 ` + where
 	out := &opsErrorScopeCounts{}
@@ -1140,7 +1154,7 @@ error_buckets AS (
   SELECT date_trunc('minute', created_at) AS bucket, COUNT(*) AS err_cnt
   FROM ops_error_logs
   ` + errorWhere + `
-    AND COALESCE(status_code, 0) >= 400
+    AND ` + opsFailedStatusCondition() + `
   GROUP BY 1
 ),
 combined AS (

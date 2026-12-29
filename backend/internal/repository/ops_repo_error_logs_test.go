@@ -49,7 +49,7 @@ func TestListErrorLogs_PlatformSLADetailsScansRows(t *testing.T) {
 	createdAt := start.Add(10 * time.Minute)
 	impactSLA := true
 
-	mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FROM ops_error_logs e .*COALESCE\(e\.status_code, 0\) >= 400 AND \(e\.error_owner = 'platform'.*e\.error_owner = 'provider'`).
+	mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FROM ops_error_logs e .*COALESCE\(e\.upstream_status_code, e\.status_code, 0\) >= 400 AND \(e\.error_owner = 'platform'.*e\.error_owner = 'provider'`).
 		WithArgs(start, end).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 
@@ -67,7 +67,7 @@ func TestListErrorLogs_PlatformSLADetailsScansRows(t *testing.T) {
 		"/v1/chat/completions", "/v1/responses", "gpt-5.4", "gpt-5.4-upstream", int64(2),
 		500, "", "provider failed", "", "", false, nil, nil, nil, nil, nil, "prod-key", int64(120),
 	)
-	mock.ExpectQuery(`(?s)SELECT\s+e\.id,.*e\.api_key_id.*e\.account_id.*COALESCE\(a\.name, ''\).*e\.group_id.*COALESCE\(g\.name, ''\).*COALESCE\(e\.inbound_endpoint, ''\).*COALESCE\(e\.upstream_endpoint, ''\).*COALESCE\(e\.requested_model, ''\).*COALESCE\(e\.upstream_model, ''\).*e\.request_type.*FROM ops_error_logs e .*COALESCE\(e\.status_code, 0\) >= 400 AND \(e\.error_owner = 'platform'.*e\.error_owner = 'provider'`).
+	mock.ExpectQuery(`(?s)SELECT\s+e\.id,.*e\.api_key_id.*e\.account_id.*COALESCE\(a\.name, ''\).*e\.group_id.*COALESCE\(g\.name, ''\).*COALESCE\(e\.inbound_endpoint, ''\).*COALESCE\(e\.upstream_endpoint, ''\).*COALESCE\(e\.requested_model, ''\).*COALESCE\(e\.upstream_model, ''\).*e\.request_type.*FROM ops_error_logs e .*COALESCE\(e\.upstream_status_code, e\.status_code, 0\) >= 400 AND \(e\.error_owner = 'platform'.*e\.error_owner = 'provider'`).
 		WithArgs(start, end, 10, 0).
 		WillReturnRows(rows)
 
@@ -329,7 +329,7 @@ func TestListUnifiedErrorsFiltersSortsAndCountsSameKind(t *testing.T) {
 	}
 }
 
-func TestListUnifiedErrorsClassifiesRecoveredByClientFinalStatus(t *testing.T) {
+func TestListUnifiedErrorsClassifiesByEffectiveUpstreamStatus(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	defer func() { _ = db.Close() }()
@@ -357,7 +357,7 @@ func TestListUnifiedErrorsClassifiesRecoveredByClientFinalStatus(t *testing.T) {
 	got, err := repo.ListUnifiedErrors(context.Background(), &service.OpsUnifiedErrorListFilter{
 		StartTime:    &start,
 		EndTime:      &end,
-		ErrorResults: []string{service.OpsUnifiedErrorResultRecovered},
+		ErrorResults: []string{service.OpsUnifiedErrorResultFinalFailed},
 		Page:         1,
 		PageSize:     20,
 	})
@@ -366,8 +366,10 @@ func TestListUnifiedErrorsClassifiesRecoveredByClientFinalStatus(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 	require.Equal(t, 1, got.Total)
 	require.Len(t, got.Items, 1)
+	// Issue 91 Plan A: the upstream answered 429, so the effective outcome is a failure even
+	// though the client-visible status column was 200 (the row was later "recovered").
 	require.Equal(t, 429, got.Items[0].StatusCode)
-	require.Equal(t, service.OpsUnifiedErrorResultRecovered, got.Items[0].ErrorResult)
+	require.Equal(t, service.OpsUnifiedErrorResultFinalFailed, got.Items[0].ErrorResult)
 }
 
 func TestListUnifiedErrorsOutOfRangePageKeepsTotal(t *testing.T) {

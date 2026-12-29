@@ -37,6 +37,19 @@ type opsUnifiedErrorCandidate struct {
 	message              string
 }
 
+// effectiveStatusCode mirrors the SQL expression COALESCE(e.upstream_status_code, e.status_code, 0):
+// when the upstream answered (even with a 2xx that was later discarded), the upstream status is
+// the outcome the client would observe; otherwise fall back to the client-visible status code.
+func (c opsUnifiedErrorCandidate) effectiveStatusCode() int {
+	if c.upstreamStatusCode != nil && *c.upstreamStatusCode > 0 {
+		return *c.upstreamStatusCode
+	}
+	if c.clientStatusCode > 0 {
+		return c.clientStatusCode
+	}
+	return c.item.StatusCode
+}
+
 func (r *opsRepository) ListUnifiedErrors(ctx context.Context, filter *service.OpsUnifiedErrorListFilter) (*service.OpsUnifiedErrorList, error) {
 	page, pageSize := normalizeUnifiedErrorPagination(filter.Page, filter.PageSize)
 	return r.listUnifiedErrorsWithPagination(ctx, filter, page, pageSize)
@@ -393,7 +406,7 @@ func unifiedClientSubcategorySQL() string {
 func unifiedErrorResultSQL() string {
 	return `CASE
       WHEN error_subcategory = 'client_disconnect_error' THEN 'client_aborted'
-      WHEN client_status_code >= 400 THEN 'final_failed'
+      WHEN client_status_code >= 400 OR effective_status_code >= 400 THEN 'final_failed'
       WHEN client_status_code > 0 AND client_status_code < 400 THEN 'recovered'
       ELSE 'unknown'
     END`
@@ -559,8 +572,8 @@ func applyUnifiedErrorClassification(c *opsUnifiedErrorCandidate) {
 		subcategory := classification.ClientErrorSubcategory
 		c.item.ClientErrorSubcategory = &subcategory
 	}
-	c.item.ErrorResult = unifiedErrorResultFor(c.clientStatusCode, classification)
-	c.item.Severity = unifiedSeverityFor(c.rawSeverity, c.item.StatusCode)
+	c.item.ErrorResult = unifiedErrorResultFor(c.effectiveStatusCode(), classification)
+	c.item.Severity = unifiedSeverityFor(c.rawSeverity, c.effectiveStatusCode())
 	c.item.Summary = service.BuildOpsErrorSummary(classification.ClassificationReason, c.message, c.upstreamErrorMessage, c.upstreamErrorDetail)
 }
 
