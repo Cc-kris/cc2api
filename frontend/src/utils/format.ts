@@ -320,13 +320,14 @@ export function formatNumberLocaleString(num: number, options?: Intl.NumberForma
 }
 
 /**
- * 格式化金额（固定小数位，不带货币符号）
+ * 格式化金额（固定小数位，不带货币符号；null/undefined/NaN/Infinity 安全回退为 0）
  * @param amount 金额
  * @param fractionDigits 小数位数，默认 4
  * @returns 格式化后的字符串，如 "1.2345"
  */
-export function formatCostFixed(amount: number, fractionDigits: number = 4): string {
-  return amount.toFixed(fractionDigits)
+export function formatCostFixed(amount: number | null | undefined, fractionDigits: number = 4): string {
+  const numeric = typeof amount === 'number' && Number.isFinite(amount) && amount !== 0 ? amount : 0
+  return numeric.toFixed(fractionDigits)
 }
 
 /**
