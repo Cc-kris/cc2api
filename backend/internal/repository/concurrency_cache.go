@@ -209,16 +209,12 @@ var (
 				acquired = 1
 			end
 		end
-		local remaining = redis.call('ZCARD', slotKey)
-		if remaining == 0 then
+		local latest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
+		if #latest < 2 then
 			redis.call('DEL', slotKey)
 			redis.call('ZREM', indexKey, indexMember)
 		else
-			local latest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
-			local maxExpiry = expiresAt
-			if #latest >= 2 then
-				maxExpiry = tonumber(latest[2])
-			end
+			local maxExpiry = tonumber(latest[2])
 			local keyTTL = math.max(1, maxExpiry - now)
 			redis.call('EXPIRE', slotKey, keyTTL)
 			redis.call('ZADD', indexKey, maxExpiry, indexMember)
@@ -248,16 +244,12 @@ var (
 			redis.call('ZADD', slotKey, expiresAt, leaseID)
 			refreshed = 1
 		end
-		local remaining = redis.call('ZCARD', slotKey)
-		if remaining == 0 then
+		local latest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
+		if #latest < 2 then
 			redis.call('DEL', slotKey)
 			redis.call('ZREM', indexKey, indexMember)
 		else
-			local latest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
-			local maxExpiry = expiresAt
-			if #latest >= 2 then
-				maxExpiry = tonumber(latest[2])
-			end
+			local maxExpiry = tonumber(latest[2])
 			local keyTTL = math.max(1, maxExpiry - now)
 			redis.call('EXPIRE', slotKey, keyTTL)
 			redis.call('ZADD', indexKey, maxExpiry, indexMember)

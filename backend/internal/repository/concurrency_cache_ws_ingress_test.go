@@ -424,3 +424,186 @@ func TestConcurrencyCache_WSIngressRealRedis_MixedTTLRelease60sPreserves120s(t *
 	require.NoError(t, err)
 	require.Equal(t, int64(0), exists)
 }
+
+func TestConcurrencyCache_WSIngressRejectedAcquireAndMissingRefreshDoNotExtendTTL(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("rejected acquire with longer TTL does not extend active index score or key TTL", func(t *testing.T) {
+		cache, mr, rdb := newConcurrencyIndexTestCache(t, 15, 900)
+		mr.SetTime(time.Unix(1700000000, 0))
+
+		const apiKeyID = int64(4301)
+		slotKey := wsIngressAPIKeySlotKey(apiKeyID)
+		member := strconv.FormatInt(apiKeyID, 10)
+
+		acquired, err := cache.AcquireWSIngressSlot(ctx, apiKeyID, 1, "lease-short-30s", 30)
+		require.NoError(t, err)
+		require.True(t, acquired)
+
+		shortScore, err := rdb.ZScore(ctx, slotKey, "lease-short-30s").Result()
+		require.NoError(t, err)
+		idxScoreBefore, err := rdb.ZScore(ctx, wsIngressActiveIndexKey, member).Result()
+		require.NoError(t, err)
+		require.Equal(t, shortScore, idxScoreBefore)
+		ttlBefore, err := rdb.TTL(ctx, slotKey).Result()
+		require.NoError(t, err)
+		require.Greater(t, ttlBefore, time.Duration(0))
+		require.LessOrEqual(t, ttlBefore, 30*time.Second)
+
+		// Cap is full (maxConns=1); requesting a longer 120s lease must be rejected
+		// and must NOT extend active-index score or slot key TTL to 120s.
+		acquired, err = cache.AcquireWSIngressSlot(ctx, apiKeyID, 1, "lease-rejected-120s", 120)
+		require.NoError(t, err)
+		require.False(t, acquired)
+
+		_, err = rdb.ZScore(ctx, slotKey, "lease-rejected-120s").Result()
+		require.ErrorIs(t, err, redis.Nil)
+
+		idxScoreAfter, err := rdb.ZScore(ctx, wsIngressActiveIndexKey, member).Result()
+		require.NoError(t, err)
+		require.Equal(t, shortScore, idxScoreAfter, "rejected acquire must not extend active-index score")
+
+		ttlAfter, err := rdb.TTL(ctx, slotKey).Result()
+		require.NoError(t, err)
+		require.Greater(t, ttlAfter, time.Duration(0))
+		require.LessOrEqual(t, ttlAfter, 30*time.Second, "rejected acquire must not extend slot key TTL")
+	})
+
+	t.Run("stale or missing refresh with longer TTL does not extend active index score or key TTL", func(t *testing.T) {
+		cache, mr, rdb := newConcurrencyIndexTestCache(t, 15, 900)
+		mr.SetTime(time.Unix(1700000000, 0))
+
+		const apiKeyID = int64(4302)
+		slotKey := wsIngressAPIKeySlotKey(apiKeyID)
+		member := strconv.FormatInt(apiKeyID, 10)
+
+		acquired, err := cache.AcquireWSIngressSlot(ctx, apiKeyID, 2, "lease-short-30s", 30)
+		require.NoError(t, err)
+		require.True(t, acquired)
+
+		shortScore, err := rdb.ZScore(ctx, slotKey, "lease-short-30s").Result()
+		require.NoError(t, err)
+		idxScoreBefore, err := rdb.ZScore(ctx, wsIngressActiveIndexKey, member).Result()
+		require.NoError(t, err)
+		require.Equal(t, shortScore, idxScoreBefore)
+		ttlBefore, err := rdb.TTL(ctx, slotKey).Result()
+		require.NoError(t, err)
+		require.Greater(t, ttlBefore, time.Duration(0))
+		require.LessOrEqual(t, ttlBefore, 30*time.Second)
+
+		// Refreshing a missing/stale lease with a 120s TTL must return false
+		// and must NOT extend active-index score or slot key TTL to 120s.
+		refreshed, err := cache.RefreshWSIngressSlot(ctx, apiKeyID, "lease-missing-120s", 120)
+		require.NoError(t, err)
+		require.False(t, refreshed)
+
+		_, err = rdb.ZScore(ctx, slotKey, "lease-missing-120s").Result()
+		require.ErrorIs(t, err, redis.Nil)
+
+		idxScoreAfter, err := rdb.ZScore(ctx, wsIngressActiveIndexKey, member).Result()
+		require.NoError(t, err)
+		require.Equal(t, shortScore, idxScoreAfter, "missing refresh must not extend active-index score")
+
+		ttlAfter, err := rdb.TTL(ctx, slotKey).Result()
+		require.NoError(t, err)
+		require.Greater(t, ttlAfter, time.Duration(0))
+		require.LessOrEqual(t, ttlAfter, 30*time.Second, "missing refresh must not extend slot key TTL")
+	})
+
+	t.Run("missing refresh on slot with only expired members cleans up slot key and active index", func(t *testing.T) {
+		cache, mr, rdb := newConcurrencyIndexTestCache(t, 15, 900)
+		now := time.Unix(1700000100, 0)
+		mr.SetTime(now)
+
+		const apiKeyID = int64(4303)
+		slotKey := wsIngressAPIKeySlotKey(apiKeyID)
+		member := strconv.FormatInt(apiKeyID, 10)
+
+		require.NoError(t, rdb.ZAdd(ctx, slotKey, redis.Z{
+			Score:  float64(now.Unix() - 5),
+			Member: "lease-already-expired",
+		}).Err())
+		require.NoError(t, rdb.Expire(ctx, slotKey, 60*time.Second).Err())
+		require.NoError(t, rdb.ZAdd(ctx, wsIngressActiveIndexKey, redis.Z{
+			Score:  float64(now.Unix() + 60),
+			Member: member,
+		}).Err())
+
+		refreshed, err := cache.RefreshWSIngressSlot(ctx, apiKeyID, "lease-missing-120s", 120)
+		require.NoError(t, err)
+		require.False(t, refreshed)
+
+		exists, err := rdb.Exists(ctx, slotKey).Result()
+		require.NoError(t, err)
+		require.Equal(t, int64(0), exists, "empty slot key after pruning must be deleted")
+
+		_, err = rdb.ZScore(ctx, wsIngressActiveIndexKey, member).Result()
+		require.ErrorIs(t, err, redis.Nil, "active-index entry must be removed when no live leases remain")
+	})
+}
+
+func TestConcurrencyCache_WSIngressRealRedis_RejectedAcquireAndMissingRefreshDoNotExtendTTL(t *testing.T) {
+	ctx := context.Background()
+	rdb := redis.NewClient(&redis.Options{
+		Addr: "127.0.0.1:6379",
+		DB:   15,
+	})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	pingCtx, pingCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	err := rdb.Ping(pingCtx).Err()
+	pingCancel()
+	if err != nil {
+		t.Skipf("local Redis 127.0.0.1:6379 unavailable: %v", err)
+	}
+
+	cache, ok := NewConcurrencyCache(rdb, 15, 900).(*concurrencyCache)
+	require.True(t, ok)
+
+	keyID := int64(930000000) + (time.Now().UnixNano() % 10000000)
+	slotKey := wsIngressAPIKeySlotKey(keyID)
+	member := strconv.FormatInt(keyID, 10)
+	cleanup := func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = rdb.Del(cleanCtx, slotKey).Err()
+		_ = rdb.ZRem(cleanCtx, wsIngressActiveIndexKey, member).Err()
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+
+	acquired, err := cache.AcquireWSIngressSlot(ctx, keyID, 1, "lease-short-30s", 30)
+	require.NoError(t, err)
+	require.True(t, acquired)
+
+	shortScore, err := rdb.ZScore(ctx, slotKey, "lease-short-30s").Result()
+	require.NoError(t, err)
+
+	// 1. Rejected acquire with 120s TTL must not extend active-index score or key TTL.
+	acquired, err = cache.AcquireWSIngressSlot(ctx, keyID, 1, "lease-rejected-120s", 120)
+	require.NoError(t, err)
+	require.False(t, acquired)
+
+	idxScore, err := rdb.ZScore(ctx, wsIngressActiveIndexKey, member).Result()
+	require.NoError(t, err)
+	require.Equal(t, shortScore, idxScore)
+
+	keyTTL, err := rdb.TTL(ctx, slotKey).Result()
+	require.NoError(t, err)
+	require.Greater(t, keyTTL, time.Duration(0))
+	require.LessOrEqual(t, keyTTL, 30*time.Second)
+
+	// 2. Missing refresh with 120s TTL must not extend active-index score or key TTL.
+	refreshed, err := cache.RefreshWSIngressSlot(ctx, keyID, "lease-missing-120s", 120)
+	require.NoError(t, err)
+	require.False(t, refreshed)
+
+	idxScore, err = rdb.ZScore(ctx, wsIngressActiveIndexKey, member).Result()
+	require.NoError(t, err)
+	require.Equal(t, shortScore, idxScore)
+
+	keyTTL, err = rdb.TTL(ctx, slotKey).Result()
+	require.NoError(t, err)
+	require.Greater(t, keyTTL, time.Duration(0))
+	require.LessOrEqual(t, keyTTL, 30*time.Second)
+}
