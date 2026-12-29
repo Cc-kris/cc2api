@@ -47,18 +47,22 @@ func validateProviderMode(provider, mode string) error {
 // monitorAccountQuotaCapability rejects account combinations without a usable
 // quota source. Passive monitors only use gateway telemetry and skip this check.
 func monitorAccountQuotaCapability(account *Account) error {
-	if account == nil {
+	if account == nil || !isSupportedProvider(account.Platform) {
 		return ErrChannelMonitorAccountNotSupportable
 	}
 	switch account.Platform {
-	case PlatformKimi, PlatformZhipu, PlatformDeepSeek:
+	case PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax:
 		if account.GetAccountMode() == AccountModeCoding {
 			if account.GetCodingPlanProvider() == "" {
 				return ErrChannelMonitorAccountNotSupportable
 			}
 			return nil
 		}
-		if account.Platform == PlatformZhipu {
+		if account.Platform == PlatformZhipu || account.Platform == PlatformMiniMax {
+			return ErrChannelMonitorAccountNotSupportable
+		}
+	case PlatformOpenCodeGo:
+		if !account.IsOpenCodeGoPlan() {
 			return ErrChannelMonitorAccountNotSupportable
 		}
 	case PlatformAnthropic:

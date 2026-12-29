@@ -35,6 +35,20 @@ func zhipuQuotaURL(baseURL string) string {
 	return "https://" + parsed.Host + "/api/monitor/usage/quota/limit"
 }
 
+// minimaxQuotaURL 根据官方推理域名选择 MiniMax Coding Plan 额度端点。
+// 国际站走 api.minimax.io，国内站走 api.minimaxi.com（与默认出站 allowlist 严格一致）。
+// 非官方域名返回空串，避免把自定义中转 Key 发往官方额度端点。
+func minimaxQuotaURL(baseURL string) string {
+	parsed, ok := officialCodingURL(baseURL, "api.minimaxi.com", "api.minimax.io")
+	if !ok || !isMiniMaxCodingBaseURL(baseURL) {
+		return ""
+	}
+	if strings.EqualFold(parsed.Hostname(), "api.minimax.io") {
+		return "https://api.minimax.io/v1/api/openplatform/coding_plan/remains"
+	}
+	return "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains"
+}
+
 func cnCodingReset(value gjson.Result) *time.Time {
 	if !value.Exists() {
 		return nil
@@ -73,6 +87,12 @@ func cnCodingNumber(value gjson.Result) (float64, bool) {
 func parseCNCodingTiers(provider string, body []byte) []CNQuotaTier {
 	if provider == PlatformZhipu {
 		return parseZhipuTokenTiers(gjson.GetBytes(body, "data"))
+	}
+	if provider == PlatformMiniMax {
+		return parseMiniMaxUsageTiers(body)
+	}
+	if provider == PlatformOpenCodeGo {
+		return parseOpenCodeGoUsageTiers(body)
 	}
 	if provider != PlatformKimi {
 		return nil
@@ -169,6 +189,91 @@ func parseZhipuTokenTiers(data gjson.Result) []CNQuotaTier {
 	return tiers
 }
 
+// parseMiniMaxUsageTiers 解析 MiniMax Token Plan / Coding Plan remains 响应。
+//
+// 只取 model_name == "general"（编程套餐），跳过 video。字段是剩余百分比，
+// 展示已用 = 100 - remaining：
+//   - 5h：current_interval_remaining_percent + end_time
+//   - 周限额：仅 current_weekly_status == 1 时用 current_weekly_remaining_percent + weekly_end_time
+func parseMiniMaxUsageTiers(body []byte) []CNQuotaTier {
+	remains := gjson.GetBytes(body, "model_remains")
+	if !remains.IsArray() {
+		return nil
+	}
+	var general gjson.Result
+	remains.ForEach(func(_, item gjson.Result) bool {
+		if strings.EqualFold(strings.TrimSpace(item.Get("model_name").String()), "general") {
+			general = item
+			return false
+		}
+		return true
+	})
+	if !general.Exists() {
+		return nil
+	}
+
+	var tiers []CNQuotaTier
+	if remaining, ok := cnCodingNumber(general.Get("current_interval_remaining_percent")); ok {
+		used := 100 - remaining
+		if used < 0 {
+			used = 0
+		}
+		tiers = append(tiers, CNQuotaTier{
+			Window:      "5h",
+			UsedPercent: used,
+			ResetAt:     cnCodingReset(general.Get("end_time")),
+		})
+	}
+	if general.Get("current_weekly_status").Int() == 1 {
+		if remaining, ok := cnCodingNumber(general.Get("current_weekly_remaining_percent")); ok {
+			used := 100 - remaining
+			if used < 0 {
+				used = 0
+			}
+			tiers = append(tiers, CNQuotaTier{
+				Window:      "weekly",
+				UsedPercent: used,
+				ResetAt:     cnCodingReset(general.Get("weekly_end_time")),
+			})
+		}
+	}
+	return tiers
+}
+
+func parseOpenCodeGoUsageTiers(body []byte) []CNQuotaTier {
+	usage := gjson.GetBytes(body, "usage")
+	if !usage.Exists() {
+		return nil
+	}
+	var tiers []CNQuotaTier
+	for _, item := range []struct {
+		key    string
+		window string
+	}{
+		{key: "rolling", window: "5h"},
+		{key: "weekly", window: "weekly"},
+		{key: "monthly", window: "monthly"},
+	} {
+		node := usage.Get(item.key)
+		if !node.Exists() {
+			continue
+		}
+		used, ok := cnCodingNumber(node.Get("percent"))
+		if !ok {
+			continue
+		}
+		if used < 0 {
+			used = 0
+		}
+		tiers = append(tiers, CNQuotaTier{
+			Window:      item.window,
+			UsedPercent: used,
+			ResetAt:     cnCodingReset(node.Get("resetsAt")),
+		})
+	}
+	return tiers
+}
+
 func applyCNCodingUsage(info *UsageInfo, tiers []CNQuotaTier) {
 	for _, tier := range tiers {
 		progress := &UsageProgress{Utilization: tier.UsedPercent, ResetsAt: tier.ResetAt}
@@ -177,6 +282,8 @@ func applyCNCodingUsage(info *UsageInfo, tiers []CNQuotaTier) {
 			info.FiveHour = progress
 		case "weekly":
 			info.SevenDay = progress
+		case "monthly":
+			info.Monthly = progress
 		}
 	}
 }

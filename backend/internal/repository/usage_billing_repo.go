@@ -16,8 +16,39 @@ type usageBillingRepository struct {
 	db *sql.DB
 }
 
+var _ service.UsageBillingDedupChecker = (*usageBillingRepository)(nil)
+
 func NewUsageBillingRepository(_ *dbent.Client, sqlDB *sql.DB) service.UsageBillingRepository {
 	return &usageBillingRepository{db: sqlDB}
+}
+
+// HasApplied 只读检查 (request_id, api_key_id) 是否已在 usage_billing_dedup 或其归档表中落账。
+func (r *usageBillingRepository) HasApplied(ctx context.Context, requestID string, apiKeyID int64) (bool, error) {
+	requestID = strings.TrimSpace(requestID)
+	if requestID == "" {
+		return false, service.ErrUsageBillingRequestIDRequired
+	}
+	if r == nil || r.db == nil {
+		return false, errors.New("usage billing repository db is nil")
+	}
+	return hasAppliedUsageBillingQuery(ctx, r.db, requestID, apiKeyID)
+}
+
+func hasAppliedUsageBillingQuery(ctx context.Context, q interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}, requestID string, apiKeyID int64) (bool, error) {
+	var exists bool
+	err := q.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM usage_billing_dedup WHERE request_id = $1 AND api_key_id = $2
+			UNION ALL
+			SELECT 1 FROM usage_billing_dedup_archive WHERE request_id = $1 AND api_key_id = $2
+		)
+	`, requestID, apiKeyID).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists, nil
 }
 
 func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBillingCommand) (_ *service.UsageBillingApplyResult, err error) {
@@ -43,17 +74,46 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 		}
 	}()
 
+	// P1-R5-01: 事务级互斥锁，串行化关联的跨 request_id 扣费（如全额创建与输入费补偿）。
+	if mutexKey := strings.TrimSpace(cmd.MutexKey); mutexKey != "" {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, mutexKey); err != nil {
+			return nil, err
+		}
+	}
+
+	// P1-R5-01: 持锁后同事务查重；若前置主扣费已落账则原子跳过，杜绝 TOCTOU 双扣。
+	if skipReqID := strings.TrimSpace(cmd.SkipIfAppliedRequestID); skipReqID != "" {
+		alreadyApplied, err := hasAppliedUsageBillingQuery(ctx, tx, skipReqID, cmd.APIKeyID)
+		if err != nil {
+			return nil, err
+		}
+		if alreadyApplied {
+			if err := tx.Commit(); err != nil {
+				return nil, err
+			}
+			tx = nil
+			return &service.UsageBillingApplyResult{Applied: false, Duplicate: true, SkippedByPrerequisite: true}, nil
+		}
+	}
+
 	applied, err := r.claimUsageBillingKey(ctx, tx, cmd)
 	if err != nil {
 		return nil, err
 	}
 	if !applied {
-		return &service.UsageBillingApplyResult{Applied: false}, nil
+		return &service.UsageBillingApplyResult{Applied: false, Duplicate: true}, nil
 	}
 
 	result := &service.UsageBillingApplyResult{Applied: true}
 	if err := r.applyUsageBillingEffects(ctx, tx, cmd, result); err != nil {
 		return nil, err
+	}
+
+	// P1-R5-03: 扣费与关联实体写入（如 gemini_cached_contents 绑定）同事务提交，任一失败整笔回滚。
+	if cmd.TxHook != nil {
+		if err := cmd.TxHook(ctx, tx); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

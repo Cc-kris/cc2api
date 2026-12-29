@@ -67,6 +67,15 @@ describe('describePaymentScenarioError', () => {
       hintKey: 'payment.errors.alipayDesktopQrHint',
     })
   })
+
+  it('maps CUSTOM_AMOUNT_DISABLED to friendly i18n error key across methods', () => {
+    expect(describePaymentScenarioError(
+      { reason: 'CUSTOM_AMOUNT_DISABLED' },
+      { paymentMethod: 'alipay', isMobile: false, isWechatBrowser: false },
+    )).toEqual({
+      messageKey: 'payment.errors.CUSTOM_AMOUNT_DISABLED',
+    })
+  })
 })
 
 describe('buildPaymentErrorToastMessage', () => {

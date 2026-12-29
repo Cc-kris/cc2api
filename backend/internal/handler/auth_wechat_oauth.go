@@ -122,10 +122,16 @@ func (h *AuthHandler) WeChatOAuthStart(c *gin.Context) {
 		return
 	}
 
+	redirectCookieValue, err := h.encodeOAuthRedirectCookieValue(c.Request.Context(), "wechat", state, redirectTo)
+	if err != nil {
+		response.ErrorFrom(c, infraerrors.InternalServer("OAUTH_REDIRECT_STORE_FAILED", "failed to store oauth redirect").WithCause(err))
+		return
+	}
+
 	intent := normalizeWeChatOAuthIntent(c.Query("intent"))
 	secureCookie := isRequestHTTPS(c)
 	wechatSetCookie(c, wechatOAuthStateCookieName, encodeCookieValue(state), wechatOAuthCookieMaxAgeSec, secureCookie)
-	wechatSetCookie(c, wechatOAuthRedirectCookieName, encodeCookieValue(redirectTo), wechatOAuthCookieMaxAgeSec, secureCookie)
+	wechatSetCookie(c, wechatOAuthRedirectCookieName, redirectCookieValue, wechatOAuthCookieMaxAgeSec, secureCookie)
 	wechatSetCookie(c, wechatOAuthIntentCookieName, encodeCookieValue(intent), wechatOAuthCookieMaxAgeSec, secureCookie)
 	wechatSetCookie(c, wechatOAuthModeCookieName, encodeCookieValue(cfg.mode), wechatOAuthCookieMaxAgeSec, secureCookie)
 	setOAuthPendingBrowserCookie(c, browserSessionKey, secureCookie)
@@ -182,8 +188,7 @@ func (h *AuthHandler) WeChatOAuthCallback(c *gin.Context) {
 		return
 	}
 
-	redirectTo, _ := readCookieDecoded(c, wechatOAuthRedirectCookieName)
-	redirectTo = sanitizeFrontendRedirectPath(redirectTo)
+	redirectTo := h.resolveOAuthRedirectFromCookie(c, wechatOAuthRedirectCookieName, "wechat", state)
 	if redirectTo == "" {
 		redirectTo = wechatOAuthDefaultRedirectTo
 	}
@@ -364,10 +369,16 @@ func (h *AuthHandler) WeChatPaymentOAuthStart(c *gin.Context) {
 		return
 	}
 
+	redirectCookieValue, err := h.encodeOAuthRedirectCookieValue(c.Request.Context(), "wechat_payment", state, redirectTo)
+	if err != nil {
+		response.ErrorFrom(c, infraerrors.InternalServer("OAUTH_REDIRECT_STORE_FAILED", "failed to store oauth redirect").WithCause(err))
+		return
+	}
+
 	scope := normalizeWeChatPaymentScope(c.Query("scope"))
 	secureCookie := isRequestHTTPS(c)
 	wechatPaymentSetCookie(c, wechatPaymentOAuthStateName, encodeCookieValue(state), wechatOAuthCookieMaxAgeSec, secureCookie)
-	wechatPaymentSetCookie(c, wechatPaymentOAuthRedirect, encodeCookieValue(redirectTo), wechatOAuthCookieMaxAgeSec, secureCookie)
+	wechatPaymentSetCookie(c, wechatPaymentOAuthRedirect, redirectCookieValue, wechatOAuthCookieMaxAgeSec, secureCookie)
 	wechatPaymentSetCookie(c, wechatPaymentOAuthContextName, encodeCookieValue(rawContext), wechatOAuthCookieMaxAgeSec, secureCookie)
 	wechatPaymentSetCookie(c, wechatPaymentOAuthScope, encodeCookieValue(scope), wechatOAuthCookieMaxAgeSec, secureCookie)
 
@@ -413,8 +424,7 @@ func (h *AuthHandler) WeChatPaymentOAuthCallback(c *gin.Context) {
 		return
 	}
 
-	redirectTo, _ := readCookieDecoded(c, wechatPaymentOAuthRedirect)
-	redirectTo = normalizeWeChatPaymentRedirectPath(sanitizeFrontendRedirectPath(redirectTo))
+	redirectTo := normalizeWeChatPaymentRedirectPath(h.resolveOAuthRedirectFromCookie(c, wechatPaymentOAuthRedirect, "wechat_payment", state))
 	if redirectTo == "" {
 		redirectTo = wechatPaymentOAuthDefaultTo
 	}

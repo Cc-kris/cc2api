@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/tidwall/gjson"
 )
 
@@ -78,8 +79,8 @@ func parseHeaderTime(headers http.Header, keys ...string) *time.Time {
 	return nil
 }
 
-// 国产供应商（kimi/zhipu/deepseek）的响应式冷却辅助（V02-R10，移植自上游
-// ratelimit_cn_providers.go，去掉 OpenCode/Command Code/MiniMax 分支与配额快照）。
+// 国产供应商（kimi/zhipu/deepseek/minimax）的响应式冷却辅助（V02-R10，移植自上游
+// ratelimit_cn_providers.go）。
 //
 // 与 openai/anthropic 不同：
 //   - 余额不足是「可恢复」状态（充值后即可继续用），不能走 handleAuthError
@@ -188,8 +189,21 @@ func (s *RateLimitService) handleCNProviderInsufficientBalance(
 	account *Account,
 	upstreamMsg string,
 ) {
-	until := time.Now().Add(cnBalanceLowCooldown)
+	until := time.Now().Add(s.cnBalanceCooldownDuration())
 	s.setCNProviderTempUnschedulable(ctx, account, until, "cn_insufficient_balance", cnBalanceLowReason(upstreamMsg), "cn_provider_insufficient_balance")
+}
+
+// cnBalanceCooldownDuration 返回余额不足类可恢复冷却时长。
+func (s *RateLimitService) cnBalanceCooldownDuration() time.Duration {
+	if s == nil {
+		return cnBalanceCheckCooldown(nil)
+	}
+	return cnBalanceCheckCooldown(s.cfg)
+}
+
+// cnBalanceCheckCooldown 返回余额类冷却时长（默认 20 分钟）。
+func cnBalanceCheckCooldown(_ *config.Config) time.Duration {
+	return cnBalanceLowCooldown
 }
 
 func (s *RateLimitService) setCNProviderTempUnschedulable(ctx context.Context, account *Account, until time.Time, notifyReason, storeReason, logEvent string) {

@@ -135,6 +135,31 @@ func TestAccountsListLiteHTTP_OllamaMetadataETag(t *testing.T) {
 	require.NotEqual(t, configured.Header().Get("ETag"), ineligible.Header().Get("ETag"))
 }
 
+func TestAccountsListLiteHTTP_OpenCodeGoMetadataETag(t *testing.T) {
+	goEligible := true
+	zenIneligible := false
+
+	zenRow := service.Account{
+		ID:                      82,
+		Name:                    "synthetic opencode zen",
+		Platform:                service.PlatformOpenCodeGo,
+		Type:                    service.AccountTypeAPIKey,
+		OpenCodeGoUsageEligible: &zenIneligible,
+	}
+	zenRes := doLiteList(t, setupLiteListRouter([]service.Account{zenRow}), "")
+	require.Equal(t, http.StatusOK, zenRes.Code)
+	require.NotContains(t, zenRes.Body.String(), `"opencode_go_usage"`)
+	require.NotContains(t, zenRes.Body.String(), `"credentials"`)
+	zenETag := zenRes.Header().Get("ETag")
+
+	zenRow.OpenCodeGoUsageEligible = &goEligible
+	goRes := doLiteList(t, setupLiteListRouter([]service.Account{zenRow}), zenETag)
+	require.Equal(t, http.StatusOK, goRes.Code)
+	require.Contains(t, goRes.Body.String(), `"opencode_go_usage"`)
+	require.Contains(t, goRes.Body.String(), `"eligible":true`)
+	require.NotEqual(t, zenETag, goRes.Header().Get("ETag"))
+}
+
 // HTTP-level check of the lite list: the body omits credentials and group graphs, the ETag
 // answers If-None-Match with 304, and a change in returned content changes the ETag.
 func TestAccountsListLiteHTTP_ETagAndBody(t *testing.T) {

@@ -130,8 +130,11 @@ type Group struct {
 	VideoRateMultiplier  float64                       `json:"video_rate_multiplier"`
 	VideoPrice480P       *float64                      `json:"video_price_480p"`
 	VideoPrice720P       *float64                      `json:"video_price_720p"`
-	VideoPrice1080P      *float64                      `json:"video_price_1080p"`
-	VideoModelPrices     map[string]map[string]float64 `json:"video_model_prices,omitempty"`
+	VideoPrice1080P              *float64                      `json:"video_price_1080p"`
+	VideoModelPrices             map[string]map[string]float64 `json:"video_model_prices,omitempty"`
+	AudioRealtimePricePerMin     *float64                      `json:"audio_realtime_price_per_min"`
+	AudioTtsPricePerMillionChars *float64                      `json:"audio_tts_price_per_million_chars"`
+	AudioSttPricePerHour         *float64                      `json:"audio_stt_price_per_hour"`
 
 	// Claude Code 客户端限制
 	ClaudeCodeOnly  bool   `json:"claude_code_only"`
@@ -141,6 +144,8 @@ type Group struct {
 
 	// OpenAI Messages 调度开关（用户侧需要此字段判断是否展示 Claude Code 教程）
 	AllowMessagesDispatch bool `json:"allow_messages_dispatch"`
+	// OpenAI Live 接口开关
+	AllowLive bool `json:"allow_live"`
 
 	// 账号过滤控制（仅 OpenAI/Antigravity 平台有效）
 	RequireOAuthOnly  bool `json:"require_oauth_only"`
@@ -216,8 +221,9 @@ type Account struct {
 	PlanType                        string          `json:"plan_type,omitempty"`
 	Credentials                     map[string]any  `json:"credentials"`
 	CredentialsStatus               map[string]bool `json:"credentials_status,omitempty"`
-	OllamaCloudUsageEligible        bool            `json:"ollama_cloud_usage_eligible"`
-	OllamaCloudSessionConfigured    bool            `json:"ollama_cloud_session_configured"`
+	OllamaCloudUsageEligible        bool                          `json:"ollama_cloud_usage_eligible"`
+	OllamaCloudSessionConfigured    bool                          `json:"ollama_cloud_session_configured"`
+	OpenCodeGoUsage                 *service.OpenCodeGoUsageState `json:"opencode_go_usage,omitempty"`
 	Extra                           map[string]any  `json:"extra"`
 	ProxyID                         *int64          `json:"proxy_id"`
 	Concurrency                     int             `json:"concurrency"`

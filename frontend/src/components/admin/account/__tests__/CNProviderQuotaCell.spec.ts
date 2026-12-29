@@ -72,8 +72,32 @@ describe('CNProviderQuotaCell', () => {
     expect(wrapper.get('[data-testid="quota-limit"]').text()).toContain('100 USD')
     expect(wrapper.find('[role="meter"]').attributes('aria-valuenow')).toBe('25')
     expect(wrapper.text()).not.toContain('api_key')
-    expect(Object.keys(wrapper.props())).toEqual(['accountId', 'snapshot'])
+    expect(Object.keys(wrapper.props())).toEqual(['accountId', 'snapshot', 'platform'])
     wrapper.unmount()
+  })
+
+  it('labels monthly tier as 30d for Cline and 1m otherwise', () => {
+    const clineWrapper = mount(CNProviderQuotaCell, {
+      props: {
+        accountId: 42,
+        platform: 'cline',
+        snapshot: snapshot({ remaining: null, limit: null, tiers: [{ window: 'monthly', used_percent: 42 }] }),
+      },
+      global: { plugins: [i18n] },
+    })
+    expect(clineWrapper.get('[data-testid="quota-window-monthly"]').text()).toContain('30d')
+    clineWrapper.unmount()
+
+    const otherWrapper = mount(CNProviderQuotaCell, {
+      props: {
+        accountId: 43,
+        platform: 'command_code',
+        snapshot: snapshot({ remaining: null, limit: null, tiers: [{ window: 'monthly', used_percent: 42 }] }),
+      },
+      global: { plugins: [i18n] },
+    })
+    expect(otherWrapper.get('[data-testid="quota-window-monthly"]').text()).toContain('1m')
+    otherWrapper.unmount()
   })
 
   it('marks stale snapshots while retaining the displayed values', () => {

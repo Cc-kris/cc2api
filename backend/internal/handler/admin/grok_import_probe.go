@@ -204,6 +204,7 @@ func ProvideAccountHandler(
 	tokenCacheInvalidator service.TokenCacheInvalidator,
 	grokQuotaService *service.GrokQuotaService,
 	claudeResetCredits *service.ClaudeResetCreditService,
+	opencodeGoUsage *service.OpenCodeGoUsageService,
 	cfg *config.Config,
 ) *AccountHandler {
 	handler := NewAccountHandler(
@@ -227,6 +228,7 @@ func ProvideAccountHandler(
 	)
 	handler.SetGrokServices(grokOAuthService, grokQuotaService)
 	handler.SetClaudeResetCreditService(claudeResetCredits)
+	handler.SetOpenCodeGoUsageService(opencodeGoUsage)
 	handler.cfg = cfg
 	return handler
 }

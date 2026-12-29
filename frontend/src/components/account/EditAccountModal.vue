@@ -138,6 +138,24 @@
                       ? (cnQuotaForm.accountMode === 'coding'
                           ? 'https://api.kimi.com/coding/v1'
                           : 'https://api.moonshot.cn')
+                    : account.platform === 'zhipu'
+                      ? (cnQuotaForm.accountMode === 'coding'
+                          ? 'https://open.bigmodel.cn/api/coding/paas/v4'
+                          : 'https://open.bigmodel.cn/api/paas')
+                    : account.platform === 'deepseek'
+                      ? 'https://api.deepseek.com'
+                    : account.platform === 'minimax'
+                      ? 'https://api.minimaxi.com/v1'
+                    : account.platform === 'command_code'
+                      ? 'https://api.commandcode.ai/provider/v1'
+                    : account.platform === 'cline'
+                      ? 'https://api.cline.bot/api/v1'
+                    : account.platform === 'typesafe'
+                      ? 'https://api.typesafe.ai'
+                    : account.platform === 'opencode_go'
+                      ? (openCodeAccountMode === 'zen'
+                          ? 'https://opencode.ai/zen/v1'
+                          : 'https://opencode.ai/zen/go/v1')
                     : account.platform === 'ollama'
                       ? 'https://ollama.com'
                     : 'https://api.anthropic.com'
@@ -199,19 +217,107 @@
           :configured="account.credentials_status?.has_session_cookie"
         />
 
-        <div v-if="isDomesticOpenAICompatiblePlatform(account.platform)" class="space-y-3 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50">
-          <label class="input-label">协议模式</label>
-          <select v-model="apiProtocol" class="input">
-            <option value="adaptive">自适应（推荐）</option>
-            <option value="chat_completions">Chat Completions</option>
-            <option value="anthropic">Anthropic Messages</option>
-            <option value="responses">Responses</option>
-          </select>
-          <p class="input-hint">{{ t('admin.accounts.cnProtocolHint') }}</p>
-          <input v-model.trim="apiBaseUrls.chat_completions" type="url" class="input" placeholder="Chat Completions endpoint base URL" />
-          <input v-model.trim="apiBaseUrls.anthropic" type="url" class="input" placeholder="Anthropic Messages endpoint base URL" />
-          <input v-model.trim="apiBaseUrls.responses" type="url" class="input" :placeholder="t('admin.accounts.cnResponsesBaseUrlPlaceholder')" />
+        <!-- Gemini custom upstream explicit caching toggle -->
+        <div
+          v-if="showGeminiExplicitCacheUpstream"
+          class="space-y-3 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50"
+          data-testid="edit-gemini-explicit-cache-section"
+        >
+          <div class="flex items-center justify-between gap-3">
+            <div>
+              <label class="input-label mb-0">{{ t('admin.accounts.gemini.explicitCache.upstreamLabel') }}</label>
+              <p class="input-hint mt-0.5">{{ t('admin.accounts.gemini.explicitCache.upstreamHint') }}</p>
+            </div>
+            <input
+              v-model="editGeminiExplicitCacheUpstream"
+              type="checkbox"
+              data-testid="edit-gemini-explicit-cache-upstream-toggle"
+              class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+            />
+          </div>
+          <div v-if="editGeminiExplicitCacheUpstream">
+            <label class="input-label">{{ t('admin.accounts.gemini.explicitCache.maxTtlLabel') }}</label>
+            <input
+              v-model="editGeminiExplicitCacheMaxTTLSeconds"
+              type="text"
+              inputmode="numeric"
+              data-testid="edit-gemini-explicit-cache-max-ttl-input"
+              class="input font-mono"
+              :placeholder="t('admin.accounts.gemini.explicitCache.maxTtlPlaceholder')"
+            />
+            <p
+              v-if="editGeminiExplicitCacheInvalidMaxTtl"
+              data-testid="edit-gemini-explicit-cache-max-ttl-warning"
+              class="mt-1 text-xs text-red-600 dark:text-red-400"
+            >
+              {{ t('admin.accounts.gemini.explicitCache.maxTtlInvalid') }}
+            </p>
+            <p class="input-hint">{{ t('admin.accounts.gemini.explicitCache.maxTtlHint') }}</p>
+          </div>
         </div>
+
+        <div v-if="account.platform === 'opencode_go'" class="space-y-2 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50" data-testid="edit-opencode-go-mode-section">
+          <label for="edit-opencode-account-mode" class="input-label">{{ t('admin.accounts.opencodeGo.accountMode') }}</label>
+          <select
+            id="edit-opencode-account-mode"
+            v-model="openCodeAccountMode"
+            name="opencode_account_mode"
+            class="input"
+            @change="updateEditOpenCodeMode(openCodeAccountMode)"
+          >
+            <option value="go">{{ t('admin.accounts.opencodeGo.modeGo') }}</option>
+            <option value="zen">{{ t('admin.accounts.opencodeGo.modeZen') }}</option>
+          </select>
+          <p class="input-hint">
+            {{ openCodeAccountMode === 'zen' ? t('admin.accounts.opencodeGo.modeZenHint') : t('admin.accounts.opencodeGo.modeGoHint') }}
+          </p>
+        </div>
+
+        <div v-if="isMultiProtocolFormPlatform(account.platform)" class="space-y-3 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50" data-testid="edit-multi-protocol-section">
+          <template v-if="account.platform !== 'cline'">
+            <label class="input-label">{{ t('admin.accounts.multiProtocol.protocolMode') }}</label>
+            <select v-model="apiProtocol" class="input" data-testid="edit-api-protocol-select">
+              <option value="adaptive">{{ t('admin.accounts.multiProtocol.adaptive') }}</option>
+              <option value="chat_completions">Chat Completions</option>
+              <option value="anthropic">Anthropic Messages</option>
+              <option value="responses">Responses</option>
+            </select>
+            <p class="input-hint">{{ isDomesticOpenAICompatiblePlatform(account.platform) ? t('admin.accounts.cnProtocolHint') : t('admin.accounts.multiProtocol.routingHint') }}</p>
+          </template>
+          <input
+            v-model.trim="apiBaseUrls.chat_completions"
+            type="url"
+            name="api_base_url_chat_completions"
+            class="input"
+            :placeholder="defaultProtocolBaseURLPlaceholder('chat_completions')"
+          />
+          <template v-if="account.platform !== 'cline'">
+            <input
+              v-model.trim="apiBaseUrls.anthropic"
+              type="url"
+              name="api_base_url_anthropic"
+              class="input"
+              :placeholder="defaultProtocolBaseURLPlaceholder('anthropic')"
+            />
+            <input
+              v-model.trim="apiBaseUrls.responses"
+              type="url"
+              name="api_base_url_responses"
+              class="input"
+              :placeholder="isDomesticOpenAICompatiblePlatform(account.platform) ? t('admin.accounts.cnResponsesBaseUrlPlaceholder') : defaultProtocolBaseURLPlaceholder('responses')"
+            />
+          </template>
+        </div>
+        <OpenCodeGoProtocolRulesEditor
+          v-if="account.platform === 'opencode_go' || account.platform === 'command_code'"
+          v-model="protocolRules"
+          v-model:has-custom="hasCustomProtocolRules"
+          :malformed="protocolRulesMalformed"
+          :platform="account.platform"
+          :mode="account.platform === 'opencode_go' ? openCodeAccountMode : 'payg'"
+          @customize="handleCustomizeProtocolRules"
+          @restore-defaults="handleRestoreDefaultProtocolRules"
+        />
         <CNQuotaFields
           v-if="isDomesticOpenAICompatiblePlatform(account.platform)"
           v-model="cnQuotaForm"
@@ -2898,8 +3004,22 @@ import { ref, reactive, computed, useId, watch, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import WebSearchEmulationField from './WebSearchEmulationField.vue'
 import CNQuotaFields from './CNQuotaFields.vue'
+import OpenCodeGoProtocolRulesEditor from './OpenCodeGoProtocolRulesEditor.vue'
 import OllamaCloudSessionField from './OllamaCloudSessionField.vue'
+import { getPlatformModeBaseURLs } from '@/constants/platformCatalog'
+import {
+  buildProtocolRulesPayload,
+  readProtocolRulesFromCredentials,
+  validateProtocolRules,
+  type ProtocolRuleFormEntry,
+} from '@/utils/protocolRules'
 import { canConfigureOllamaCloudSession, setOllamaCloudSession } from '@/utils/ollamaCloudUsage'
+import {
+  applyGeminiExplicitCacheSettings,
+  canConfigureGeminiExplicitCacheUpstream,
+  parseGeminiExplicitCacheMaxTTLSeconds,
+  readGeminiExplicitCacheSettings
+} from '@/utils/geminiExplicitCache'
 import { applyCNQuotaForm, readCNQuotaForm, type CNQuotaForm } from './cnQuotaCredentials'
 import { readAccountWebSearchEmulation, supportsAccountWebSearchEmulation, writeAccountWebSearchEmulation, type WebSearchEmulationMode } from '@/utils/accountWebSearchEmulation'
 import { useAppStore } from '@/stores/app'
@@ -3027,6 +3147,15 @@ const baseUrlHint = computed(() => {
       ? t('admin.accounts.kimi.codingBaseUrlHint')
       : t('admin.accounts.kimi.baseUrlHint')
   }
+  if (props.account.platform === 'opencode_go') {
+    return openCodeAccountMode.value === 'zen'
+      ? t('admin.accounts.opencodeGo.modeZenHint')
+      : t('admin.accounts.opencodeGo.modeGoHint')
+  }
+  if (props.account.platform === 'typesafe') return t('admin.accounts.typesafe.baseUrlHint')
+  if (props.account.platform === 'cline') return t('admin.accounts.cline.baseUrlHint')
+  if (props.account.platform === 'command_code') return t('admin.accounts.commandCode.baseUrlHint')
+  if (props.account.platform === 'minimax') return t('admin.accounts.minimax.baseUrlHint')
   if (props.account.platform === 'grok' || props.account.platform === 'ollama') return ''
   return t('admin.accounts.baseUrlHint')
 })
@@ -3064,9 +3193,47 @@ const teamWorkspaceStatusError = ref(false)
 const editBaseUrl = ref('https://api.anthropic.com')
 const apiProtocol = ref<'adaptive' | 'chat_completions' | 'anthropic' | 'responses'>('adaptive')
 const apiBaseUrls = reactive({ chat_completions: '', anthropic: '', responses: '' })
+const openCodeAccountMode = ref<'go' | 'zen'>('go')
+const protocolRules = ref<ProtocolRuleFormEntry[]>([])
+const hasCustomProtocolRules = ref(false)
+const protocolRulesMalformed = ref(false)
+const rawMalformedProtocolRules = ref<unknown>(undefined)
+const protocolRulesResetToDefault = ref(false)
+const handleCustomizeProtocolRules = () => {
+  protocolRulesMalformed.value = false
+  protocolRulesResetToDefault.value = false
+}
+const handleRestoreDefaultProtocolRules = () => {
+  protocolRulesMalformed.value = false
+  rawMalformedProtocolRules.value = undefined
+  protocolRulesResetToDefault.value = true
+}
+const applyProtocolRulesOnEdit = (newCredentials: Record<string, unknown>): boolean => {
+  if (hasCustomProtocolRules.value) {
+    const ruleErr = validateProtocolRules(protocolRules.value)
+    if (ruleErr) {
+      appStore.showError(t(`admin.accounts.protocolRules.errors.${ruleErr.code}`))
+      return false
+    }
+    newCredentials.protocol_rules = buildProtocolRulesPayload(protocolRules.value)
+    return true
+  }
+  if (protocolRulesMalformed.value && !protocolRulesResetToDefault.value) {
+    newCredentials.protocol_rules = rawMalformedProtocolRules.value
+    return true
+  }
+  delete newCredentials.protocol_rules
+  return true
+}
 const cnQuotaForm = ref<CNQuotaForm>(readCNQuotaForm())
 const isDomesticOpenAICompatiblePlatform = (platform: string): boolean =>
-  platform === 'kimi' || platform === 'zhipu' || platform === 'deepseek'
+  platform === 'kimi' || platform === 'zhipu' || platform === 'deepseek' || platform === 'minimax'
+
+const isMultiProtocolFormPlatform = (platform: string): boolean =>
+  isDomesticOpenAICompatiblePlatform(platform) ||
+  platform === 'opencode_go' ||
+  platform === 'command_code' ||
+  platform === 'cline'
 const editApiKey = ref('')
 const ollamaCloudSession = ref('')
 const removeOllamaCloudSession = ref(false)
@@ -3567,19 +3734,93 @@ const tempUnschedPresets = computed(() => [
 const defaultDomesticBaseURL = (platform: string, mode: 'payg' | 'coding') => {
   if (platform === 'kimi') return mode === 'coding' ? 'https://api.kimi.com/coding/v1' : 'https://api.moonshot.cn'
   if (platform === 'zhipu') return mode === 'coding' ? 'https://open.bigmodel.cn/api/coding/paas/v4' : 'https://open.bigmodel.cn/api/paas'
+  if (platform === 'minimax') return 'https://api.minimaxi.com/v1'
   return 'https://api.deepseek.com'
+}
+
+const defaultOpenCodeBaseURL = (mode: 'go' | 'zen') =>
+  mode === 'zen' ? 'https://opencode.ai/zen/v1' : 'https://opencode.ai/zen/go/v1'
+
+const defaultOpenCodeAnthropicBaseURL = (mode: 'go' | 'zen') =>
+  mode === 'zen' ? 'https://opencode.ai/zen' : 'https://opencode.ai/zen/go'
+
+const defaultProtocolBaseURLPlaceholder = (protocol: 'chat_completions' | 'anthropic' | 'responses'): string => {
+  const platform = props.account?.platform ?? ''
+  const mode = platform === 'opencode_go' ? openCodeAccountMode.value : cnQuotaForm.value.accountMode
+  const fromCatalog = getPlatformModeBaseURLs(platform, mode)[protocol]
+  if (fromCatalog) return fromCatalog
+  return defaultBaseUrl.value
+}
+
+const isOfficialMultiProtocolBaseURL = (platform: string, mode: 'payg' | 'coding' | 'go' | 'zen', raw: string): boolean => {
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  if (!trimmed) return true
+  const modeDefaults = getPlatformModeBaseURLs(platform, mode)
+  const known = new Set<string>([
+    ...(modeDefaults.chat_completions ? [modeDefaults.chat_completions.replace(/\/+$/, '')] : []),
+    ...(modeDefaults.anthropic ? [modeDefaults.anthropic.replace(/\/+$/, '')] : []),
+    ...(modeDefaults.responses ? [modeDefaults.responses.replace(/\/+$/, '')] : []),
+  ])
+  if (known.has(trimmed)) return true
+  if (platform === 'kimi') {
+    return isKimiPaygOfficialBaseURL(trimmed) || isKimiCodingOfficialBaseURL(trimmed)
+  }
+  return false
+}
+
+const buildEditMultiProtocolBaseURLs = (
+  platform: string,
+  mode: 'payg' | 'coding' | 'go' | 'zen',
+  genericBaseURL: string
+): Record<string, string> | undefined => {
+  const out: Record<string, string> = {}
+  const useOfficialDefaults = isOfficialMultiProtocolBaseURL(platform, mode, genericBaseURL)
+  const defaults = getPlatformModeBaseURLs(platform, mode)
+  const chat = apiBaseUrls.chat_completions.trim()
+  const anthropic = apiBaseUrls.anthropic.trim()
+  const responses = apiBaseUrls.responses.trim()
+
+  if (chat) out.chat_completions = chat
+  else if (useOfficialDefaults && defaults.chat_completions) out.chat_completions = defaults.chat_completions
+
+  if (platform !== 'cline') {
+    if (anthropic) out.anthropic = anthropic
+    else if (useOfficialDefaults && defaults.anthropic) out.anthropic = defaults.anthropic
+    if (responses) out.responses = responses
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+const updateEditOpenCodeMode = (mode: 'go' | 'zen') => {
+  const prev: 'go' | 'zen' = mode === 'zen' ? 'go' : 'zen'
+  const oldChat = defaultOpenCodeBaseURL(prev)
+  const nextChat = defaultOpenCodeBaseURL(mode)
+  const oldAnthropic = defaultOpenCodeAnthropicBaseURL(prev)
+  const nextAnthropic = defaultOpenCodeAnthropicBaseURL(mode)
+  const replace = (current: string, oldDefault: string, nextDefault: string) => {
+    const trimmed = current.trim()
+    if (!trimmed) return current
+    return trimmed === oldDefault ? nextDefault : current
+  }
+  editBaseUrl.value = replace(editBaseUrl.value, oldChat, nextChat) || nextChat
+  apiBaseUrls.chat_completions = replace(apiBaseUrls.chat_completions, oldChat, nextChat)
+  apiBaseUrls.anthropic = replace(apiBaseUrls.anthropic, oldAnthropic, nextAnthropic)
+  apiBaseUrls.responses = replace(apiBaseUrls.responses, oldChat, nextChat)
 }
 
 const updateEditCNQuotaMode = (mode: 'payg' | 'coding') => {
   if (!props.account || props.account.platform === 'deepseek') return
   const platform = props.account.platform
   const previous: 'payg' | 'coding' = mode === 'coding' ? 'payg' : 'coding'
+  const oldDefaults = getPlatformModeBaseURLs(platform, previous)
+  const nextDefaults = getPlatformModeBaseURLs(platform, mode)
   const oldDefault = defaultDomesticBaseURL(platform, previous)
   const nextDefault = defaultDomesticBaseURL(platform, mode)
-  const shouldReplace = (current: string, replaceEmpty = true): boolean => {
+  const shouldReplace = (current: string, oldProtoDefault?: string): boolean => {
     const trimmed = current.trim()
-    if (!trimmed) return replaceEmpty
-    if (trimmed === oldDefault) return true
+    if (!trimmed) return false
+    if (trimmed === oldDefault || (oldProtoDefault && trimmed === oldProtoDefault)) return true
     if (platform === 'kimi') {
       return mode === 'coding'
         ? isKimiPaygOfficialBaseURL(trimmed)
@@ -3587,10 +3828,18 @@ const updateEditCNQuotaMode = (mode: 'payg' | 'coding') => {
     }
     return false
   }
-  if (shouldReplace(editBaseUrl.value)) editBaseUrl.value = nextDefault
-  if (shouldReplace(apiBaseUrls.chat_completions)) apiBaseUrls.chat_completions = nextDefault
-  if (shouldReplace(apiBaseUrls.anthropic)) apiBaseUrls.anthropic = nextDefault
-  if (shouldReplace(apiBaseUrls.responses, false)) apiBaseUrls.responses = nextDefault
+  if (!editBaseUrl.value.trim() || shouldReplace(editBaseUrl.value, oldDefaults.chat_completions)) {
+    editBaseUrl.value = nextDefault
+  }
+  if (shouldReplace(apiBaseUrls.chat_completions, oldDefaults.chat_completions)) {
+    apiBaseUrls.chat_completions = nextDefaults.chat_completions || nextDefault
+  }
+  if (shouldReplace(apiBaseUrls.anthropic, oldDefaults.anthropic)) {
+    apiBaseUrls.anthropic = nextDefaults.anthropic || nextDefault
+  }
+  if (shouldReplace(apiBaseUrls.responses, oldDefaults.responses)) {
+    apiBaseUrls.responses = nextDefaults.responses || nextDefault
+  }
 }
 
 // Computed: default base URL based on platform
@@ -3600,6 +3849,10 @@ const defaultBaseUrl = computed(() => {
   if (props.account?.platform === 'grok') return 'https://api.x.ai/v1'
   if (props.account?.platform === 'seedace') return 'https://ai.silkroadai.io/v1'
   if (props.account?.platform === 'ollama') return 'https://ollama.com'
+  if (props.account?.platform === 'command_code') return 'https://api.commandcode.ai/provider/v1'
+  if (props.account?.platform === 'cline') return 'https://api.cline.bot/api/v1'
+  if (props.account?.platform === 'typesafe') return 'https://api.typesafe.ai'
+  if (props.account?.platform === 'opencode_go') return defaultOpenCodeBaseURL(openCodeAccountMode.value)
   if (props.account && isDomesticOpenAICompatiblePlatform(props.account.platform)) {
     return defaultDomesticBaseURL(props.account.platform, cnQuotaForm.value.accountMode)
   }
@@ -3609,6 +3862,16 @@ const defaultBaseUrl = computed(() => {
 const showOllamaCloudSession = computed(() => !!props.account && canConfigureOllamaCloudSession(
   props.account.platform, props.account.type, editBaseUrl.value.trim() || defaultBaseUrl.value
 ))
+const editGeminiExplicitCacheUpstream = ref(false)
+const editGeminiExplicitCacheMaxTTLSeconds = ref('')
+const editGeminiExplicitCacheInvalidMaxTtl = computed(() =>
+  editGeminiExplicitCacheUpstream.value &&
+  !parseGeminiExplicitCacheMaxTTLSeconds(editGeminiExplicitCacheMaxTTLSeconds.value).ok
+)
+const showGeminiExplicitCacheUpstream = computed(() =>
+  !!props.account &&
+  canConfigureGeminiExplicitCacheUpstream(props.account.platform, props.account.type, editBaseUrl.value)
+)
 
 const resetOllamaCloudSession = () => {
   ollamaCloudSession.value = ''
@@ -4005,24 +4268,58 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   // Initialize API Key fields for apikey type
   if (newAccount.type === 'apikey' && newAccount.credentials) {
     const credentials = newAccount.credentials as Record<string, unknown>
+    openCodeAccountMode.value =
+      newAccount.platform === 'opencode_go' && String(credentials.account_mode || '').trim() === 'zen'
+        ? 'zen'
+        : 'go'
     const platformDefaultUrl =
       isDomesticOpenAICompatiblePlatform(newAccount.platform)
         ? defaultDomesticBaseURL(newAccount.platform, readCNQuotaForm(credentials).accountMode)
-        : newAccount.platform === 'openai'
-          ? 'https://api.openai.com'
-          : newAccount.platform === 'gemini'
-            ? 'https://generativelanguage.googleapis.com'
-            : newAccount.platform === 'seedace'
-              ? 'https://ai.silkroadai.io/v1'
-              : newAccount.platform === 'ollama'
-                ? 'https://ollama.com'
-                : 'https://api.anthropic.com'
+        : newAccount.platform === 'opencode_go'
+          ? defaultOpenCodeBaseURL(openCodeAccountMode.value)
+          : newAccount.platform === 'command_code'
+            ? 'https://api.commandcode.ai/provider/v1'
+            : newAccount.platform === 'cline'
+              ? 'https://api.cline.bot/api/v1'
+              : newAccount.platform === 'typesafe'
+                ? 'https://api.typesafe.ai'
+                : newAccount.platform === 'openai'
+                  ? 'https://api.openai.com'
+                  : newAccount.platform === 'gemini'
+                    ? 'https://generativelanguage.googleapis.com'
+                    : newAccount.platform === 'seedace'
+                      ? 'https://ai.silkroadai.io/v1'
+                      : newAccount.platform === 'ollama'
+                        ? 'https://ollama.com'
+                        : 'https://api.anthropic.com'
     editBaseUrl.value = (credentials.base_url as string) || platformDefaultUrl
-    apiProtocol.value = (credentials.api_protocol as typeof apiProtocol.value) || 'adaptive'
+    if (newAccount.platform === 'gemini') {
+      const explicitCache = readGeminiExplicitCacheSettings(credentials)
+      editGeminiExplicitCacheUpstream.value = explicitCache.enabled
+      editGeminiExplicitCacheMaxTTLSeconds.value = explicitCache.maxTtlSeconds
+    } else {
+      editGeminiExplicitCacheUpstream.value = false
+      editGeminiExplicitCacheMaxTTLSeconds.value = ''
+    }
+    apiProtocol.value = (credentials.api_protocol as typeof apiProtocol.value) || (newAccount.platform === 'cline' ? 'chat_completions' : 'adaptive')
     const configuredBaseURLs = (credentials.api_base_urls as Record<string, unknown>) || {}
-    apiBaseUrls.chat_completions = String(configuredBaseURLs.chat_completions || editBaseUrl.value)
-    apiBaseUrls.anthropic = String(configuredBaseURLs.anthropic || editBaseUrl.value)
-    apiBaseUrls.responses = String(configuredBaseURLs.responses || '')
+    // Only hydrate explicit protocol overrides; never fabricate official URLs
+    // into inputs that would silently shadow a custom generic base_url on save.
+    apiBaseUrls.chat_completions = typeof configuredBaseURLs.chat_completions === 'string'
+      ? configuredBaseURLs.chat_completions
+      : ''
+    apiBaseUrls.anthropic = newAccount.platform === 'cline'
+      ? ''
+      : (typeof configuredBaseURLs.anthropic === 'string' ? configuredBaseURLs.anthropic : '')
+    apiBaseUrls.responses = newAccount.platform === 'cline'
+      ? ''
+      : (typeof configuredBaseURLs.responses === 'string' ? configuredBaseURLs.responses : '')
+    const hydratedRules = readProtocolRulesFromCredentials(credentials)
+    hasCustomProtocolRules.value = hydratedRules.hasCustom
+    protocolRules.value = hydratedRules.rules
+    protocolRulesMalformed.value = hydratedRules.malformed
+    rawMalformedProtocolRules.value = hydratedRules.rawMalformedValue
+    protocolRulesResetToDefault.value = false
     cnQuotaForm.value = readCNQuotaForm(credentials)
 
     // Load model mappings and detect mode
@@ -4736,6 +5033,19 @@ function applyGrokMediaMode(account: Account, mode: GrokMediaEligibilityMode) {
   else account.extra.grok_media_eligible = mode === 'enabled'
 }
 
+const SERVER_MANAGED_EXTRA_KEYS = ['opencode_go_usage_auto_refresh', 'opencode_go_usage_snapshot'] as const
+
+const stripServerManagedExtraKeys = (payload: Record<string, unknown>): Record<string, unknown> => {
+  if (!payload.extra || typeof payload.extra !== 'object' || Array.isArray(payload.extra)) {
+    return payload
+  }
+  const cleanExtra: Record<string, unknown> = { ...(payload.extra as Record<string, unknown>) }
+  for (const key of SERVER_MANAGED_EXTRA_KEYS) {
+    delete cleanExtra[key]
+  }
+  return { ...payload, extra: cleanExtra }
+}
+
 const submitUpdateAccount = async (accountID: number, updatePayload: Record<string, unknown>) => {
   const version = grokMediaVersion
   const desiredMediaMode = grokMediaMode.value
@@ -4743,7 +5053,8 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
   const originalAccountName = props.account?.name ?? ''
   submitting.value = true
   try {
-    const updatedAccount = await adminAPI.accounts.update(accountID, withAntigravityConfirmFlag(updatePayload))
+    const sanitizedPayload = stripServerManagedExtraKeys(updatePayload)
+    const updatedAccount = await adminAPI.accounts.update(accountID, withAntigravityConfirmFlag(sanitizedPayload))
     if (!currentGrokMediaView(accountID, version)) {
       // The user switched accounts during the primary save, so the old account's media PUT is skipped.
       // Report that once, naming the original account, instead of silently dropping the requested change.
@@ -4897,15 +5208,50 @@ const handleSubmit = async () => {
         ollamaCloudSession.value,
         removeOllamaCloudSession.value && props.account.credentials_status?.has_session_cookie === true
       )
-      if (isDomesticOpenAICompatiblePlatform(props.account.platform)) {
-        newCredentials.api_protocol = apiProtocol.value
-        const baseURLs: Record<string, string> = {
-          chat_completions: apiBaseUrls.chat_completions.trim() || newBaseUrl,
-          anthropic: apiBaseUrls.anthropic.trim() || newBaseUrl,
+      if (props.account.platform === 'gemini') {
+        if (
+          !applyGeminiExplicitCacheSettings(
+            newCredentials,
+            showGeminiExplicitCacheUpstream.value,
+            editGeminiExplicitCacheUpstream.value,
+            editGeminiExplicitCacheMaxTTLSeconds.value
+          )
+        ) {
+          appStore.showError(t('admin.accounts.gemini.explicitCache.maxTtlInvalid'))
+          return
         }
-        if (apiBaseUrls.responses.trim()) baseURLs.responses = apiBaseUrls.responses.trim()
-        newCredentials.api_base_urls = baseURLs
+      }
+      if (isDomesticOpenAICompatiblePlatform(props.account.platform)) {
+        if (apiProtocol.value === 'responses' && props.account.platform === 'deepseek' && !apiBaseUrls.responses.trim()) {
+          appStore.showError(t('admin.accounts.deepseekResponsesEndpointRequired'))
+          return
+        }
+        newCredentials.api_protocol = apiProtocol.value
+        const baseURLs = buildEditMultiProtocolBaseURLs(props.account.platform, cnQuotaForm.value.accountMode, newBaseUrl)
+        if (baseURLs) newCredentials.api_base_urls = baseURLs
+        else delete newCredentials.api_base_urls
         applyCNQuotaForm(newCredentials, props.account.platform, cnQuotaForm.value)
+      } else if (props.account.platform === 'opencode_go') {
+        const mode = openCodeAccountMode.value
+        newCredentials.account_mode = mode
+        newCredentials.api_protocol = apiProtocol.value
+        const baseURLs = buildEditMultiProtocolBaseURLs('opencode_go', mode, newBaseUrl)
+        if (baseURLs) newCredentials.api_base_urls = baseURLs
+        else delete newCredentials.api_base_urls
+        if (!applyProtocolRulesOnEdit(newCredentials)) return
+      } else if (props.account.platform === 'command_code') {
+        newCredentials.account_mode = 'payg'
+        newCredentials.api_protocol = apiProtocol.value
+        const baseURLs = buildEditMultiProtocolBaseURLs('command_code', 'payg', newBaseUrl)
+        if (baseURLs) newCredentials.api_base_urls = baseURLs
+        else delete newCredentials.api_base_urls
+        if (!applyProtocolRulesOnEdit(newCredentials)) return
+      } else if (props.account.platform === 'cline') {
+        newCredentials.account_mode = 'payg'
+        newCredentials.api_protocol = 'chat_completions'
+        const baseURLs = buildEditMultiProtocolBaseURLs('cline', 'payg', newBaseUrl)
+        if (baseURLs) newCredentials.api_base_urls = baseURLs
+        else delete newCredentials.api_base_urls
       }
 
       // Handle API key

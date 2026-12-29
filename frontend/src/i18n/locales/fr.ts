@@ -876,6 +876,7 @@ export default {
     "stream": "Flux",
     "sync": "Synchronisation",
     "cyberBlocked": "Bloqué par cyber",
+    "live": "Live",
     "nativeCompactionV2": "Compaction",
     "compactionFilter": "Type de requête",
     "allCompactionTypes": "Toutes les requêtes",
@@ -960,7 +961,9 @@ export default {
       "antigravity": "Antigravity",
       "kimi": "Kimi",
       "zhipu": "Zhipu",
-      "deepseek": "DeepSeek"
+      "deepseek": "DeepSeek",
+      "minimax": "MiniMax",
+      "opencode_go": "OpenCode"
     },
     "quotaState": {
       "fresh": "Quota à jour",
@@ -1484,6 +1487,20 @@ export default {
         "compactHomeEnabled": "Activer la page d'accueil compacte",
         "compactHomeEnabledHint": "Lorsque cette option est activée et que le contenu d'accueil est vide, affiche une page minimaliste avec l'identité du site, la documentation, le thème et le lien de connexion/tableau de bord."
       },
+      "payment": {
+        "quickAmountsTitle": "Montants de recharge rapides",
+        "quickAmountsDesc": "Configurez les boutons de montant prédéfinis et la saisie d'un montant personnalisé pour la recharge du solde.",
+        "quickAmountsList": "Montants rapides",
+        "quickAmountsEmpty": "Aucun montant rapide configuré.",
+        "quickAmountPlaceholder": "Saisir un montant (ex. 100)",
+        "addQuickAmount": "Ajouter",
+        "resetQuickAmounts": "Réinitialiser",
+        "quickAmountInvalid": "Le montant rapide doit être un nombre positif avec au plus 2 décimales.",
+        "quickAmountTooMany": "Au maximum {max} montants rapides sont autorisés.",
+        "quickAmountRequiredWhenCustomDisabled": "Au moins un montant rapide est requis lorsque les montants personnalisés sont désactivés.",
+        "customAmountEnabled": "Autoriser le montant personnalisé",
+        "customAmountEnabledHint": "Si activé, les utilisateurs peuvent saisir tout montant valide. Si désactivé, seuls les montants rapides configurés peuvent être sélectionnés."
+      },
       "customMenu": {
         "hideOpenButton": "Masquer le bouton « Ouvrir dans un nouvel onglet »",
         "hideOpenButtonHint": "Masque le bouton flottant de lien externe en mode iframe."
@@ -1645,7 +1662,52 @@ export default {
         "freeTier": "Palier gratuit R2 : 10 Go de stockage + 1 M de requêtes de classe A + 10 M de requêtes de classe B par mois — largement suffisant pour les sauvegardes de base de données."
       }
     },
+    "groups": {
+      "platforms": {
+        "minimax": "MiniMax",
+        "command_code": "Command Code",
+        "cline": "Cline",
+        "typesafe": "TypeSafe / Jev",
+        "opencode_go": "OpenCode"
+      },
+      "audioPricing": {
+        "title": "Tarification audio Grok Voice",
+        "description": "Configurez les prix de base facultatifs pour les points de terminaison Grok Voice. Laissez vide pour utiliser les valeurs par défaut ; saisissez 0 pour la gratuité.",
+        "realtimeLabel": "Realtime ($/min)",
+        "ttsLabel": "TTS ($/1 M car.)",
+        "sttLabel": "STT ($/heure)",
+        "hint": "Valeurs par défaut : Realtime $0.05/min, TTS $15/1 M car., STT $0.10/heure. Vide envoie null (défaut) ; 0 envoie 0 (gratuit).",
+        "invalid": "Les prix audio doivent être vides ou un nombre décimal positif ou nul avec jusqu'à 12 chiffres entiers et 8 décimales."
+      },
+      "openaiLive": {
+        "title": "ChatGPT Live",
+        "allow": "Autoriser les sessions Live",
+        "enabled": "Activé pour ce groupe OpenAI",
+        "disabled": "Désactivé (par défaut)",
+        "hint": "Nécessite un environnement serveur compatible avec l'attestation Live. L'activation vérifie d'abord la capacité du serveur.",
+        "warningTitle": "Attestation Live serveur indisponible",
+        "unsupportedMessage": "Cet environnement serveur ne prend pas en charge l'attestation ChatGPT Live. Les sessions Live échoueront tant que le serveur n'est pas compatible. Activer quand même ?",
+        "unsupportedReason": "Cet environnement serveur ne prend pas en charge l'attestation ChatGPT Live : {reason}. Les sessions Live échoueront tant que le serveur n'est pas compatible. Activer quand même ?",
+        "checkFailedMessage": "Impossible de vérifier la capacité d'attestation Live du serveur. Activer cet interrupteur quand même ?",
+        "checkFailedReason": "Impossible de vérifier la capacité d'attestation Live du serveur : {reason}. Activer cet interrupteur quand même ?",
+        "confirmEnable": "Activer quand même"
+      }
+    },
     "accounts": {
+      "vertexGeminiLabel": "Agent Platform (Vertex)",
+      "gemini": {
+        "explicitCache": {
+          "upstreamLabel": "L'amont prend en charge la mise en cache explicite du contexte",
+          "upstreamHint": "Activez uniquement si cet amont personnalisé implémente /v1beta/cachedContents et associe les caches au compte créateur.",
+          "maxTtlLabel": "TTL maximale de l'amont (secondes)",
+          "maxTtlPlaceholder": "Laisser vide pour la valeur par défaut globale",
+          "maxTtlHint": "Plafond facultatif en secondes pour la TTL du cache explicite sur ce compte amont. Vide utilise la valeur globale par défaut du serveur.",
+          "maxTtlInvalid": "La TTL maximale de l'amont doit être vide ou un entier positif compris entre 1 et 9223372036 secondes."
+        },
+        "quotaPolicy": {
+          "thirdPartyApiKey": "Clé API tierce"
+        }
+      },
       "ollamaCloud": {
         "sessionLabel": "Cookie de session Ollama Cloud (facultatif)",
         "sessionHint": "Sert à consulter les données officielles d’utilisation d’Ollama Cloud. Les requêtes adressées aux modèles utilisent toujours la clé API.",
@@ -1657,6 +1719,85 @@ export default {
         "sevenDay": "7 jours",
         "resetsAt": "Réinitialisation : {time}",
         "localCounts": "Requêtes : {requests} · Jetons : {tokens}"
+      },
+      "opencodeGo": {
+        "title": "Utilisation OpenCode Go",
+        "accountMode": "Mode du compte",
+        "modeGo": "Abonnement Go",
+        "modeZen": "Zen (paiement à l'usage)",
+        "modeGoHint": "Points de terminaison officiels Go : https://opencode.ai/zen/go/v1 (Chat/Responses) et https://opencode.ai/zen/go (Anthropic). Inclut les fenêtres 5h/7d/1m.",
+        "modeZenHint": "Points de terminaison officiels Zen : https://opencode.ai/zen/v1 (Chat/Responses) et https://opencode.ai/zen (Anthropic). Aucune fenêtre d'abonnement Go.",
+        "refresh": "Actualiser",
+        "refreshing": "Actualisation…",
+        "query": "Consulter",
+        "autoRefresh": "Actualisation auto",
+        "noData": "Aucune donnée d'utilisation",
+        "resetsAt": "Réinitialisation : {time}",
+        "forbidden": "403 Interdit",
+        "forbiddenHint": "Le fournisseur a renvoyé 403 lors de la consultation Go ; les dernières fenêtres connues sont conservées.",
+        "unauthorized": "Non autorisé",
+        "failed": "Échec de l'actualisation",
+        "rateLimited": "L'actualisation manuelle est limitée à une fois toutes les 30 secondes.",
+        "rateLimitedWithSeconds": "Actualisation manuelle limitée ; réessayez dans {seconds} s.",
+        "queryFailed": "Échec du chargement de l'utilisation OpenCode Go",
+        "refreshFailed": "Échec de l'actualisation de l'utilisation OpenCode Go",
+        "toggleFailed": "Échec de la mise à jour de l'actualisation auto OpenCode Go",
+        "settingsTitle": "Actualisation de l'utilisation OpenCode Go",
+        "settingsDescription": "Configurez l'actualisation en arrière-plan pilotée par l'activité pour les comptes avec l'actualisation auto OpenCode Go activée.",
+        "settingsEnabled": "Activer l'actualisation en arrière-plan",
+        "settingsEnabledHint": "Actualise uniquement les groupes ayant reçu du trafic modèle depuis le dernier relevé.",
+        "debounceMinutes": "Période de calme (minutes de debounce)",
+        "debounceMinutesHint": "Entier 1–60, doit être strictement inférieur à l'intervalle d'attente maximal.",
+        "intervalMinutes": "Intervalle d'attente maximal (minutes)",
+        "intervalMinutesHint": "Entier 5–1440. Force une actualisation après cette durée si le trafic continue.",
+        "intervalInvalid": "L'intervalle d'attente maximal doit être un entier compris entre 5 et 1440 minutes.",
+        "debounceInvalid": "La période de calme doit être un entier compris entre 1 et 60 minutes.",
+        "debounceMustBeLess": "La période de calme doit être strictement inférieure à l'intervalle d'attente maximal.",
+        "settingsSaved": "Paramètres d'actualisation OpenCode Go enregistrés",
+        "settingsLoadFailed": "Échec du chargement des paramètres d'actualisation OpenCode Go",
+        "settingsSaveFailed": "Échec de l'enregistrement des paramètres d'actualisation OpenCode Go",
+        "settingsOpenButton": "Configurer l'actualisation"
+      },
+      "deepseekResponsesEndpointRequired": "Le mode Responses fixe sur DeepSeek requiert une URL de base de point de terminaison Responses explicite.",
+      "protocolRules": {
+        "title": "Règles de routage de protocole par modèle",
+        "defaultHint": "Utilisation des règles intégrées du profil fournisseur. Personnalisez uniquement si nécessaire.",
+        "customHint": "Les règles personnalisées sont évaluées de haut en bas ; le premier motif correspondant s'applique.",
+        "customize": "Personnaliser les règles",
+        "add": "Ajouter une règle",
+        "restoreDefaults": "Rétablir les défauts",
+        "noDefaultRules": "Aucune règle de protocole intégrée pour ce mode.",
+        "emptyCustom": "Aucune règle personnalisée. Les modèles non appariés basculent vers Chat Completions.",
+        "patternPlaceholder": "Motif de modèle (ex. claude-* ou gpt-*)",
+        "moveUp": "Monter",
+        "moveDown": "Descendre",
+        "additionalProtocols": "Accepte aussi",
+        "malformedWarning": "Les données protocol_rules existantes sont invalides et seront conservées telles quelles sauf si vous personnalisez les règles ou restaurez les valeurs par défaut.",
+        "errors": {
+          "tooManyRules": "64 règles de protocole maximum sont prises en charge.",
+          "patternRequired": "Un motif est requis.",
+          "patternTooLong": "Le motif doit contenir au maximum 128 caractères.",
+          "patternWhitespace": "Le motif ne doit pas contenir d'espaces ni de tabulations.",
+          "patternInvalidWildcard": "Le motif peut utiliser au maximum un astérisque * en fin de chaîne.",
+          "protocolInvalid": "Le protocole doit être chat_completions, anthropic ou responses."
+        }
+      },
+      "multiProtocol": {
+        "protocolMode": "Mode de protocole",
+        "adaptive": "Adaptatif (recommandé)",
+        "routingHint": "Le mode adaptatif dirige les requêtes vers le point de terminaison natif approprié selon le profil du fournisseur."
+      },
+      "minimax": {
+        "baseUrlHint": "Points de terminaison officiels MiniMax : https://api.minimaxi.com/v1 (Chat/Responses) et https://api.minimaxi.com/anthropic (Anthropic)."
+      },
+      "commandCode": {
+        "baseUrlHint": "Points de terminaison officiels Command Code : https://api.commandcode.ai/provider/v1 (Chat/Responses) et https://api.commandcode.ai/provider (Anthropic)."
+      },
+      "cline": {
+        "baseUrlHint": "Point de terminaison officiel Cline : https://api.cline.bot/api/v1 (Chat Completions uniquement)."
+      },
+      "typesafe": {
+        "baseUrlHint": "Point de terminaison officiel TypeSafe / Jev System One : https://api.typesafe.ai (modèle par défaut : jev-latest)."
       },
       "cnProtocolHint": "Le mode Anthropic fixe utilise le point de terminaison Messages. Kimi et DeepSeek utilisent Responses en natif lorsqu’un point de terminaison Responses est configuré en mode Responses ou adaptatif. Les anciens comptes Kimi sans point de terminaison Responses et les comptes Zhipu continuent de relayer Responses via le point de terminaison Chat.",
       "cnResponsesBaseUrlPlaceholder": "URL de base du point de terminaison Responses (natif Kimi / DeepSeek)",
@@ -1877,6 +2018,7 @@ export default {
     "rechargeRatePreview": "Taux actuel: 1 {currency} = {usd} USD",
     "subscriptionCnyConversion": "Conversion CNY (1 CNY = {rate} USD)",
     "allDisabled": "La recharge et l'abonnement sont actuellement désactivés",
+    "noAvailableQuickAmounts": "Aucun montant rapide n'est disponible pour le mode de paiement sélectionné.",
     "customAmountPlaceholder": "Saisir un montant personnalisé",
     "customAmountMinPlaceholder": "Saisir un montant (min {min})",
     "customAmountRangePlaceholder": "Saisir un montant ({min} - {max})",
@@ -1916,6 +2058,7 @@ export default {
       "PAYMENT_DISABLED": "Le système de paiement est désactivé.",
       "USER_INACTIVE": "Votre compte est désactivé.",
       "BALANCE_PAYMENT_DISABLED": "La recharge d'équilibre a été désactivée.",
+      "CUSTOM_AMOUNT_DISABLED": "Le montant de recharge personnalisé est désactivé. Veuillez sélectionner un montant rapide configuré.",
       "INVALID_AMOUNT": "Montant non valide.",
       "INVALID_INPUT": "Demande non valable.",
       "PLAN_NOT_AVAILABLE": "Plan non trouvé ou plus disponible.",
@@ -2247,4 +2390,68 @@ export default {
     "quotaEndsIn": "Le quota se termine en {time}",
     "windowNotActive": "En attente de la première utilisation",
     "usageOf": "{used} de {limit}"
-  },}
+  },
+  "mcp": {
+    "title": "Connexion MCP",
+    "description": "Connectez un assistant IA avec OAuth et gérez son accès à votre compte.",
+    "connectionTitle": "Connecter votre assistant IA",
+    "connectionDescription": "Utilisez un client compatible MCP distant via Streamable HTTP et authentification OAuth.",
+    "endpoint": "URL du serveur",
+    "copyEndpoint": "Copier l’URL",
+    "connectionLoading": "Chargement de l’URL du serveur…",
+    "connectionLoadFailed": "Impossible de charger l’URL du serveur MCP. Veuillez réessayer.",
+    "connectStep1": "Ajoutez un serveur MCP distant dans votre client IA et saisissez cette URL de serveur.",
+    "connectStep2": "Choisissez Connecter ou Se connecter. Votre client ouvre cette plateforme dans votre navigateur.",
+    "connectStep3": "Connectez-vous, vérifiez l’application et l’adresse de retour, puis choisissez ses permissions et approuvez l’accès.",
+    "capabilities": "L’accès personnel permet à une application de consulter votre solde, votre consommation et vos abonnements, et de gérer vos clés API. L’accès plateforme permet aussi de gérer les utilisateurs, les groupes et les comptes upstream. Les outils disponibles suivent les permissions approuvées.",
+    "grantsTitle": "Applications autorisées",
+    "grantsDescription": "Consultez les applications connectées. La révocation déconnecte l’application ; reconnectez-vous depuis son client pour l’autoriser à nouveau.",
+    "grantId": "ID d’autorisation : {id}",
+    "scope": "Portée d’accès",
+    "userScope": "Compte personnel",
+    "adminScope": "Gestion de la plateforme",
+    "userScopeHint": "Accès uniquement à vos propres ressources, selon les permissions existantes de la plateforme.",
+    "adminScopeHint": "Accès aux outils de gestion tant que votre compte reste administrateur actif. L’approbation peut nécessiter une vérification en deux étapes.",
+    "adminWriteHint": "L’accès en écriture à la gestion de la plateforme exige toujours une vérification en deux étapes (TOTP), même si la confirmation globale est désactivée.",
+    "permissions": "Permissions",
+    "readOnly": "Lecture seule",
+    "readWrite": "Autoriser les modifications",
+    "readOnlyHint": "Expose uniquement les outils de consultation, pour analyser l’utilisation et vérifier l’état.",
+    "readWriteHint": "Autorise la création, la modification et la suppression de ressources dans cette portée, y compris les clés API et droits de facturation. N’approuvez que pour une application de confiance.",
+    "empty": "Aucune application autorisée pour le moment. Lancez une connexion depuis votre client IA avec l’URL ci-dessus.",
+    "loading": "Chargement des applications autorisées…",
+    "loadFailed": "Échec du chargement des applications autorisées. Veuillez réessayer.",
+    "revokeFailed": "Échec de la révocation de l’accès de l’application.",
+    "createdAt": "Autorisée le {date}",
+    "expiresAt": "Expire le : {date}",
+    "lastUsedAt": "Dernière utilisation : {date}",
+    "neverUsed": "Jamais utilisée",
+    "active": "Active",
+    "expired": "Expirée",
+    "invalidated": "Invalidée (permissions ou mot de passe modifié)",
+    "revoked": "Révoquée",
+    "revoke": "Révoquer l’accès",
+    "revokeTitle": "Révoquer l’accès de l’application",
+    "revokeConfirm": "« {name} » perdra l’accès à la plateforme. Pour la reconnecter, lancez une nouvelle connexion depuis cette application.",
+    "revokeSuccess": "Accès de l’application révoqué",
+    "consentTitle": "Autoriser une application MCP",
+    "consentDescription": "Choisissez ce à quoi cette application peut accéder en votre nom.",
+    "consentLoading": "Vérification de la demande d’autorisation…",
+    "consentLoadFailed": "Impossible de vérifier cette demande d’autorisation.",
+    "consentRetryHint": "Retournez dans votre client IA et relancez une connexion.",
+    "backToConnections": "Gérer les connexions MCP",
+    "applicationName": "Nom de l’application (fourni par le client)",
+    "clientId": "ID client",
+    "returnAddress": "Adresse de retour",
+    "requestedAccess": "Accès demandé",
+    "requestedAccessDescription": "Accès MCP à cette plateforme, limité à la portée et aux permissions sélectionnées ci-dessous.",
+    "untrustedApplicationHint": "Les noms d’application sont fournis par les clients et ne sont pas vérifiés. Vérifiez l’adresse de retour et n’approuvez que si vous avez initié cette connexion.",
+    "signedInAs": "Connecté en tant que {email}",
+    "approve": "Approuver l’accès",
+    "deny": "Refuser",
+    "invalidRequest": "Cette demande d’autorisation est invalide ou incomplète. Aucun accès n’a été accordé.",
+    "invalidRedirect": "Le serveur a renvoyé une adresse de retour inattendue. Veuillez vous reconnecter depuis votre client.",
+    "consentSubmitFailed": "Impossible de finaliser l’autorisation. Veuillez réessayer.",
+    "sessionChanged": "Votre compte connecté a changé. Veuillez vérifier et confirmer à nouveau cette demande."
+  }
+}

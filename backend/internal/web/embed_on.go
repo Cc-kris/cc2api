@@ -374,6 +374,9 @@ func tryServeOverrideFile(c *gin.Context, overrideDir, cleanPath string) bool {
 func shouldBypassEmbeddedFrontend(path string) bool {
 	trimmed := strings.TrimSpace(path)
 	return strings.HasPrefix(trimmed, "/api/") ||
+		trimmed == "/.well-known/oauth-protected-resource" ||
+		trimmed == "/.well-known/oauth-protected-resource/api/v1/mcp" ||
+		trimmed == "/.well-known/oauth-authorization-server" ||
 		strings.HasPrefix(trimmed, "/v1/") ||
 		strings.HasPrefix(trimmed, "/v1beta/") ||
 		strings.HasPrefix(trimmed, "/backend-api/") ||
@@ -406,6 +409,8 @@ func isPublicFrontendRoute(path string) bool {
 		"/auth/wechat/callback",
 		"/auth/wechat/payment/callback",
 		"/auth/oidc/callback",
+		"/auth/dingtalk/callback",
+		"/auth/dingtalk/email-completion",
 		"/forgot-password",
 		"/reset-password",
 		"/key-usage",

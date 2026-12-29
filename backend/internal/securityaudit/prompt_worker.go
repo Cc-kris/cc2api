@@ -166,13 +166,23 @@ func (r *Runner) processSafely(ctx context.Context, workerID int, cfg ActiveConf
 func (r *Runner) processJob(ctx context.Context, workerID int, cfg ActiveConfig, job *Job) error {
 	baseFields := jobLogFields(job)
 	LogInfo(EventAuditStarted, mergeLogFields(baseFields, map[string]any{"worker_id": workerID, "attempts": job.Attempts, "status": "processing"}))
-	scanText, err := r.payload.Get(ctx, job.ID)
+	rawPayload, err := r.payload.Get(ctx, job.ID)
 	if err != nil {
 		return r.finishFailure(ctx, job, &GuardError{Code: "payload_missing", Retryable: false, Cause: err})
 	}
+	scanText, payloadSuppress := decodePromptAuditPayload(rawPayload)
+	if payloadSuppress || isExcerptSuppressedEndpoint(job.Snapshot.Endpoint) {
+		job.Snapshot.SuppressExcerpt = true
+	}
 	// The job row only carries redacted metadata; the full prompt for the audit
-	// event is reconstructed here from the transient scan payload.
-	job.Snapshot.FullPrompt = FullPromptFromScanText(scanText)
+	// event is reconstructed here from the transient scan payload unless the
+	// caller or endpoint suppresses persisted excerpts/prompts (e.g. Grok TTS).
+	if job.Snapshot.ShouldSuppressExcerpt() {
+		job.Snapshot.RedactedPreview = ""
+		job.Snapshot.FullPrompt = ""
+	} else {
+		job.Snapshot.FullPrompt = FullPromptFromScanText(scanText)
+	}
 	endpoints := cfg.EnabledEndpoints()
 	if len(endpoints) == 0 {
 		return r.finishFailure(ctx, job, &GuardError{Code: "no_enabled_endpoint", Retryable: true})
@@ -219,6 +229,12 @@ func (r *Runner) processJob(ctx context.Context, workerID int, cfg ActiveConfig,
 		"action": aggregated.Action, "chunk_total": aggregated.ChunkTotal,
 		"latency_ms": aggregated.LatencyMS, "guard_endpoint_id": aggregated.GuardEndpointID, "status": "completed",
 	}))
+	if job.Snapshot.ShouldSuppressExcerpt() {
+		job.Snapshot = job.Snapshot.Redacted()
+		if aggregated != nil {
+			aggregated.ScannerEvidence = map[string]string{}
+		}
+	}
 	event, err := r.repo.Complete(ctx, job, aggregated, cfg.StorePassEvents)
 	if err != nil {
 		return err

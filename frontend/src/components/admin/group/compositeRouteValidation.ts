@@ -1,15 +1,9 @@
+import { listPlatforms } from '@/constants/platformCatalog'
 import type { CompositeModelRouteInput, CompositeRouteEndpoint, CompositeRouteTargetPlatform } from '@/types'
 
-export const COMPOSITE_ROUTE_TARGET_PLATFORMS: CompositeRouteTargetPlatform[] = [
-  'anthropic',
-  'openai',
-  'gemini',
-  'antigravity',
-  'grok',
-  'kimi',
-  'zhipu',
-  'deepseek'
-]
+export const COMPOSITE_ROUTE_TARGET_PLATFORMS: CompositeRouteTargetPlatform[] = listPlatforms()
+  .filter((spec) => spec.group_platform && spec.gateway !== 'none')
+  .map((spec) => spec.id as CompositeRouteTargetPlatform)
 
 export const COMPOSITE_ROUTE_ENDPOINTS: CompositeRouteEndpoint[] = [
   'any',

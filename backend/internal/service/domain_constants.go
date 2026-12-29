@@ -51,9 +51,27 @@ const (
 	PlatformKimi        = domain.PlatformKimi
 	PlatformZhipu       = domain.PlatformZhipu
 	PlatformDeepSeek    = domain.PlatformDeepSeek
+	PlatformMiniMax     = domain.PlatformMiniMax
+	PlatformCommandCode = domain.PlatformCommandCode
+	PlatformCline       = domain.PlatformCline
+	PlatformTypeSafe    = domain.PlatformTypeSafe
+	PlatformOpenCodeGo  = domain.PlatformOpenCodeGo
 	// PlatformComposite 仅为目录/清单子系统保留的组合平台标识，不登记为具体平台。
 	PlatformComposite = domain.PlatformComposite
 )
+
+// OpenCode 官方默认端点常量。
+const (
+	DefaultOpenCodeGoBaseURL           = "https://opencode.ai/zen/go/v1"
+	DefaultOpenCodeGoAnthropicBaseURL  = "https://opencode.ai/zen/go"
+	DefaultOpenCodeZenBaseURL          = "https://opencode.ai/zen/v1"
+	DefaultOpenCodeZenAnthropicBaseURL = "https://opencode.ai/zen"
+)
+
+// IsOpenCodeGo 报告 platform 是否为 OpenCode 平台（Zen / Go）。
+func IsOpenCodeGo(platform string) bool {
+	return platform == PlatformOpenCodeGo
+}
 
 // AllowedQuotaPlatforms 是允许设置 user × platform quota 的平台列表（单一权威来源）。
 // 由平台清单（domain/platforms.go）中 QuotaPlatform=true 的条目派生，顺序即展示顺序；
@@ -593,6 +611,9 @@ const (
 
 	// Web Search Emulation
 	SettingKeyWebSearchEmulationConfig = "web_search_emulation_config" // JSON 配置
+
+	// SettingKeyOpenCodeGoUsageSettings stores the opt-in global runner switch, max-wait interval, and debounce.
+	SettingKeyOpenCodeGoUsageSettings = "opencode_go_usage_settings"
 )
 
 // SettingKeyDefaultPlatformQuotas —— 系统全局：每用户 × 平台日/周/月 USD 上限（JSON）。

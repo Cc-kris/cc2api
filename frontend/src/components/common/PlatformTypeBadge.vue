@@ -106,7 +106,7 @@ const typeLabel = computed(() => {
     case 'bedrock':
       return 'AWS'
     case 'service_account':
-      return 'Vertex'
+      return props.platform === 'gemini' ? 'Agent Platform (Vertex)' : 'Vertex'
     default:
       return props.type
   }

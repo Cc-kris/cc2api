@@ -71,6 +71,7 @@ type SalesPricingAmountSnapshot struct {
 	Output          string `json:"output"`
 	CacheCreation   string `json:"cache_creation"`
 	CacheRead       string `json:"cache_read"`
+	CacheStorage    string `json:"cache_storage,omitempty"`
 	ImageInput      string `json:"image_input,omitempty"`
 	ImageOutput     string `json:"image_output"`
 	OriginalTotal   string `json:"original_total"`
@@ -132,6 +133,98 @@ func ResolveUnifiedSalesPricing(ctx context.Context, resolver *ModelPricingResol
 	return resolveUnifiedSalesPricing(ctx, resolver, channels, groupID, PricingInput{Model: requestedModel})
 }
 
+type cnProviderClaudeExplicitPricingPolicy struct {
+	group *Group
+}
+
+type cnProviderClaudeExplicitOnlyKey struct{}
+
+var errCNProviderClaudeRequiresExplicitPricing = errors.New("cn provider claude model requires explicit pricing")
+
+func withCNProviderClaudeExplicitPricingOnly(ctx context.Context, group *Group) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, cnProviderClaudeExplicitOnlyKey{}, cnProviderClaudeExplicitPricingPolicy{group: group})
+}
+
+func cnProviderClaudeExplicitPricingOnly(ctx context.Context) (cnProviderClaudeExplicitPricingPolicy, bool) {
+	if ctx == nil {
+		return cnProviderClaudeExplicitPricingPolicy{}, false
+	}
+	policy, ok := ctx.Value(cnProviderClaudeExplicitOnlyKey{}).(cnProviderClaudeExplicitPricingPolicy)
+	return policy, ok
+}
+
+func isClaudeModelName(model string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "claude")
+}
+
+// cnProviderClaudeBlocksDefaultSalesPricing reports whether ctx restricts CN provider
+// Claude models to explicit channel/group pricing and the given model lacks such explicit pricing.
+func cnProviderClaudeBlocksDefaultSalesPricing(
+	ctx context.Context,
+	resolver *ModelPricingResolver,
+	channels *ChannelService,
+	groupID *int64,
+	model string,
+) bool {
+	policy, restricted := cnProviderClaudeExplicitPricingOnly(ctx)
+	if !restricted || !isClaudeModelName(model) {
+		return false
+	}
+	if groupHasExplicitModelPricing(policy.group, model) {
+		return false
+	}
+	if groupID == nil {
+		return true
+	}
+	if channels != nil && channels.GetChannelModelPricing(ctx, *groupID, model) != nil {
+		return false
+	}
+	if resolver != nil {
+		if resolver.channelService != nil && resolver.channelService.GetChannelModelPricing(ctx, *groupID, model) != nil {
+			return false
+		}
+		if resolver.groupRepo != nil {
+			if group, err := resolver.groupRepo.GetByIDLite(ctx, *groupID); err == nil && group != nil {
+				if groupHasExplicitModelPricing(group, model) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+type rejectBuiltinClaudeFallbackPricingKey struct{}
+
+// WithRejectBuiltinClaudeFallbackPricing marks a billing context (used for
+// OpenCode and CN providers) so Sales Pricing legacy snapshot, shadow, and V2
+// never fall back to built-in Claude system/LiteLLM/fallback pricing when the
+// model is a claude-* name without explicit channel or group custom pricing.
+func WithRejectBuiltinClaudeFallbackPricing(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, rejectBuiltinClaudeFallbackPricingKey{}, true)
+}
+
+func shouldRejectBuiltinClaudeFallbackPricing(ctx context.Context, model string) bool {
+	if ctx == nil {
+		return false
+	}
+	reject, _ := ctx.Value(rejectBuiltinClaudeFallbackPricingKey{}).(bool)
+	return reject && strings.Contains(strings.ToLower(strings.TrimSpace(model)), "claude")
+}
+
+func isExplicitCustomSalesPricing(resolved *ResolvedPricing) bool {
+	if resolved == nil {
+		return false
+	}
+	return resolved.ExplicitChannelPrice || resolved.ExplicitGroupPrice
+}
+
 func resolveUnifiedSalesPricing(ctx context.Context, resolver *ModelPricingResolver, channels *ChannelService, groupID *int64, input PricingInput) (*ResolvedPricing, error) {
 	if resolver == nil {
 		return nil, errors.New("model pricing resolver is required")
@@ -139,6 +232,9 @@ func resolveUnifiedSalesPricing(ctx context.Context, resolver *ModelPricingResol
 	model := strings.TrimSpace(input.Model)
 	if model == "" {
 		return nil, errors.New("requested model is required")
+	}
+	if cnProviderClaudeBlocksDefaultSalesPricing(ctx, resolver, channels, groupID, model) {
+		return nil, errCNProviderClaudeRequiresExplicitPricing
 	}
 	input.Model = model
 	resolved := resolver.Resolve(ctx, input)
@@ -152,6 +248,9 @@ func resolveUnifiedSalesPricing(ctx context.Context, resolver *ModelPricingResol
 	}
 	if resolved == nil {
 		return nil, errors.New("sales pricing is unavailable")
+	}
+	if shouldRejectBuiltinClaudeFallbackPricing(ctx, model) && !isExplicitCustomSalesPricing(resolved) {
+		return nil, ErrModelPricingUnavailable
 	}
 	resolver.ApplyGroupLongContextGate(ctx, groupID, resolved)
 	return resolved, nil
@@ -240,6 +339,9 @@ func ResolveV2SalesPricingContextAndCost(
 			input.ServiceTier = *log.ServiceTier
 		}
 	}
+	if input.RequestStartedAt.IsZero() && ctx != nil {
+		input.RequestStartedAt, _ = ctx.Value(channelPricingStartKey{}).(time.Time)
+	}
 	resolved, err := resolveUnifiedSalesPricing(ctx, resolver, channels, groupID, input)
 	if err != nil {
 		return nil, nil, err
@@ -306,10 +408,73 @@ func ApplyConfiguredSalesPricing(
 	if compositeUsage {
 		requestedModel = legacyContext.EffectiveModel
 	}
-	switch version {
-	case SalesPricingVersionShadow:
+	// 国产平台 Claude 未配置显式渠道/分组定价时，禁止 Shadow/V2 退回内置默认 Claude 价覆盖零成本
+	// （含 composite 组最终路由到国产平台 Claude 有效模型的情况）。
+	if legacyContext != nil && cnProviderClaudeBlocksDefaultSalesPricing(ctx, resolver, channels, groupID, legacyContext.EffectiveModel) {
+		if err := ApplySalesPricingContextToUsageLog(log, legacyContext, legacyCost); err != nil {
+			return legacyCost, err
+		}
+		return legacyCost, nil
+	}
+	cacheStorageCost := 0.0
+	if legacyCost != nil && legacyCost.CacheStorageCost > 0 {
+		cacheStorageCost = legacyCost.CacheStorageCost
+	}
+	storageOnly := cacheStorageCost > 0 && log != nil &&
+		log.InputTokens == 0 && log.OutputTokens == 0 &&
+		log.CacheCreationTokens == 0 && log.CacheReadTokens == 0 &&
+		log.ImageInputTokens == 0 && log.ImageOutputTokens == 0 &&
+		log.ImageCount == 0 && log.VideoCount == 0
+	resolveV2WithStorage := func() (*SalesPricingContext, *CostBreakdown, error) {
+		if storageOnly {
+			// 纯显式缓存存储续期不触发 V2 按次 / token 重算，沿用存储费口径并生成一致的 V2 上下文快照。
+			v2Ctx := &SalesPricingContext{
+				RequestedModel: requestedModel,
+				EffectiveModel: requestedModel,
+				Version:        SalesPricingVersionV2,
+				PricingSource:  "system",
+				Multiplier:     multiplier,
+			}
+			if legacyContext != nil {
+				v2Ctx.RequestedModel = legacyContext.RequestedModel
+				v2Ctx.EffectiveModel = legacyContext.EffectiveModel
+				v2Ctx.PricingSource = legacyContext.PricingSource
+				v2Ctx.Checksum = legacyContext.Checksum
+				v2Ctx.Prices = legacyContext.Prices
+				v2Ctx.RuleLayer = legacyContext.RuleLayer
+				v2Ctx.ServiceTier = legacyContext.ServiceTier
+				v2Ctx.TimeMultiplier = legacyContext.TimeMultiplier
+			}
+			v2Cost := &CostBreakdown{
+				CacheStorageCost: cacheStorageCost,
+				TotalCost:        cacheStorageCost,
+				ActualCost:       cacheStorageCost * multiplier.InexactFloat64(),
+			}
+			return v2Ctx, v2Cost, nil
+		}
 		v2Context, v2Cost, err := ResolveV2SalesPricingContextAndCost(ctx, resolver, channels, billingService, groupID, requestedModel, log, multiplier)
 		if err != nil {
+			return nil, nil, err
+		}
+		if cacheStorageCost > 0 && v2Cost != nil {
+			merged := *v2Cost
+			merged.CacheStorageCost = cacheStorageCost
+			merged.TotalCost += cacheStorageCost
+			merged.ActualCost += cacheStorageCost * multiplier.InexactFloat64()
+			v2Cost = &merged
+		}
+		return v2Context, v2Cost, nil
+	}
+	switch version {
+	case SalesPricingVersionShadow:
+		v2Context, v2Cost, err := resolveV2WithStorage()
+		if err != nil {
+			if errors.Is(err, errCNProviderClaudeRequiresExplicitPricing) {
+				if applyErr := ApplySalesPricingContextToUsageLog(log, legacyContext, legacyCost); applyErr != nil {
+					return legacyCost, applyErr
+				}
+				return legacyCost, nil
+			}
 			_ = ApplySalesPricingContextToUsageLog(log, legacyContext, legacyCost)
 			return legacyCost, err
 		}
@@ -322,8 +487,14 @@ func ApplyConfiguredSalesPricing(
 		}
 		return legacyCost, nil
 	case SalesPricingVersionV2:
-		v2Context, v2Cost, err := ResolveV2SalesPricingContextAndCost(ctx, resolver, channels, billingService, groupID, requestedModel, log, multiplier)
+		v2Context, v2Cost, err := resolveV2WithStorage()
 		if err != nil {
+			if errors.Is(err, errCNProviderClaudeRequiresExplicitPricing) {
+				if applyErr := ApplySalesPricingContextToUsageLog(log, legacyContext, legacyCost); applyErr != nil {
+					return legacyCost, applyErr
+				}
+				return legacyCost, nil
+			}
 			_ = ApplySalesPricingContextToUsageLog(log, legacyContext, legacyCost)
 			return legacyCost, err
 		}
@@ -392,10 +563,23 @@ func ResolveLegacySalesPricingContext(
 	if billingMode == "" {
 		billingMode = BillingModeToken
 	}
+	if billingMode == BillingModeToken && cnProviderClaudeBlocksDefaultSalesPricing(ctx, resolver, nil, groupID, effectiveModel) {
+		return BuildLegacySalesPricingContext(requestedModel, effectiveModel, legacySource, "", &ResolvedPricing{Mode: BillingModeToken, Source: "system"}, multiplier)
+	}
+	var pricingAt time.Time
+	if ctx != nil {
+		pricingAt, _ = ctx.Value(channelPricingStartKey{}).(time.Time)
+	}
+	getBasePricing := func(model string) (*ModelPricing, error) {
+		if pricingAt.IsZero() {
+			return billingService.GetModelPricing(model)
+		}
+		return billingService.GetModelPricingAt(model, pricingAt)
+	}
 	if len(settingServices) > 0 && settingServices[0] != nil && !settingServices[0].IsSalesPricingResolverEnabled(ctx) {
 		resolved := &ResolvedPricing{Mode: billingMode, Source: "system"}
-		if billingMode == BillingModeToken && billingService != nil {
-			if pricing, err := billingService.GetModelPricing(effectiveModel); err == nil {
+		if billingMode == BillingModeToken && billingService != nil && !shouldRejectBuiltinClaudeFallbackPricing(ctx, effectiveModel) {
+			if pricing, err := getBasePricing(effectiveModel); err == nil {
 				resolved.BasePricing = pricing
 			}
 		} else if billingMode != BillingModeToken {
@@ -420,18 +604,21 @@ func ResolveLegacySalesPricingContext(
 	var resolved *ResolvedPricing
 	if billingMode == BillingModeToken {
 		if resolver != nil {
-			resolved = resolver.Resolve(ctx, PricingInput{Model: effectiveModel, GroupID: groupID})
+			resolved = resolver.Resolve(ctx, PricingInput{Model: effectiveModel, GroupID: groupID, RequestStartedAt: pricingAt})
 		} else if billingService != nil {
-			pricing, err := billingService.GetModelPricing(effectiveModel)
+			pricing, err := getBasePricing(effectiveModel)
 			if err == nil {
 				resolved = &ResolvedPricing{Mode: BillingModeToken, BasePricing: pricing, Source: "system"}
 			}
+		}
+		if shouldRejectBuiltinClaudeFallbackPricing(ctx, effectiveModel) && !isExplicitCustomSalesPricing(resolved) {
+			resolved = &ResolvedPricing{Mode: BillingModeToken, Source: "system"}
 		}
 		if resolved == nil {
 			resolved = &ResolvedPricing{Mode: BillingModeToken, Source: "system"}
 		}
 	} else if resolver != nil {
-		candidate := resolver.Resolve(ctx, PricingInput{Model: effectiveModel, GroupID: groupID})
+		candidate := resolver.Resolve(ctx, PricingInput{Model: effectiveModel, GroupID: groupID, RequestStartedAt: pricingAt})
 		if candidate != nil && candidate.Mode == billingMode {
 			resolved = candidate
 		}
@@ -536,6 +723,7 @@ func buildSalesPricingUsageSnapshot(log *UsageLog, pricing *SalesPricingContext,
 			Output:          decimal.NewFromFloat(cost.OutputCost).StringFixed(10),
 			CacheCreation:   decimal.NewFromFloat(cost.CacheCreationCost).StringFixed(10),
 			CacheRead:       decimal.NewFromFloat(cost.CacheReadCost).StringFixed(10),
+			CacheStorage:    cacheStorageAmountSnapshot(cost.CacheStorageCost),
 			ImageOutput:     decimal.NewFromFloat(cost.ImageOutputCost).StringFixed(10),
 			ImageInput:      imageInputAmountSnapshot(cost.ImageInputCost),
 			OriginalTotal:   decimal.NewFromFloat(cost.TotalCost).StringFixed(10),
@@ -554,6 +742,14 @@ func buildSalesPricingUsageSnapshot(log *UsageLog, pricing *SalesPricingContext,
 
 // imageInputAmountSnapshot 只在有图片输入费用时写入快照，旧快照结构保持不变。
 func imageInputAmountSnapshot(cost float64) string {
+	if cost == 0 {
+		return ""
+	}
+	return decimal.NewFromFloat(cost).StringFixed(10)
+}
+
+// cacheStorageAmountSnapshot 只在有显式缓存存储费用时写入快照，非缓存请求快照结构保持不变。
+func cacheStorageAmountSnapshot(cost float64) string {
 	if cost == 0 {
 		return ""
 	}

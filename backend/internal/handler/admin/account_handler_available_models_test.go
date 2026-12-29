@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -858,4 +859,248 @@ func TestAccountHandlerSyncUpstreamModels_UpstreamErrorDoesNotExposeBody(t *test
 	require.Equal(t, http.StatusBadGateway, rec.Code)
 	require.Contains(t, rec.Body.String(), "Upstream model list request failed with HTTP 502")
 	require.NotContains(t, rec.Body.String(), "SECRET_TOKEN")
+}
+
+func TestAccountHandlerGetAvailableModels_TypeSafeOnlyReturnsJev(t *testing.T) {
+	for _, credentials := range []map[string]any{
+		{"api_key": "ts-secret"},
+		{"api_key": "ts-secret", "model_mapping": map[string]any{"jev-latest": "jev-latest"}},
+	} {
+		svc := &availableModelsAdminService{
+			stubAdminService: newStubAdminService(),
+			account: service.Account{
+				ID:          46,
+				Name:        "typesafe",
+				Platform:    service.PlatformTypeSafe,
+				Type:        service.AccountTypeAPIKey,
+				Status:      service.StatusActive,
+				Credentials: credentials,
+			},
+		}
+		router := setupAvailableModelsRouter(svc)
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/46/models", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var resp struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Len(t, resp.Data, 1)
+		require.Equal(t, "jev-latest", resp.Data[0].ID)
+	}
+}
+
+func fetchAvailableModelIDsForTest(t *testing.T, account service.Account) []string {
+	t.Helper()
+	svc := &availableModelsAdminService{
+		stubAdminService: newStubAdminService(),
+		account:          account,
+	}
+	router := setupAvailableModelsRouter(svc)
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/"+strconv.FormatInt(account.ID, 10)+"/models", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Data []struct {
+			ID          string `json:"id"`
+			Type        string `json:"type"`
+			DisplayName string `json:"display_name"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	ids := make([]string, 0, len(resp.Data))
+	for _, model := range resp.Data {
+		require.Equal(t, "model", model.Type)
+		require.Equal(t, model.ID, model.DisplayName)
+		ids = append(ids, model.ID)
+	}
+	return ids
+}
+
+func TestAccountHandlerGetAvailableModels_OpenCodeGo(t *testing.T) {
+	t.Run("default_catalog_puts_default_test_model_first", func(t *testing.T) {
+		ids := fetchAvailableModelIDsForTest(t, service.Account{
+			ID:          201,
+			Name:        "opencode-go",
+			Platform:    service.PlatformOpenCodeGo,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Credentials: map[string]any{"api_key": "sk-oc"},
+		})
+		require.NotEmpty(t, ids)
+		require.Equal(t, service.DefaultOpenCodeGoTestModel, ids[0])
+		require.Len(t, ids, len(service.DefaultOpenCodeGoModelIDs()))
+		seen := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			_, dup := seen[id]
+			require.False(t, dup, "duplicate model id %q", id)
+			seen[id] = struct{}{}
+			require.NotContains(t, strings.ToLower(id), "claude-")
+		}
+	})
+
+	t.Run("model_mapping_returns_sorted_keys", func(t *testing.T) {
+		ids := fetchAvailableModelIDsForTest(t, service.Account{
+			ID:       202,
+			Name:     "opencode-go-mapped",
+			Platform: service.PlatformOpenCodeGo,
+			Type:     service.AccountTypeAPIKey,
+			Status:   service.StatusActive,
+			Credentials: map[string]any{
+				"api_key": "sk-oc",
+				"model_mapping": map[string]any{
+					"z-alias": "glm-5.3",
+					"a-alias": "grok-4.7",
+					"m-alias": "minimax-m3",
+				},
+			},
+		})
+		require.Equal(t, []string{"a-alias", "m-alias", "z-alias"}, ids)
+	})
+}
+
+func TestAccountHandlerGetAvailableModels_Cline(t *testing.T) {
+	t.Run("payg_defaults_to_credits_model_first", func(t *testing.T) {
+		ids := fetchAvailableModelIDsForTest(t, service.Account{
+			ID:          203,
+			Name:        "cline-payg",
+			Platform:    service.PlatformCline,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Credentials: map[string]any{"api_key": "cline-key"},
+		})
+		require.Equal(t, []string{service.DefaultClineTestModel, service.DefaultClinePassTestModel}, ids)
+	})
+
+	t.Run("cline_pass_active_defaults_to_pass_model_first", func(t *testing.T) {
+		ids := fetchAvailableModelIDsForTest(t, service.Account{
+			ID:          204,
+			Name:        "cline-pass",
+			Platform:    service.PlatformCline,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Credentials: map[string]any{"api_key": "cline-key"},
+			Extra: map[string]any{
+				"cline_5h_used_percent": 15.0,
+			},
+		})
+		require.Equal(t, []string{service.DefaultClinePassTestModel, service.DefaultClineTestModel}, ids)
+	})
+
+	t.Run("cline_pass_cooling_falls_back_to_credits_model_first", func(t *testing.T) {
+		ids := fetchAvailableModelIDsForTest(t, service.Account{
+			ID:          205,
+			Name:        "cline-pass-cooling",
+			Platform:    service.PlatformCline,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Credentials: map[string]any{"api_key": "cline-key"},
+			Extra: map[string]any{
+				"cline_5h_used_percent": 100.0,
+				"model_rate_limits": map[string]any{
+					"cline:pass": map[string]any{
+						"rate_limit_reset_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+					},
+				},
+			},
+		})
+		require.Equal(t, []string{service.DefaultClineTestModel, service.DefaultClinePassTestModel}, ids)
+	})
+
+	t.Run("model_mapping_returns_sorted_keys_with_prefixes", func(t *testing.T) {
+		ids := fetchAvailableModelIDsForTest(t, service.Account{
+			ID:       206,
+			Name:     "cline-mapped",
+			Platform: service.PlatformCline,
+			Type:     service.AccountTypeAPIKey,
+			Status:   service.StatusActive,
+			Credentials: map[string]any{
+				"api_key": "cline-key",
+				"model_mapping": map[string]any{
+					"deepseek/deepseek-v4-flash":  "deepseek/deepseek-v4-flash",
+					"anthropic/claude-sonnet-4-6": "anthropic/claude-sonnet-4-6",
+					"cline-pass/glm-5.3-flash":    "cline-pass/glm-5.3-flash",
+				},
+			},
+		})
+		require.Equal(t, []string{
+			"anthropic/claude-sonnet-4-6",
+			"cline-pass/glm-5.3-flash",
+			"deepseek/deepseek-v4-flash",
+		}, ids)
+	})
+}
+
+func TestAccountHandlerGetAvailableModels_CommandCode(t *testing.T) {
+	t.Run("no_mapping_returns_default_test_model_first", func(t *testing.T) {
+		ids := fetchAvailableModelIDsForTest(t, service.Account{
+			ID:          207,
+			Name:        "command-code",
+			Platform:    service.PlatformCommandCode,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Credentials: map[string]any{"api_key": "user_cc_key"},
+		})
+		require.Equal(t, []string{service.DefaultCommandCodeTestModel}, ids)
+	})
+
+	t.Run("model_mapping_returns_sorted_keys", func(t *testing.T) {
+		ids := fetchAvailableModelIDsForTest(t, service.Account{
+			ID:       208,
+			Name:     "command-code-mapped",
+			Platform: service.PlatformCommandCode,
+			Type:     service.AccountTypeAPIKey,
+			Status:   service.StatusActive,
+			Credentials: map[string]any{
+				"api_key": "user_cc_key",
+				"model_mapping": map[string]any{
+					"gpt-5.5":                    "gpt-5.5",
+					"deepseek/deepseek-v4-flash": "deepseek/deepseek-v4-flash",
+				},
+			},
+		})
+		require.Equal(t, []string{"deepseek/deepseek-v4-flash", "gpt-5.5"}, ids)
+	})
+}
+
+func TestAccountHandlerGetAvailableModels_MiniMax(t *testing.T) {
+	t.Run("no_mapping_returns_minimax_models_with_default_first", func(t *testing.T) {
+		ids := fetchAvailableModelIDsForTest(t, service.Account{
+			ID:          209,
+			Name:        "minimax",
+			Platform:    service.PlatformMiniMax,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Credentials: map[string]any{"api_key": "mm-key"},
+		})
+		require.Equal(t, service.DefaultMiniMaxModelIDs(), ids)
+		require.Equal(t, service.DefaultMiniMaxTestModel, ids[0])
+		for _, id := range ids {
+			require.NotContains(t, strings.ToLower(id), "claude-")
+		}
+	})
+
+	t.Run("model_mapping_returns_sorted_keys", func(t *testing.T) {
+		ids := fetchAvailableModelIDsForTest(t, service.Account{
+			ID:       210,
+			Name:     "minimax-mapped",
+			Platform: service.PlatformMiniMax,
+			Type:     service.AccountTypeAPIKey,
+			Status:   service.StatusActive,
+			Credentials: map[string]any{
+				"api_key": "mm-key",
+				"model_mapping": map[string]any{
+					"MiniMax-M3":   "MiniMax-M3",
+					"MiniMax-M2.7": "MiniMax-M2.7",
+				},
+			},
+		})
+		require.Equal(t, []string{"MiniMax-M2.7", "MiniMax-M3"}, ids)
+	})
 }

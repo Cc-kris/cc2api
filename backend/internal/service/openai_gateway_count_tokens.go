@@ -157,7 +157,7 @@ func prepareNativeOpenAIInputTokensCountRequest(body []byte, account *Account) (
 // upstream-relay accounts never implement it; custom relay API-key accounts
 // (non-api.openai.com base URL) usually do not either.
 func shouldEstimateOpenAIInputTokensLocally(account *Account) bool {
-	if account == nil || account.IsGrok() || account.IsCNProvider() || account.Type == AccountTypeUpstream {
+	if account == nil || account.IsGrok() || account.IsCNProvider() || account.IsMultiProtocolAPIKey() || account.IsOpenCodeGo() || account.Type == AccountTypeUpstream {
 		return true
 	}
 	if account.Type != AccountTypeAPIKey {
@@ -232,11 +232,11 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 		return fmt.Errorf("count_tokens: missing account")
 	}
 
-	// 国产供应商（全部协议，含 anthropic）：一律本地估算，不发上游请求。
-	// 三家的 Anthropic 兼容层均未提供 /v1/messages/count_tokens，转发上游只会
-	// 常态 404，且错误还会流入账号处置逻辑误伤整账号调度；Claude Code 高频
-	// 调用此端点，本地 tiktoken 估算是与 Grok 一致的既有方案。
-	if account.IsCNProvider() {
+	// 国产供应商、多协议 API Key 与 OpenCode（全部协议，含 anthropic）：一律本地估算，不发上游请求。
+	// 上游兼容层均未提供 /v1/messages/count_tokens，转发上游只会常态 404，
+	// 且错误还会流入账号处置逻辑误伤整账号调度；Claude Code 高频调用此端点，
+	// 本地 tiktoken 估算是与 Grok 一致的既有方案。
+	if account.IsCNProvider() || account.IsMultiProtocolAPIKey() || account.IsOpenCodeGo() {
 		estimated, err := estimateAnthropicCountTokensLocally(body)
 		if err != nil {
 			writeAnthropicCountTokensError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")

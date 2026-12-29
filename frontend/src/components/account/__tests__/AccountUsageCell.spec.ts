@@ -1207,4 +1207,97 @@ describe('AccountUsageCell', () => {
       vi.useRealTimers()
     }
   })
+
+  it('distinguishes third-party API Key, Vertex, official AI Studio, and OAuth Gemini accounts directly in AccountUsageCell', async () => {
+    const i18n = createI18n({
+      legacy: false,
+      locale: 'en',
+      messages: { en, zh }
+    })
+
+    // 1. Third-party Gemini API Key: no AI Studio badge, no simulated quota note, no getUsage call, shows todayStats.
+    getUsage.mockClear()
+    const thirdParty = mount(AccountUsageCell, {
+      props: {
+        account: makeAccount({
+          id: 5001,
+          platform: 'gemini',
+          type: 'apikey',
+          credentials: { base_url: 'https://relay.example.com', tier_id: 'aistudio_free' },
+          extra: {}
+        }),
+        todayStats: { requests: 4, tokens: 500, cost: 0.12, standard_cost: 0.12, user_cost: 0.15 }
+      },
+      global: { plugins: [i18n], stubs: { UsageProgressBar: true, AccountQuotaInfo: true } }
+    })
+    await flushPromises()
+    expect(thirdParty.text()).toContain('Third-party API Key')
+    expect(thirdParty.text()).not.toContain('ai studio')
+    expect(thirdParty.text()).not.toContain('Simulated quota')
+    expect(thirdParty.text()).toContain('4 req')
+    expect(getUsage).not.toHaveBeenCalled()
+
+    // 2. Gemini Vertex SA with project_id and no oauth_type: must say Agent Platform (Vertex), NOT gcp standard.
+    getUsage.mockClear()
+    const vertex = mount(AccountUsageCell, {
+      props: {
+        account: makeAccount({
+          id: 5002,
+          platform: 'gemini',
+          type: 'service_account',
+          credentials: { tier_id: 'vertex', project_id: 'vertex-proj', location: 'global' },
+          extra: {},
+          quota_daily_limit: 50,
+          quota_daily_used: 10
+        }),
+        todayStats: { requests: 2, tokens: 200, cost: 0.05, standard_cost: 0.05, user_cost: 0.05 }
+      },
+      global: { plugins: [i18n], stubs: { UsageProgressBar: true, AccountQuotaInfo: true } }
+    })
+    await flushPromises()
+    expect(vertex.text()).toContain('Agent Platform (Vertex)')
+    expect(vertex.text()).not.toContain('gcp standard')
+    expect(vertex.text()).not.toContain('Simulated quota')
+    expect(vertex.findAll('usage-progress-bar-stub').length).toBeGreaterThan(0)
+    expect(getUsage).not.toHaveBeenCalled()
+
+    // 3. Official AI Studio API Key: renders ai studio label and fetches local usage windows.
+    getUsage.mockClear()
+    getUsage.mockResolvedValueOnce({ gemini_pro_daily: { utilization: 10, resets_at: null } })
+    const official = mount(AccountUsageCell, {
+      props: {
+        account: makeAccount({
+          id: 5003,
+          platform: 'gemini',
+          type: 'apikey',
+          credentials: { base_url: 'https://generativelanguage.googleapis.com', tier_id: 'aistudio_paid' },
+          extra: {}
+        })
+      },
+      global: { plugins: [i18n], stubs: { UsageProgressBar: true, AccountQuotaInfo: true } }
+    })
+    await flushPromises()
+    expect(official.text()).toContain('ai studio paid')
+    expect(getUsage).toHaveBeenCalledTimes(1)
+
+    // 4. Gemini Code Assist OAuth: renders gcp standard label and quota policy help tooltip.
+    getUsage.mockClear()
+    getUsage.mockResolvedValueOnce({ gemini_shared_daily: { utilization: 20, resets_at: null } })
+    const oauth = mount(AccountUsageCell, {
+      props: {
+        account: makeAccount({
+          id: 5004,
+          platform: 'gemini',
+          type: 'oauth',
+          credentials: { oauth_type: 'code_assist', project_id: 'gcp-proj', tier_id: 'gcp_standard' },
+          extra: {}
+        })
+      },
+      global: { plugins: [i18n], stubs: { UsageProgressBar: true, AccountQuotaInfo: true } }
+    })
+    await flushPromises()
+    expect(oauth.text()).toContain('gcp standard')
+    expect(oauth.text()).toContain('Simulated quota')
+    expect(getUsage).toHaveBeenCalledTimes(1)
+  })
 })

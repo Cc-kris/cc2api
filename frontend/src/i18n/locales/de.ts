@@ -876,6 +876,7 @@ export default {
     "stream": "Strom",
     "sync": "Sync",
     "cyberBlocked": "Cyber blockiert",
+    "live": "Live",
     "nativeCompactionV2": "Kompaktierung",
     "compactionFilter": "Anfragetyp",
     "allCompactionTypes": "Alle Anfragen",
@@ -960,7 +961,9 @@ export default {
       "antigravity": "Antigravity",
       "kimi": "Kimi",
       "zhipu": "Zhipu",
-      "deepseek": "DeepSeek"
+      "deepseek": "DeepSeek",
+      "minimax": "MiniMax",
+      "opencode_go": "OpenCode"
     },
     "quotaState": {
       "fresh": "Kontingent aktuell",
@@ -1484,6 +1487,20 @@ export default {
         "compactHomeEnabled": "Kompakte Startseite aktivieren",
         "compactHomeEnabledHint": "Zeigt bei leerem Startseiteninhalt eine minimalistische Startseite mit Identität, Dokumentation, Theme-Umschalter und Login/Dashboard-Link."
       },
+      "payment": {
+        "quickAmountsTitle": "Schnelle Aufladebeträge",
+        "quickAmountsDesc": "Voreingestellte Betragsschaltflächen und benutzerdefinierte Eingabe für Guthabenaufladungen konfigurieren.",
+        "quickAmountsList": "Schnellbeträge",
+        "quickAmountsEmpty": "Keine Schnellbeträge konfiguriert.",
+        "quickAmountPlaceholder": "Betrag eingeben (z. B. 100)",
+        "addQuickAmount": "Hinzufügen",
+        "resetQuickAmounts": "Standard wiederherstellen",
+        "quickAmountInvalid": "Der Schnellbetrag muss eine positive Zahl mit maximal 2 Dezimalstellen sein.",
+        "quickAmountTooMany": "Es sind höchstens {max} Schnellbeträge erlaubt.",
+        "quickAmountRequiredWhenCustomDisabled": "Wenn benutzerdefinierte Beträge deaktiviert sind, ist mindestens ein Schnellbetrag erforderlich.",
+        "customAmountEnabled": "Benutzerdefinierten Betrag erlauben",
+        "customAmountEnabledHint": "Wenn aktiviert, können Benutzer einen beliebigen gültigen Betrag eingeben. Wenn deaktiviert, sind nur konfigurierte Schnellbeträge wählbar."
+      },
       "customMenu": {
         "hideOpenButton": "Schaltfläche „In neuem Tab öffnen“ ausblenden",
         "hideOpenButtonHint": "Blendet die schwebende Schaltfläche für externe Links im iframe-Modus aus."
@@ -1645,7 +1662,52 @@ export default {
         "freeTier": "R2 kostenloses Kontingent: 10 GB Speicher + 1 Mio. Klasse-A- + 10 Mio. Klasse-B-Anfragen pro Monat – mehr als genug für Datenbank-Backups."
       }
     },
+    "groups": {
+      "platforms": {
+        "minimax": "MiniMax",
+        "command_code": "Command Code",
+        "cline": "Cline",
+        "typesafe": "TypeSafe / Jev",
+        "opencode_go": "OpenCode"
+      },
+      "audioPricing": {
+        "title": "Grok Voice-Audiopreise",
+        "description": "Optionale Basispreise für Grok Voice-Endpunkte festlegen. Leer lassen für Standardpreise; 0 für kostenlos eingeben.",
+        "realtimeLabel": "Realtime ($/Min.)",
+        "ttsLabel": "TTS ($/1 Mio. Zeichen)",
+        "sttLabel": "STT ($/Std.)",
+        "hint": "Standardpreise: Realtime $0.05/Min., TTS $15/1 Mio. Zeichen, STT $0.10/Std. Leer sendet null (Standard); 0 sendet 0 (kostenlos).",
+        "invalid": "Audiopreise müssen leer sein oder eine nicht-negative Dezimalzahl mit bis zu 12 Vorkomma- und 8 Nachkommastellen."
+      },
+      "openaiLive": {
+        "title": "ChatGPT Live",
+        "allow": "Live-Sitzungen erlauben",
+        "enabled": "Für diese OpenAI-Gruppe aktiviert",
+        "disabled": "Deaktiviert (Standard)",
+        "hint": "Erfordert eine kompatible serverseitige Attestierungs-Laufzeit. Vor dem Aktivieren wird die Serverfähigkeit geprüft.",
+        "warningTitle": "Serverseitige Live-Attestierung nicht verfügbar",
+        "unsupportedMessage": "Diese Server-Laufzeit unterstützt die ChatGPT Live-Attestierung nicht. Live-Sitzungen schlagen fehl, solange die Serverumgebung nicht unterstützt wird. Trotzdem aktivieren?",
+        "unsupportedReason": "Diese Server-Laufzeit unterstützt die ChatGPT Live-Attestierung nicht: {reason}. Live-Sitzungen schlagen fehl, solange die Serverumgebung nicht unterstützt wird. Trotzdem aktivieren?",
+        "checkFailedMessage": "Die serverseitige Live-Attestierungsfähigkeit konnte nicht überprüft werden. Diesen Schalter trotzdem aktivieren?",
+        "checkFailedReason": "Die serverseitige Live-Attestierungsfähigkeit konnte nicht überprüft werden: {reason}. Diesen Schalter trotzdem aktivieren?",
+        "confirmEnable": "Trotzdem aktivieren"
+      }
+    },
     "accounts": {
+      "vertexGeminiLabel": "Agent Platform (Vertex)",
+      "gemini": {
+        "explicitCache": {
+          "upstreamLabel": "Upstream unterstützt explizites Kontext-Caching",
+          "upstreamHint": "Nur aktivieren, wenn dieser benutzerdefinierte Upstream /v1beta/cachedContents implementiert und Caches an das erstellende Konto bindet.",
+          "maxTtlLabel": "Maximale Upstream-TTL (Sekunden)",
+          "maxTtlPlaceholder": "Leer lassen für globalen Standard",
+          "maxTtlHint": "Optionale Obergrenze in Sekunden für die explizite Cache-TTL dieses Upstream-Kontos. Leer nutzt den globalen Serverstandard.",
+          "maxTtlInvalid": "Die maximale Upstream-TTL muss leer sein oder eine positive Ganzzahl zwischen 1 und 9223372036 Sekunden."
+        },
+        "quotaPolicy": {
+          "thirdPartyApiKey": "Drittanbieter-API-Schlüssel"
+        }
+      },
       "ollamaCloud": {
         "sessionLabel": "Ollama Cloud-Sitzungscookie (optional)",
         "sessionHint": "Dient zum Abrufen der offiziellen Ollama Cloud-Nutzung. Modellanfragen verwenden weiterhin den API-Schlüssel.",
@@ -1657,6 +1719,85 @@ export default {
         "sevenDay": "7 Tage",
         "resetsAt": "Zurücksetzung: {time}",
         "localCounts": "Anfragen: {requests} · Token: {tokens}"
+      },
+      "opencodeGo": {
+        "title": "OpenCode Go-Nutzung",
+        "accountMode": "Kontomodus",
+        "modeGo": "Go-Abo",
+        "modeZen": "Zen (nutzungsbasiert)",
+        "modeGoHint": "Offizielle Go-Endpunkte: https://opencode.ai/zen/go/v1 (Chat/Responses) und https://opencode.ai/zen/go (Anthropic). Enthält 5h/7d/1m-Fenster.",
+        "modeZenHint": "Offizielle Zen-Endpunkte: https://opencode.ai/zen/v1 (Chat/Responses) und https://opencode.ai/zen (Anthropic). Keine Go-Abonnementfenster.",
+        "refresh": "Aktualisieren",
+        "refreshing": "Wird aktualisiert…",
+        "query": "Abfragen",
+        "autoRefresh": "Auto-Aktualisierung",
+        "noData": "Noch keine Nutzungsdaten",
+        "resetsAt": "Zurücksetzung: {time}",
+        "forbidden": "403 Verboten",
+        "forbiddenHint": "Upstream hat 403 für die Go-Nutzung zurückgegeben; die letzten bekannten Fenster bleiben erhalten.",
+        "unauthorized": "Nicht autorisiert",
+        "failed": "Aktualisierung fehlgeschlagen",
+        "rateLimited": "Manuelle Aktualisierung ist alle 30 Sekunden einmal möglich.",
+        "rateLimitedWithSeconds": "Manuelle Aktualisierung begrenzt; in {seconds} s erneut versuchen.",
+        "queryFailed": "OpenCode Go-Nutzung konnte nicht geladen werden",
+        "refreshFailed": "OpenCode Go-Nutzung konnte nicht aktualisiert werden",
+        "toggleFailed": "Auto-Aktualisierung für OpenCode Go konnte nicht geändert werden",
+        "settingsTitle": "OpenCode Go-Nutzung aktualisieren",
+        "settingsDescription": "Aktivitätsgesteuerte Hintergrundaktualisierung für Konten mit aktivierter OpenCode Go-Auto-Aktualisierung konfigurieren.",
+        "settingsEnabled": "Hintergrundaktualisierung aktivieren",
+        "settingsEnabledHint": "Aktualisiert nur Gruppen mit Modellanfragen seit dem letzten Abruf.",
+        "debounceMinutes": "Ruhezeit (Debounce-Minuten)",
+        "debounceMinutesHint": "Ganzzahl 1–60, muss strikt kleiner als das maximale Warteintervall sein.",
+        "intervalMinutes": "Maximales Warteintervall (Minuten)",
+        "intervalMinutesHint": "Ganzzahl 5–1440. Erzwingt bei anhaltendem Verkehr eine Aktualisierung nach dieser Zeit.",
+        "intervalInvalid": "Das maximale Warteintervall muss eine Ganzzahl zwischen 5 und 1440 Minuten sein.",
+        "debounceInvalid": "Die Ruhezeit muss eine Ganzzahl zwischen 1 und 60 Minuten sein.",
+        "debounceMustBeLess": "Die Ruhezeit muss strikt kleiner als das maximale Warteintervall sein.",
+        "settingsSaved": "OpenCode Go-Aktualisierungseinstellungen gespeichert",
+        "settingsLoadFailed": "OpenCode Go-Aktualisierungseinstellungen konnten nicht geladen werden",
+        "settingsSaveFailed": "OpenCode Go-Aktualisierungseinstellungen konnten nicht gespeichert werden",
+        "settingsOpenButton": "Aktualisierung konfigurieren"
+      },
+      "deepseekResponsesEndpointRequired": "Im festen Responses-Modus für DeepSeek ist eine explizite Basis-URL des Responses-Endpunkts erforderlich.",
+      "protocolRules": {
+        "title": "Modell-Protokollroutingregeln",
+        "defaultHint": "Es werden die integrierten Anbieterprofilregeln verwendet. Nur bei Bedarf pro Modell überschreiben.",
+        "customHint": "Benutzerdefinierte Regeln werden von oben nach unten ausgewertet; das erste passende Muster gewinnt.",
+        "customize": "Regeln anpassen",
+        "add": "Regel hinzufügen",
+        "restoreDefaults": "Standard wiederherstellen",
+        "noDefaultRules": "Keine integrierten Protokollregeln für diesen Modus.",
+        "emptyCustom": "Keine benutzerdefinierten Regeln. Nicht passende Modelle nutzen Chat Completions.",
+        "patternPlaceholder": "Modellmuster (z. B. claude-* oder gpt-*)",
+        "moveUp": "Nach oben",
+        "moveDown": "Nach unten",
+        "additionalProtocols": "Akzeptiert auch",
+        "malformedWarning": "Vorhandene protocol_rules-Daten sind ungültig und bleiben unverändert erhalten, sofern Sie die Regeln nicht anpassen oder die Standardwerte wiederherstellen.",
+        "errors": {
+          "tooManyRules": "Es werden höchstens 64 Protokollregeln unterstützt.",
+          "patternRequired": "Ein Muster ist erforderlich.",
+          "patternTooLong": "Das Muster darf höchstens 128 Zeichen lang sein.",
+          "patternWhitespace": "Das Muster darf keine Leerzeichen oder Tabulatoren enthalten.",
+          "patternInvalidWildcard": "Das Muster darf höchstens einen abschließenden *-Platzhalter enthalten.",
+          "protocolInvalid": "Protokoll muss chat_completions, anthropic oder responses sein."
+        }
+      },
+      "multiProtocol": {
+        "protocolMode": "Protokollmodus",
+        "adaptive": "Adaptiv (empfohlen)",
+        "routingHint": "Der adaptive Modus leitet Anfragen anhand des Anbieterprofils an den passenden nativen Endpunkt weiter."
+      },
+      "minimax": {
+        "baseUrlHint": "Offizielle MiniMax-Endpunkte: https://api.minimaxi.com/v1 (Chat/Responses) und https://api.minimaxi.com/anthropic (Anthropic)."
+      },
+      "commandCode": {
+        "baseUrlHint": "Offizielle Command Code-Endpunkte: https://api.commandcode.ai/provider/v1 (Chat/Responses) und https://api.commandcode.ai/provider (Anthropic)."
+      },
+      "cline": {
+        "baseUrlHint": "Offizieller Cline-Endpunkt: https://api.cline.bot/api/v1 (nur Chat Completions)."
+      },
+      "typesafe": {
+        "baseUrlHint": "Offizieller TypeSafe / Jev System One-Endpunkt: https://api.typesafe.ai (Standardmodell: jev-latest)."
       },
       "cnProtocolHint": "Der feste Anthropic-Modus verwendet den Messages-Endpunkt. Kimi und DeepSeek verwenden native Responses, wenn im Responses- oder adaptiven Modus ein Responses-Endpunkt konfiguriert ist. Bestehende Kimi-Konten ohne Responses-Endpunkt und Zhipu-Konten leiten Responses weiterhin über den Chat-Endpunkt weiter.",
       "cnResponsesBaseUrlPlaceholder": "Basis-URL des Responses-Endpunkts (nativ für Kimi / DeepSeek)",
@@ -1877,6 +2018,7 @@ export default {
     "rechargeRatePreview": "Aktueller Kurs: 1 {currency} = {usd} USD",
     "subscriptionCnyConversion": "CNY-Umrechnung (1 CNY = {rate} USD)",
     "allDisabled": "Aufladen und Abonnement sind derzeit deaktiviert",
+    "noAvailableQuickAmounts": "Für die ausgewählte Zahlungsmethode sind keine Schnellbeträge verfügbar.",
     "customAmountPlaceholder": "Eigenen Betrag eingeben",
     "customAmountMinPlaceholder": "Betrag eingeben (min. {min})",
     "customAmountRangePlaceholder": "Betrag eingeben ({min} - {max})",
@@ -1916,6 +2058,7 @@ export default {
       "PAYMENT_DISABLED": "Das Zahlungssystem ist deaktiviert.",
       "USER_INACTIVE": "Ihr Konto ist deaktiviert.",
       "BALANCE_PAYMENT_DISABLED": "Balance Recharge wurde deaktiviert.",
+      "CUSTOM_AMOUNT_DISABLED": "Benutzerdefinierte Aufladebeträge sind deaktiviert. Bitte wählen Sie einen konfigurierten Schnellbetrag.",
       "INVALID_AMOUNT": "Ungültiger Betrag.",
       "INVALID_INPUT": "Ungültiger Antrag.",
       "PLAN_NOT_AVAILABLE": "Plan nicht gefunden oder nicht mehr verfügbar.",
@@ -2247,4 +2390,68 @@ export default {
     "quotaEndsIn": "Kontingent endet in {time}",
     "windowNotActive": "Warten auf die erste Verwendung",
     "usageOf": "{used} von {limit}"
-  },}
+  },
+  "mcp": {
+    "title": "MCP-Verbindung",
+    "description": "Verbinden Sie einen KI-Assistenten über OAuth und verwalten Sie dessen Zugriff auf Ihr Konto.",
+    "connectionTitle": "KI-Assistenten verbinden",
+    "connectionDescription": "Verwenden Sie einen Client, der Remote-MCP über Streamable HTTP und OAuth-Anmeldung unterstützt.",
+    "endpoint": "Server-URL",
+    "copyEndpoint": "URL kopieren",
+    "connectionLoading": "Server-URL wird geladen…",
+    "connectionLoadFailed": "MCP-Server-URL konnte nicht geladen werden. Bitte versuchen Sie es erneut.",
+    "connectStep1": "Fügen Sie in Ihrem KI-Client einen Remote-MCP-Server hinzu und geben Sie diese Server-URL ein.",
+    "connectStep2": "Wählen Sie Verbinden oder Anmelden. Ihr Client öffnet diese Plattform in Ihrem Browser.",
+    "connectStep3": "Melden Sie sich an, prüfen Sie Anwendung und Rücksprungadresse, wählen Sie die Berechtigungen und genehmigen Sie den Zugriff.",
+    "capabilities": "Mit persönlichem Zugriff kann eine Anwendung Guthaben, Nutzung und Abonnements einsehen sowie Ihre API-Schlüssel verwalten. Plattformzugriff unterstützt zudem die Verwaltung von Benutzern, Gruppen und Upstream-Konten. Die verfügbaren Werkzeuge richten sich nach den genehmigten Berechtigungen.",
+    "grantsTitle": "Autorisierte Anwendungen",
+    "grantsDescription": "Überprüfen Sie Ihre verbundenen Anwendungen. Durch den Widerruf verliert die Anwendung den Zugriff; verbinden Sie sie erneut über den Client, um sie wieder zu autorisieren.",
+    "grantId": "Autorisierungs-ID: {id}",
+    "scope": "Zugriffsbereich",
+    "userScope": "Persönliches Konto",
+    "adminScope": "Plattformverwaltung",
+    "userScopeHint": "Zugriff nur auf Ihre eigenen Ressourcen gemäß den bestehenden Plattformberechtigungen.",
+    "adminScopeHint": "Zugriff auf Plattformverwaltungswerkzeuge, solange Ihr Konto aktiver Administrator ist. Für die Genehmigung ist ggf. eine Zwei-Faktor-Verifizierung erforderlich.",
+    "adminWriteHint": "Schreibzugriff für die Plattformverwaltung erfordert immer eine Zwei-Faktor-Verifizierung (TOTP), auch wenn die globale Bestätigung deaktiviert ist.",
+    "permissions": "Berechtigungen",
+    "readOnly": "Nur lesen",
+    "readWrite": "Änderungen erlauben",
+    "readOnlyHint": "Nur Abfragewerkzeuge freigeben, geeignet zur Nutzungsanalyse und Statusprüfung.",
+    "readWriteHint": "Erlaubt das Erstellen, Ändern und Löschen von Ressourcen in diesem Bereich, einschließlich API-Schlüsseln und Abrechnungsrechten. Nur für vertrauenswürdige Anwendungen genehmigen.",
+    "empty": "Noch keine autorisierten Anwendungen. Starten Sie eine Verbindung über Ihren KI-Client mit der obigen Server-URL.",
+    "loading": "Autorisierte Anwendungen werden geladen…",
+    "loadFailed": "Autorisierte Anwendungen konnten nicht geladen werden. Bitte versuchen Sie es erneut.",
+    "revokeFailed": "Anwendungszugriff konnte nicht widerrufen werden.",
+    "createdAt": "Autorisiert am {date}",
+    "expiresAt": "Läuft ab: {date}",
+    "lastUsedAt": "Zuletzt verwendet: {date}",
+    "neverUsed": "Nie verwendet",
+    "active": "Aktiv",
+    "expired": "Abgelaufen",
+    "invalidated": "Ungültig (Kontoberechtigungen oder Passwort geändert)",
+    "revoked": "Widerrufen",
+    "revoke": "Zugriff widerrufen",
+    "revokeTitle": "Anwendungszugriff widerrufen",
+    "revokeConfirm": "„{name}“ verliert den Zugriff auf die Plattform. Um die Verbindung wiederherzustellen, starten Sie eine neue Anmeldung über diese Anwendung.",
+    "revokeSuccess": "Anwendungszugriff widerrufen",
+    "consentTitle": "MCP-Anwendung autorisieren",
+    "consentDescription": "Wählen Sie aus, worauf diese Anwendung in Ihrem Namen zugreifen darf.",
+    "consentLoading": "Autorisierungsanfrage wird geprüft…",
+    "consentLoadFailed": "Diese Autorisierungsanfrage konnte nicht überprüft werden.",
+    "consentRetryHint": "Kehren Sie zu Ihrem KI-Client zurück und starten Sie eine neue Verbindung.",
+    "backToConnections": "MCP-Verbindungen verwalten",
+    "applicationName": "Anwendungsname (vom Client angegeben)",
+    "clientId": "Client-ID",
+    "returnAddress": "Rücksprungadresse",
+    "requestedAccess": "Angeforderter Zugriff",
+    "requestedAccessDescription": "MCP-Zugriff auf diese Plattform, beschränkt auf den unten gewählten Bereich und die Berechtigungen.",
+    "untrustedApplicationHint": "Anwendungsnamen werden vom Client bereitgestellt und sind nicht verifiziert. Prüfen Sie die Rücksprungadresse und genehmigen Sie nur, wenn Sie diese Anwendung verbinden möchten.",
+    "signedInAs": "Angemeldet als {email}",
+    "approve": "Zugriff genehmigen",
+    "deny": "Ablehnen",
+    "invalidRequest": "Diese Autorisierungsanfrage ist ungültig oder unvollständig. Es wurde kein Zugriff gewährt.",
+    "invalidRedirect": "Der Server hat eine unerwartete Rücksprungadresse zurückgegeben. Bitte verbinden Sie sich erneut über Ihren Client.",
+    "consentSubmitFailed": "Autorisierung konnte nicht abgeschlossen werden. Bitte versuchen Sie es erneut.",
+    "sessionChanged": "Ihr angemeldetes Konto wurde geändert. Bitte prüfen und bestätigen Sie diese Anfrage erneut."
+  }
+}

@@ -16,6 +16,7 @@ const (
 	OpenAIEndpointCapabilityChatCompletions     OpenAIEndpointCapability = "chat_completions"
 	OpenAIEndpointCapabilityEmbeddings          OpenAIEndpointCapability = "embeddings"
 	OpenAIEndpointCapabilityAlphaSearch         OpenAIEndpointCapability = "alpha_search"
+	OpenAIEndpointCapabilityLive                OpenAIEndpointCapability = "live"
 	OpenAIEndpointCapabilityGrokMediaGeneration OpenAIEndpointCapability = "grok_media_generation"
 	OpenAIEndpointCapabilityResponses           OpenAIEndpointCapability = "responses"
 )
@@ -38,7 +39,7 @@ func (a *Account) IsOpenAICompatible() bool {
 	return a != nil && domain.UsesOpenAIGateway(a.Platform)
 }
 
-// isDomesticOpenAICompatiblePlatform 报告平台是否为国产单一厂商（kimi/zhipu/deepseek），
+// isDomesticOpenAICompatiblePlatform 报告平台是否为国产单一厂商（kimi/zhipu/deepseek/minimax），
 // 由平台清单的 CNProvider 标记派生。
 func isDomesticOpenAICompatiblePlatform(platform string) bool {
 	return domain.IsCNProviderPlatform(platform)
@@ -142,11 +143,17 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 
 	switch capability {
 	case OpenAIEndpointCapabilityChatCompletions:
+	case OpenAIEndpointCapabilityLive:
+		return a.Platform == PlatformOpenAI &&
+			a.Type == AccountTypeOAuth &&
+			!a.IsOpenAIPersonalAccessToken() &&
+			!a.IsOpenAIAgentIdentity()
 	case OpenAIEndpointCapabilityResponses:
-		// Domestic OpenAI-compatible API-key providers commonly expose only
-		// /v1/chat/completions. The gateway transparently converts Responses
-		// requests to that endpoint, so both capabilities are schedulable.
-		if isDomesticOpenAICompatiblePlatform(a.Platform) {
+		// Domestic and multi-protocol API-key providers may expose only
+		// /v1/chat/completions or route per model across native protocols.
+		// The gateway transparently bridges/routes Responses requests, so both
+		// capabilities are schedulable.
+		if isDomesticOpenAICompatiblePlatform(a.Platform) || a.IsMultiProtocolAPIKey() {
 			capability = OpenAIEndpointCapabilityChatCompletions
 		} else {
 			if a.Type == AccountTypeAPIKey && !openai_compat.ShouldUseResponsesAPI(a.Extra) {

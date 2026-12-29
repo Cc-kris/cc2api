@@ -42,7 +42,11 @@ export function isHeaderOverrideCapable(platform: string, type: string): boolean
     platform === 'openai' ||
     platform === 'kimi' ||
     platform === 'zhipu' ||
-    platform === 'deepseek'
+    platform === 'deepseek' ||
+    platform === 'minimax' ||
+    platform === 'command_code' ||
+    platform === 'cline' ||
+    platform === 'opencode_go'
   ) {
     return type === 'apikey'
   }

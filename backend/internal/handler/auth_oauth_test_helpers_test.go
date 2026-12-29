@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -58,14 +59,17 @@ func parseOAuthRedirectFragment(t *testing.T, location string) url.Values {
 	t.Helper()
 	require.NotEmpty(t, location)
 
+	// Match browser window.location.hash.slice(1) + URLSearchParams single-layer decoding.
+	if _, rawFragment, ok := strings.Cut(location, "#"); ok {
+		values, err := url.ParseQuery(rawFragment)
+		require.NoError(t, err)
+		return values
+	}
+
 	parsed, err := url.Parse(location)
 	require.NoError(t, err)
 
-	rawValues := parsed.RawQuery
-	if rawValues == "" {
-		rawValues = parsed.Fragment
-	}
-	values, err := url.ParseQuery(rawValues)
+	values, err := url.ParseQuery(parsed.RawQuery)
 	require.NoError(t, err)
 	return values
 }

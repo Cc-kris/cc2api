@@ -876,6 +876,7 @@ export default {
     "stream": "поток",
     "sync": "синхронизация",
     "cyberBlocked": "Заблокировано cyber",
+    "live": "Live",
     "nativeCompactionV2": "Компакция",
     "compactionFilter": "Тип запроса",
     "allCompactionTypes": "Все запросы",
@@ -960,7 +961,9 @@ export default {
       "antigravity": "Antigravity",
       "kimi": "Kimi",
       "zhipu": "Zhipu",
-      "deepseek": "DeepSeek"
+      "deepseek": "DeepSeek",
+      "minimax": "MiniMax",
+      "opencode_go": "OpenCode"
     },
     "quotaState": {
       "fresh": "Квота актуальна",
@@ -1484,6 +1487,20 @@ export default {
         "compactHomeEnabled": "Включить компактную главную страницу",
         "compactHomeEnabledHint": "При включении и пустом содержимом главной страницы отображается минимальная страница с логотипом, документацией, темой и ссылкой входа/панели."
       },
+      "payment": {
+        "quickAmountsTitle": "Быстрые суммы пополнения",
+        "quickAmountsDesc": "Настройте кнопки фиксированных сумм пополнения баланса и разрешение на ввод произвольной суммы.",
+        "quickAmountsList": "Список быстрых сумм",
+        "quickAmountsEmpty": "Быстрые суммы не настроены.",
+        "quickAmountPlaceholder": "Введите сумму (например, 100)",
+        "addQuickAmount": "Добавить",
+        "resetQuickAmounts": "Сбросить",
+        "quickAmountInvalid": "Быстрая сумма должна быть положительным числом с точностью до 2 знаков после запятой.",
+        "quickAmountTooMany": "Допускается не более {max} быстрых сумм.",
+        "quickAmountRequiredWhenCustomDisabled": "Если произвольная сумма отключена, требуется хотя бы одна быстрая сумма.",
+        "customAmountEnabled": "Разрешить произвольную сумму",
+        "customAmountEnabledHint": "При включении пользователи могут вводить любую допустимую сумму. При отключении доступны только настроенные быстрые суммы."
+      },
       "customMenu": {
         "hideOpenButton": "Скрыть кнопку «Открыть в новой вкладке»",
         "hideOpenButtonHint": "Скрывает плавающую кнопку внешней ссылки в режиме iframe."
@@ -1645,7 +1662,52 @@ export default {
         "freeTier": "Бесплатный тариф R2: 10 ГБ хранилища + 1 млн запросов класса A + 10 млн запросов класса B в месяц — более чем достаточно для резервных копий базы данных."
       }
     },
+    "groups": {
+      "platforms": {
+        "minimax": "MiniMax",
+        "command_code": "Command Code",
+        "cline": "Cline",
+        "typesafe": "TypeSafe / Jev",
+        "opencode_go": "OpenCode"
+      },
+      "audioPricing": {
+        "title": "Тарифы аудио Grok Voice",
+        "description": "Настройте необязательные базовые цены для конечных точек Grok Voice. Оставьте пустым для значений по умолчанию; введите 0 для бесплатного использования.",
+        "realtimeLabel": "Realtime ($/мин)",
+        "ttsLabel": "TTS ($/1 млн симв.)",
+        "sttLabel": "STT ($/час)",
+        "hint": "По умолчанию: Realtime $0.05/мин, TTS $15/1 млн симв., STT $0.10/час. Пусто отправляет null (по умолчанию); 0 отправляет 0 (бесплатно).",
+        "invalid": "Цены аудио должны быть пустыми или неотрицательным десятичным числом (до 12 цифр до точки и до 8 знаков после)."
+      },
+      "openaiLive": {
+        "title": "ChatGPT Live",
+        "allow": "Разрешить сессии Live",
+        "enabled": "Включено для этой группы OpenAI",
+        "disabled": "Отключено (по умолчанию)",
+        "hint": "Требуется совместимая серверная среда для аттестации Live. Перед включением выполняется проверка возможностей сервера.",
+        "warningTitle": "Серверная аттестация Live недоступна",
+        "unsupportedMessage": "Эта серверная среда не поддерживает аттестацию ChatGPT Live. Сессии Live не смогут установиться, пока сервер не станет совместимым. Всё равно включить?",
+        "unsupportedReason": "Эта серверная среда не поддерживает аттестацию ChatGPT Live: {reason}. Сессии Live не смогут установиться, пока сервер не станет совместимым. Всё равно включить?",
+        "checkFailedMessage": "Не удалось проверить поддержку серверной аттестации Live. Всё равно включить этот переключатель?",
+        "checkFailedReason": "Не удалось проверить поддержку серверной аттестации Live: {reason}. Всё равно включить этот переключатель?",
+        "confirmEnable": "Всё равно включить"
+      }
+    },
     "accounts": {
+      "vertexGeminiLabel": "Agent Platform (Vertex)",
+      "gemini": {
+        "explicitCache": {
+          "upstreamLabel": "Upstream поддерживает явное кэширование контекста",
+          "upstreamHint": "Включайте только если этот пользовательский upstream реализует /v1beta/cachedContents и привязывает кэши к создающему аккаунту.",
+          "maxTtlLabel": "Макс. TTL upstream (секунды)",
+          "maxTtlPlaceholder": "Оставьте пустым для глобального значения по умолчанию",
+          "maxTtlHint": "Необязательное ограничение в секундах для TTL явного кэша этого аккаунта upstream. Пустое значение использует глобальный лимит сервера.",
+          "maxTtlInvalid": "Макс. TTL upstream должен быть пустым или положительным целым числом от 1 до 9223372036 секунд."
+        },
+        "quotaPolicy": {
+          "thirdPartyApiKey": "Сторонний API-ключ"
+        }
+      },
       "ollamaCloud": {
         "sessionLabel": "Cookie сеанса Ollama Cloud (необязательно)",
         "sessionHint": "Используется для получения официальных данных об использовании Ollama Cloud. Для запросов к моделям по-прежнему используется ключ API.",
@@ -1657,6 +1719,85 @@ export default {
         "sevenDay": "7 дней",
         "resetsAt": "Сброс: {time}",
         "localCounts": "Запросы: {requests} · Токены: {tokens}"
+      },
+      "opencodeGo": {
+        "title": "Использование OpenCode Go",
+        "accountMode": "Режим аккаунта",
+        "modeGo": "Подписка Go",
+        "modeZen": "Zen (оплата по факту)",
+        "modeGoHint": "Официальные конечные точки Go: https://opencode.ai/zen/go/v1 (Chat/Responses) и https://opencode.ai/zen/go (Anthropic). Включает окна 5h/7d/1m.",
+        "modeZenHint": "Официальные конечные точки Zen: https://opencode.ai/zen/v1 (Chat/Responses) и https://opencode.ai/zen (Anthropic). Без окон подписки Go.",
+        "refresh": "Обновить",
+        "refreshing": "Обновление…",
+        "query": "Запросить",
+        "autoRefresh": "Автообновление",
+        "noData": "Данных об использовании пока нет",
+        "resetsAt": "Сброс: {time}",
+        "forbidden": "403 Доступ ограничен",
+        "forbiddenHint": "Апстрим вернул 403 при запросе квоты Go; последние известные окна сохранены.",
+        "unauthorized": "Не авторизовано",
+        "failed": "Ошибка обновления",
+        "rateLimited": "Ручное обновление доступно не чаще одного раза в 30 секунд.",
+        "rateLimitedWithSeconds": "Ручное обновление ограничено; повторите через {seconds} с.",
+        "queryFailed": "Не удалось загрузить данные OpenCode Go",
+        "refreshFailed": "Не удалось обновить данные OpenCode Go",
+        "toggleFailed": "Не удалось изменить настройку автообновления OpenCode Go",
+        "settingsTitle": "Обновление использования OpenCode Go",
+        "settingsDescription": "Настройте фоновое обновление по активности для аккаунтов с включённым автообновлением OpenCode Go.",
+        "settingsEnabled": "Включить фоновое обновление",
+        "settingsEnabledHint": "Обновляются только группы, в которых были запросы к моделям после последнего опроса.",
+        "debounceMinutes": "Тихий период (минуты задержки)",
+        "debounceMinutesHint": "Целое число 1–60, строго меньше максимального интервала ожидания.",
+        "intervalMinutes": "Максимальный интервал ожидания (минуты)",
+        "intervalMinutesHint": "Целое число 5–1440. При постоянном трафике обновление выполнится принудительно по истечении этого срока.",
+        "intervalInvalid": "Максимальный интервал ожидания должен быть целым числом от 5 до 1440 минут.",
+        "debounceInvalid": "Тихий период должен быть целым числом от 1 до 60 минут.",
+        "debounceMustBeLess": "Тихий период должен быть строго меньше максимального интервала ожидания.",
+        "settingsSaved": "Настройки обновления OpenCode Go сохранены",
+        "settingsLoadFailed": "Не удалось загрузить настройки обновления OpenCode Go",
+        "settingsSaveFailed": "Не удалось сохранить настройки обновления OpenCode Go",
+        "settingsOpenButton": "Настроить обновление"
+      },
+      "deepseekResponsesEndpointRequired": "Фиксированный режим Responses для DeepSeek требует явного базового URL конечной точки Responses.",
+      "protocolRules": {
+        "title": "Правила маршрутизации протоколов по моделям",
+        "defaultHint": "Используются встроенные правила профиля провайдера. Настраивайте только при необходимости.",
+        "customHint": "Пользовательские правила проверяются сверху вниз; срабатывает первое совпадение.",
+        "customize": "Настроить правила",
+        "add": "Добавить правило",
+        "restoreDefaults": "Сбросить к стандартным",
+        "noDefaultRules": "Для этого режима нет встроенных правил протокола.",
+        "emptyCustom": "Пользовательские правила не заданы. Несовпадающие модели используют Chat Completions.",
+        "patternPlaceholder": "Шаблон модели (например, claude-* или gpt-*)",
+        "moveUp": "Выше",
+        "moveDown": "Ниже",
+        "additionalProtocols": "Также поддерживает",
+        "malformedWarning": "Существующие данные protocol_rules некорректны и будут сохранены без изменений, если вы не настроите правила или не восстановите значения по умолчанию.",
+        "errors": {
+          "tooManyRules": "Поддерживается не более 64 правил протокола.",
+          "patternRequired": "Необходимо указать шаблон.",
+          "patternTooLong": "Длина шаблона не должна превышать 128 символов.",
+          "patternWhitespace": "Шаблон не должен содержать пробелы или табуляцию.",
+          "patternInvalidWildcard": "Шаблон может содержать не более одного символа * в конце.",
+          "protocolInvalid": "Протокол должен быть chat_completions, anthropic или responses."
+        }
+      },
+      "multiProtocol": {
+        "protocolMode": "Режим протокола",
+        "adaptive": "Адаптивный (рекомендуется)",
+        "routingHint": "Адаптивный режим направляет запросы на соответствующую нативную конечную точку по профилю провайдера."
+      },
+      "minimax": {
+        "baseUrlHint": "Официальные конечные точки MiniMax: https://api.minimaxi.com/v1 (Chat/Responses) и https://api.minimaxi.com/anthropic (Anthropic)."
+      },
+      "commandCode": {
+        "baseUrlHint": "Официальные конечные точки Command Code: https://api.commandcode.ai/provider/v1 (Chat/Responses) и https://api.commandcode.ai/provider (Anthropic)."
+      },
+      "cline": {
+        "baseUrlHint": "Официальная конечная точка Cline: https://api.cline.bot/api/v1 (только Chat Completions)."
+      },
+      "typesafe": {
+        "baseUrlHint": "Официальная конечная точка TypeSafe / Jev System One: https://api.typesafe.ai (модель по умолчанию: jev-latest)."
       },
       "cnProtocolHint": "Фиксированный режим Anthropic использует конечную точку Messages. Kimi и DeepSeek используют нативный Responses, если конечная точка Responses настроена в режиме Responses или адаптивном режиме. Существующие аккаунты Kimi без конечной точки Responses и аккаунты Zhipu продолжают передавать Responses через конечную точку Chat.",
       "cnResponsesBaseUrlPlaceholder": "Базовый URL конечной точки Responses (нативный Kimi / DeepSeek)",
@@ -1877,6 +2018,7 @@ export default {
     "rechargeRatePreview": "Текущая ставка: 1 {currency} = {usd} USD",
     "subscriptionCnyConversion": "Конвертация CNY (1 CNY = {rate} USD)",
     "allDisabled": "Пополнение и подписка сейчас отключены",
+    "noAvailableQuickAmounts": "Для выбранного способа оплаты нет доступных быстрых сумм.",
     "customAmountPlaceholder": "Введите свою сумму",
     "customAmountMinPlaceholder": "Введите сумму (мин. {min})",
     "customAmountRangePlaceholder": "Введите сумму ({min} - {max})",
@@ -1916,6 +2058,7 @@ export default {
       "PAYMENT_DISABLED": "Платежная система отключена.",
       "USER_INACTIVE": "Ваш аккаунт отключен.",
       "BALANCE_PAYMENT_DISABLED": "Перезарядка баланса отключена.",
+      "CUSTOM_AMOUNT_DISABLED": "Произвольная сумма пополнения отключена. Выберите одну из настроенных быстрых сумм.",
       "INVALID_AMOUNT": "Недействительная сумма.",
       "INVALID_INPUT": "Недействительная просьба.",
       "PLAN_NOT_AVAILABLE": "План не найден или больше не доступен.",
@@ -2247,4 +2390,68 @@ export default {
     "quotaEndsIn": "Оригинальное название: {time}",
     "windowNotActive": "Ожидание первого использования",
     "usageOf": "{used} {limit}"
-  },}
+  },
+  "mcp": {
+    "title": "Подключение MCP",
+    "description": "Подключите ИИ-ассистента через OAuth и управляйте его доступом к вашему аккаунту.",
+    "connectionTitle": "Подключение ИИ-ассистента",
+    "connectionDescription": "Используйте клиент с поддержкой удалённого MCP через Streamable HTTP и входа по OAuth.",
+    "endpoint": "URL сервера",
+    "copyEndpoint": "Копировать URL",
+    "connectionLoading": "Загрузка URL сервера…",
+    "connectionLoadFailed": "Не удалось загрузить URL сервера MCP. Попробуйте снова.",
+    "connectStep1": "Добавьте удалённый сервер MCP в ваш ИИ-клиент и укажите этот URL сервера.",
+    "connectStep2": "Выберите Подключить или Войти. Клиент откроет эту платформу в браузере.",
+    "connectStep3": "Войдите, проверьте приложение и адрес возврата, затем выберите права и подтвердите доступ.",
+    "capabilities": "Личный доступ позволяет просматривать баланс, использование и подписки, а также управлять своими API-ключами. Доступ платформы также позволяет управлять пользователями, группами и upstream-аккаунтами. Доступные инструменты зависят от выданных разрешений.",
+    "grantsTitle": "Авторизованные приложения",
+    "grantsDescription": "Просматривайте подключённые приложения. Отзыв доступа отключает приложение; для повторного подключения начните авторизацию в клиенте.",
+    "grantId": "ID авторизации: {id}",
+    "scope": "Область доступа",
+    "userScope": "Личный аккаунт",
+    "adminScope": "Управление платформой",
+    "userScopeHint": "Доступ только к вашим ресурсам в рамках текущих прав платформы.",
+    "adminScopeHint": "Доступ к инструментам управления платформой, пока ваш аккаунт остаётся активным администратором. Может потребоваться двухфакторная проверка.",
+    "adminWriteHint": "Права на запись для управления платформой всегда требуют двухфакторной проверки (TOTP), даже если глобальное подтверждение отключено.",
+    "permissions": "Разрешения",
+    "readOnly": "Только чтение",
+    "readWrite": "Разрешить изменения",
+    "readOnlyHint": "Доступны только инструменты чтения для анализа использования и проверки состояния.",
+    "readWriteHint": "Разрешает создание, изменение и удаление ресурсов в выбранной области, включая API-ключи и платёжные права. Подтверждайте только для доверенных приложений.",
+    "empty": "Пока нет авторизованных приложений. Начните подключение в ИИ-клиенте, используя URL сервера выше.",
+    "loading": "Загрузка авторизованных приложений…",
+    "loadFailed": "Не удалось загрузить авторизованные приложения. Попробуйте снова.",
+    "revokeFailed": "Не удалось отозвать доступ приложения.",
+    "createdAt": "Авторизовано {date}",
+    "expiresAt": "Истекает: {date}",
+    "lastUsedAt": "Последнее использование: {date}",
+    "neverUsed": "Не использовалось",
+    "active": "Активно",
+    "expired": "Истекло",
+    "invalidated": "Недействительно (изменились права или пароль аккаунта)",
+    "revoked": "Отозвано",
+    "revoke": "Отозвать доступ",
+    "revokeTitle": "Отзыв доступа приложения",
+    "revokeConfirm": "Приложение «{name}» потеряет доступ к платформе. Чтобы подключить его снова, начните новый вход из этого приложения.",
+    "revokeSuccess": "Доступ приложения отозван",
+    "consentTitle": "Авторизация приложения MCP",
+    "consentDescription": "Выберите, к чему это приложение сможет обращаться от вашего имени.",
+    "consentLoading": "Проверка запроса авторизации…",
+    "consentLoadFailed": "Не удалось проверить этот запрос авторизации.",
+    "consentRetryHint": "Вернитесь в ИИ-клиент и начните новое подключение.",
+    "backToConnections": "Управление подключениями MCP",
+    "applicationName": "Название приложения (передано клиентом)",
+    "clientId": "ID клиента",
+    "returnAddress": "Адрес возврата",
+    "requestedAccess": "Запрашиваемый доступ",
+    "requestedAccessDescription": "Доступ MCP к этой платформе, ограниченный выбранной ниже областью и разрешениями.",
+    "untrustedApplicationHint": "Названия приложений передаются клиентами и не проверяются. Проверьте адрес возврата и подтверждайте только если вы сами начали подключение.",
+    "signedInAs": "Вход выполнен как {email}",
+    "approve": "Разрешить доступ",
+    "deny": "Отклонить",
+    "invalidRequest": "Запрос авторизации недействителен или неполон. Доступ не был предоставлен.",
+    "invalidRedirect": "Сервер вернул неожиданный адрес возврата. Повторите подключение из клиента.",
+    "consentSubmitFailed": "Не удалось завершить авторизацию. Попробуйте снова.",
+    "sessionChanged": "Ваш аккаунт изменился. Пожалуйста, проверьте и подтвердите запрос заново."
+  }
+}

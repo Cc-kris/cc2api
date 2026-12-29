@@ -23,7 +23,7 @@ func TestDashboardUserUsageTrend_MetricOrderingAndCacheTokens(t *testing.T) {
 			AddRow("2026-03-01", int64(1), "tokens@test.com", "tokens", int64(5), int64(1500), 0.2, 0.1).
 			AddRow("2026-03-01", int64(2), "spend@test.com", "spend", int64(1), int64(100), 5.0, 5.0)
 
-		mock.ExpectQuery(`ORDER BY SUM\(input_tokens \+ output_tokens \+ cache_creation_tokens \+ cache_read_tokens\) DESC, user_id ASC[\s\S]*ORDER BY date ASC, tokens DESC, u\.user_id ASC`).
+		mock.ExpectQuery(`ORDER BY SUM\(input_tokens::bigint \+ output_tokens \+ cache_creation_tokens \+ cache_read_tokens\) DESC, user_id ASC[\s\S]*ORDER BY date ASC, tokens DESC, u\.user_id ASC`).
 			WithArgs(start, end, 12, start, end).
 			WillReturnRows(rows)
 

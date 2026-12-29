@@ -383,7 +383,7 @@ func (r *upstreamRepository) upstreamStatsSummary(ctx context.Context) (*service
 	err := r.db.QueryRowContext(ctx, `
 WITH upstream_balance AS (`+strings.TrimPrefix(upstreamListSQL, "\n")+` WHERE u.deleted_at IS NULL), token_totals AS (
   SELECT COALESCE(SUM(ul.input_tokens),0)::bigint AS input_tokens, COALESCE(SUM(ul.output_tokens),0)::bigint AS output_tokens,
-         COALESCE(SUM(ul.cache_creation_tokens + ul.cache_creation_5m_tokens + ul.cache_creation_1h_tokens),0)::bigint AS cache_write_tokens,
+         COALESCE(SUM(ul.cache_creation_tokens::bigint + ul.cache_creation_5m_tokens + ul.cache_creation_1h_tokens),0)::bigint AS cache_write_tokens,
          COALESCE(SUM(ul.cache_read_tokens),0)::bigint AS cache_read_tokens
   FROM usage_logs ul JOIN users usr ON usr.id=ul.user_id AND usr.role <> $1 AND usr.deleted_at IS NULL
 )
@@ -407,7 +407,7 @@ SELECT u.id, u.name,
        COALESCE(SUM(CASE WHEN usr.id IS NOT NULL THEN `+upstreamCostExpr("u")+` ELSE 0 END),0)::float8,
        COALESCE(SUM(CASE WHEN usr.id IS NOT NULL THEN ul.input_tokens ELSE 0 END),0)::bigint,
        COALESCE(SUM(CASE WHEN usr.id IS NOT NULL THEN ul.output_tokens ELSE 0 END),0)::bigint,
-       COALESCE(SUM(CASE WHEN usr.id IS NOT NULL THEN ul.cache_creation_tokens + ul.cache_creation_5m_tokens + ul.cache_creation_1h_tokens ELSE 0 END),0)::bigint,
+       COALESCE(SUM(CASE WHEN usr.id IS NOT NULL THEN ul.cache_creation_tokens::bigint + ul.cache_creation_5m_tokens + ul.cache_creation_1h_tokens ELSE 0 END),0)::bigint,
        COALESCE(SUM(CASE WHEN usr.id IS NOT NULL THEN ul.cache_read_tokens ELSE 0 END),0)::bigint
 FROM upstreams u
 LEFT JOIN accounts a ON a.deleted_at IS NULL AND normalized_account_base_url(a.credentials, a.extra, a.platform, a.type) = u.normalized_base_url
@@ -441,7 +441,7 @@ func (r *upstreamRepository) upstreamTokenTrend(ctx context.Context, start, end 
 	rows, err := r.db.QueryContext(ctx, fmt.Sprintf(`
 SELECT %s AS bucket, u.id, u.name, COALESCE(SUM(`+upstreamCostExpr("u")+`),0)::float8,
        COALESCE(SUM(ul.input_tokens),0)::bigint, COALESCE(SUM(ul.output_tokens),0)::bigint,
-       COALESCE(SUM(ul.cache_creation_tokens + ul.cache_creation_5m_tokens + ul.cache_creation_1h_tokens),0)::bigint,
+       COALESCE(SUM(ul.cache_creation_tokens::bigint + ul.cache_creation_5m_tokens + ul.cache_creation_1h_tokens),0)::bigint,
        COALESCE(SUM(ul.cache_read_tokens),0)::bigint
 FROM usage_logs ul
 JOIN users usr ON usr.id=ul.user_id AND usr.role <> $3 AND usr.deleted_at IS NULL

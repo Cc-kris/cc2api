@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/shopspring/decimal"
 )
 
@@ -262,6 +264,9 @@ func NewAccountService(accountRepo AccountRepository, groupRepo GroupRepository)
 
 // Create 创建账号
 func (s *AccountService) Create(ctx context.Context, req CreateAccountRequest) (*Account, error) {
+	if req.Platform == PlatformTypeSafe && req.Type != AccountTypeAPIKey {
+		return nil, errors.New("typesafe accounts only support apikey credentials")
+	}
 	// 验证分组是否存在（如果指定了分组）
 	if len(req.GroupIDs) > 0 {
 		if err := s.validateGroupIDsExist(ctx, req.GroupIDs); err != nil {
@@ -536,10 +541,22 @@ func (s *AccountService) TestCredentials(ctx context.Context, id int64) error {
 	case PlatformOpenAI:
 		// TODO: 测试OpenAI API凭证
 		return nil
-	case PlatformKimi, PlatformZhipu, PlatformDeepSeek:
+	case PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax:
 		// OpenAI-compatible domestic providers use the same API-key contract.
 		return nil
 	case PlatformGrok:
+		return nil
+	case PlatformTypeSafe:
+		if account.Type != AccountTypeAPIKey {
+			return errors.New("typesafe accounts only support apikey credentials")
+		}
+		if account.GetTypeSafeAPIKey() == "" {
+			return errors.New("typesafe api key is missing")
+		}
+		baseURL := account.GetTypeSafeBaseURL()
+		if _, err := urlvalidator.ValidateURLFormat(baseURL, true); err != nil {
+			return fmt.Errorf("invalid typesafe base_url: %w", err)
+		}
 		return nil
 	case PlatformGemini:
 		// TODO: 测试Gemini API凭证

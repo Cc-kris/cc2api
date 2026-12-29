@@ -267,6 +267,7 @@ export interface PublicSettings {
   github_oauth_enabled: boolean
   google_oauth_enabled: boolean
   backend_mode_enabled: boolean
+  mcp_enabled?: boolean
   version: string
   balance_low_notify_enabled: boolean
   account_quota_notify_enabled: boolean
@@ -610,12 +611,17 @@ export interface Group {
   video_price_480p: number | null
   video_price_720p: number | null
   video_price_1080p: number | null
+  audio_realtime_price_per_min?: number | null
+  audio_tts_price_per_million_chars?: number | null
+  audio_stt_price_per_hour?: number | null
   // Claude Code 客户端限制
   claude_code_only: boolean
   fallback_group_id: number | null
   fallback_group_id_on_invalid_request: number | null
   // OpenAI Messages 调度开关（用户侧需要此字段判断是否展示 Claude Code 教程）
   allow_messages_dispatch?: boolean
+  // OpenAI Live 接口开关
+  allow_live?: boolean
   default_mapped_model?: string
   messages_dispatch_model_config?: OpenAIMessagesDispatchModelConfig
   require_oauth_only: boolean
@@ -667,6 +673,11 @@ export type CompositeRouteTargetPlatform =
   | 'kimi'
   | 'zhipu'
   | 'deepseek'
+  | 'minimax'
+  | 'command_code'
+  | 'cline'
+  | 'typesafe'
+  | 'opencode_go'
 
 /** Public fields returned by the composite route registry. */
 export interface CompositeModelRoute {
@@ -850,6 +861,10 @@ export interface CreateGroupRequest {
   video_price_480p?: number | null
   video_price_720p?: number | null
   video_price_1080p?: number | null
+  audio_realtime_price_per_min?: number | null
+  audio_tts_price_per_million_chars?: number | null
+  audio_stt_price_per_hour?: number | null
+  allow_live?: boolean
   claude_code_only?: boolean
   fallback_group_id?: number | null
   fallback_group_id_on_invalid_request?: number | null
@@ -899,6 +914,10 @@ export interface UpdateGroupRequest {
   video_price_480p?: number | null
   video_price_720p?: number | null
   video_price_1080p?: number | null
+  audio_realtime_price_per_min?: number | null
+  audio_tts_price_per_million_chars?: number | null
+  audio_stt_price_per_hour?: number | null
+  allow_live?: boolean
   claude_code_only?: boolean
   fallback_group_id?: number | null
   fallback_group_id_on_invalid_request?: number | null
@@ -924,13 +943,49 @@ export interface UpdateGroupRequest {
 // ==================== Account & Proxy Types ====================
 
 /** Platforms with built-in labels, icons, colors or account forms. */
-export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'seedace' | 'ollama' | 'kimi' | 'zhipu' | 'deepseek'
+export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'seedace' | 'ollama' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'command_code' | 'cline' | 'typesafe' | 'opencode_go'
 /** Keep literal completion for built-ins while accepting newly registered backend platforms. */
 export type AccountPlatform = KnownAccountPlatform | (string & {})
 export type AccountType = 'oauth' | 'setup-token' | 'apikey' | 'upstream' | 'bedrock' | 'service_account'
 
+export interface OpenCodeGoUsageSettings {
+  enabled: boolean
+  interval_minutes: number
+  debounce_minutes: number
+}
+
+export interface OpenCodeGoUsageWindow {
+  status: string
+  percent: number
+  resets_at: string
+}
+
+export interface OpenCodeGoUsageData {
+  rolling: OpenCodeGoUsageWindow
+  weekly: OpenCodeGoUsageWindow
+  monthly: OpenCodeGoUsageWindow
+}
+
+export interface OpenCodeGoUsageSnapshot {
+  status: 'ok' | 'unauthorized' | 'failed'
+  data?: OpenCodeGoUsageData
+  fetched_at?: string
+  last_attempt_at: string
+  next_refresh_at: string
+  failure_count?: number
+  http_status?: number
+  last_error?: string
+}
+
+export interface OpenCodeGoUsageState {
+  account_id: number
+  eligible: boolean
+  auto_refresh_enabled: boolean
+  snapshot?: OpenCodeGoUsageSnapshot
+}
+
 export interface CNProviderQuotaTier {
-  window: '5h' | 'weekly'
+  window: '5h' | 'weekly' | 'monthly'
   used_percent: number
   reset_at?: string | null
 }
@@ -1110,6 +1165,7 @@ export interface Account {
   credentials_status?: Record<string, boolean>
   ollama_cloud_usage_eligible?: boolean
   ollama_cloud_session_configured?: boolean
+  opencode_go_usage?: OpenCodeGoUsageState
   // Extra fields including Codex usage, OpenAI compact capability, and model-level rate limits.
   extra?: (CodexUsageSnapshot & OpenAICompactState & {
     model_rate_limits?: Record<string, { rate_limited_at: string; rate_limit_reset_at: string }>
@@ -1622,7 +1678,7 @@ export interface CodexSessionImportResult {
 // ==================== Usage & Redeem Types ====================
 
 export type RedeemCodeType = 'balance' | 'concurrency' | 'subscription' | 'invitation'
-export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2' | 'cyber_blocked'
+export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2' | 'cyber_blocked' | 'live'
 export type ImageSizeSource = 'output' | 'input' | 'default' | 'legacy'
 export type ImageSizeBreakdown = Record<string, number>
 

@@ -147,7 +147,7 @@ func (r *opsRepository) ListPromptCacheStats(ctx context.Context, filter *servic
 	query := `
 SELECT
   COALESCE(SUM(ul.cache_read_tokens), 0)::bigint AS read_tokens,
-  COALESCE(SUM(ul.cache_creation_tokens + ul.cache_creation_5m_tokens + ul.cache_creation_1h_tokens), 0)::bigint AS write_tokens,
+  COALESCE(SUM(ul.cache_creation_tokens::bigint + ul.cache_creation_5m_tokens + ul.cache_creation_1h_tokens), 0)::bigint AS write_tokens,
   COALESCE(SUM(ul.cache_read_cost + ul.cache_creation_cost), 0)::text AS estimated_saved_amount
 FROM usage_logs ul
 ` + join + `
@@ -160,7 +160,7 @@ SELECT DISTINCT COALESCE(NULLIF(TRIM(ul.model), ''), 'unknown') AS model
 FROM usage_logs ul
 ` + join + `
 WHERE ` + strings.Join(where, " AND ") + `
-  AND (ul.cache_read_tokens + ul.cache_creation_tokens + ul.cache_creation_5m_tokens + ul.cache_creation_1h_tokens) > 0
+  AND (ul.cache_read_tokens::bigint + ul.cache_creation_tokens + ul.cache_creation_5m_tokens + ul.cache_creation_1h_tokens) > 0
 GROUP BY COALESCE(NULLIF(TRIM(ul.model), ''), 'unknown')
 HAVING COALESCE(SUM(ul.cache_read_cost + ul.cache_creation_cost), 0) = 0
 ORDER BY model ASC`

@@ -21,6 +21,8 @@ export interface AdminPaymentConfig {
   enabled: boolean
   min_amount: number
   max_amount: number
+  quick_amounts?: number[]
+  custom_amount_enabled?: boolean
   daily_limit: number
   order_timeout_minutes: number
   max_pending_orders: number
@@ -44,6 +46,8 @@ export interface UpdatePaymentConfigRequest {
   enabled?: boolean
   min_amount?: number
   max_amount?: number
+  quick_amounts?: number[]
+  custom_amount_enabled?: boolean
   daily_limit?: number
   order_timeout_minutes?: number
   max_pending_orders?: number

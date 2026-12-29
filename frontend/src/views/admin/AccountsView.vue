@@ -131,6 +131,12 @@
                       </span>
                       <span class="flex-1 text-left">{{ t('admin.tlsFingerprintProfiles.title') }}</span>
                     </button>
+                    <button class="account-tools-menu-item" data-testid="opencode-go-usage-settings-btn" @click="openOpenCodeGoUsageSettings">
+                      <span class="account-tools-menu-icon bg-pink-50 text-pink-600 dark:bg-pink-900/30 dark:text-pink-300">
+                        <Icon name="cog" size="sm" />
+                      </span>
+                      <span class="flex-1 text-left">{{ t('admin.accounts.opencodeGo.settingsTitle') }}</span>
+                    </button>
                     <button class="account-tools-menu-item" :disabled="batchTesting" @click="handleBatchTestActive">
                       <span class="account-tools-menu-icon bg-emerald-50 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-300">
                         <Icon name="bolt" size="sm" />
@@ -359,9 +365,17 @@
             <AccountGroupsCell :groups="accountGroups(row)" :max-display="4" />
           </template>
           <template #cell-usage="{ row }">
+            <OpenCodeGoUsageCell
+              v-if="isOpenCodeGoUsageAccount(row)"
+              :account="row"
+              :can-manage="Boolean(authStore.isAdmin)"
+              @account-updated="handleAccountUpdated"
+              @group-state-changed="handleOpenCodeGoGroupStateChanged"
+            />
             <CNProviderQuotaCell
-              v-if="isCNProviderQuotaPlatform(row.platform) && !isOfficialOllamaCloudAccount(row)"
+              v-else-if="isCNProviderQuotaPlatform(row.platform) && !isOfficialOllamaCloudAccount(row)"
               :account-id="row.id"
+              :platform="row.platform"
               :snapshot="row.cn_provider_quota_snapshot"
             />
             <AccountUsageCell
@@ -370,8 +384,10 @@
               :today-stats="todayStatsByAccountId[String(row.id)] ?? null"
               :today-stats-loading="todayStatsLoading"
               :manual-refresh-token="usageManualRefreshToken"
+              :can-manage-open-code-go="Boolean(authStore.isAdmin)"
               :desktop-batch="isDesktopUsage || isOfficialOllamaCloudAccount(row) ? desktopUsageBatch : undefined"
               @account-updated="handleAccountUpdated"
+              @group-state-changed="handleOpenCodeGoGroupStateChanged"
             />
           </template>
           <template #cell-proxy="{ row }">
@@ -473,6 +489,7 @@
     </ConfirmDialog>
     <ErrorPassthroughRulesModal :show="showErrorPassthrough" @close="showErrorPassthrough = false" />
     <TLSFingerprintProfilesModal :show="showTLSFingerprintProfiles" @close="showTLSFingerprintProfiles = false" />
+    <OpenCodeGoUsageSettingsModal :show="showOpenCodeGoUsageSettings" @close="showOpenCodeGoUsageSettings = false" />
     <TotpStepUpDialog :controller="accountExportStepUp" />
   </AppLayout>
 </template>
@@ -525,7 +542,9 @@ const schedulingThresholdDescription = (account: Account) => {
   return t('admin.accounts.status.usageThresholdDetail', { window: reason?.window || '-', used: reason?.used_percent ?? '-', threshold: reason?.threshold_percent ?? '-' })
 }
 import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
+import OpenCodeGoUsageCell from '@/components/account/OpenCodeGoUsageCell.vue'
 import CNProviderQuotaCell from '@/components/admin/account/CNProviderQuotaCell.vue'
+import OpenCodeGoUsageSettingsModal from '@/components/admin/account/OpenCodeGoUsageSettingsModal.vue'
 import AccountTodayStatsCell from '@/components/account/AccountTodayStatsCell.vue'
 import AccountGroupsCell from '@/components/account/AccountGroupsCell.vue'
 import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
@@ -538,6 +557,7 @@ import TLSFingerprintProfilesModal from '@/components/admin/TLSFingerprintProfil
 import { ACCOUNT_USAGE_DESKTOP_QUERY, buildGrokUsageRefreshKey, buildOpenAIUsageRefreshKey, getGrokAccountPlan } from '@/utils/accountUsageRefresh'
 import { useAccountUsageBatch } from '@/composables/useAccountUsageBatch'
 import { isOfficialOllamaCloudAccount } from '@/utils/ollamaCloudUsage'
+import { isOpenCodeGoUsageAccount } from '@/utils/opencodeGoUsage'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import type { Account, AccountPlatform, AccountType, Proxy as AccountProxy, SimpleModeGroupResponse, WindowStats, ClaudeModel } from '@/types'
@@ -545,7 +565,7 @@ import type { Account, AccountPlatform, AccountType, Proxy as AccountProxy, Simp
 const { t } = useI18n()
 const appStore = useAppStore()
 const authStore = useAuthStore()
-const isCNProviderQuotaPlatform = (platform: AccountPlatform) => ['kimi', 'zhipu', 'deepseek'].includes(platform)
+const isCNProviderQuotaPlatform = (platform: AccountPlatform) => ['kimi', 'zhipu', 'deepseek', 'minimax', 'cline', 'command_code'].includes(platform)
 const batchTesting = ref(false)
 
 const proxies = ref<AccountProxy[]>([])
@@ -612,6 +632,7 @@ const showTest = ref(false)
 const showStats = ref(false)
 const showErrorPassthrough = ref(false)
 const showTLSFingerprintProfiles = ref(false)
+const showOpenCodeGoUsageSettings = ref(false)
 const edAcc = ref<Account | null>(null)
 const tempUnschedAcc = ref<Account | null>(null)
 const deletingAcc = ref<Account | null>(null)
@@ -875,7 +896,8 @@ function accountQueryKey(page: number, pageSize: number, filters: NonNullable<Pa
 // removing the last membership clears the previous row's group IDs.
 const normalizeAccountListRow = (row: Account): Account => ({
   ...row,
-  group_ids: row.group_ids ?? row.groups?.map(group => group.id) ?? []
+  group_ids: row.group_ids ?? row.groups?.map(group => group.id) ?? [],
+  opencode_go_usage: row.opencode_go_usage,
 })
 
 const loadedAccountQuery = ref<string | null>(null)
@@ -1093,10 +1115,20 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
 const syncAccountRefs = (nextAccount: Account) => {
   for (const accountRef of [edAcc, reAuthAcc, tempUnschedAcc, deletingAcc, testingAcc, statsAcc, scheduleAcc]) {
     if (accountRef.value?.id === nextAccount.id) {
-      accountRef.value = { ...accountRef.value, ...nextAccount }
+      accountRef.value = {
+        ...accountRef.value,
+        ...nextAccount,
+        opencode_go_usage: nextAccount.opencode_go_usage,
+      }
     }
   }
-  if (menu.acc?.id === nextAccount.id) menu.acc = { ...menu.acc, ...nextAccount }
+  if (menu.acc?.id === nextAccount.id) {
+    menu.acc = {
+      ...menu.acc,
+      ...nextAccount,
+      opencode_go_usage: nextAccount.opencode_go_usage,
+    }
+  }
 }
 
 const mergeAccountsIncrementally = (nextRows: Account[]) => {
@@ -1199,6 +1231,11 @@ const openErrorPassthrough = () => {
 const openTLSFingerprintProfiles = () => {
   closeAccountToolsDropdown()
   showTLSFingerprintProfiles.value = true
+}
+
+const openOpenCodeGoUsageSettings = () => {
+  closeAccountToolsDropdown()
+  showOpenCodeGoUsageSettings.value = true
 }
 
 const syncPendingListChanges = handleManualRefresh
@@ -1878,6 +1915,9 @@ const accountMatchesCurrentFilters = (account: Account) => {
 const mergeRuntimeFields = (oldAccount: Account, updatedAccount: Account): Account => ({
   ...oldAccount,
   ...updatedAccount,
+  // Explicitly replace server-managed OpenCode Go usage state so Go -> Zen or
+  // unmounted cross-platform accounts never retain a stale snapshot.
+  opencode_go_usage: updatedAccount.opencode_go_usage,
   current_concurrency: updatedAccount.current_concurrency ?? oldAccount.current_concurrency,
   current_window_cost: updatedAccount.current_window_cost ?? oldAccount.current_window_cost,
   active_sessions: updatedAccount.active_sessions ?? oldAccount.active_sessions
@@ -1919,6 +1959,11 @@ const patchAccountInList = (updatedAccount: Account) => {
 const handleAccountUpdated = (updatedAccount: Account) => {
   patchAccountInList(updatedAccount)
   enterAutoRefreshSilentWindow()
+}
+const handleOpenCodeGoGroupStateChanged = (updatedAccount: Account) => {
+  patchAccountInList(updatedAccount)
+  autoRefreshETag.value = ''
+  void refreshAccountsIncrementally()
 }
 // A cell may flush a pending save while this view is being destroyed.
 let priorityUpdatesDisposed = false

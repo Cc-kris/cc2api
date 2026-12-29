@@ -5,7 +5,7 @@
 
 import { apiClient } from '../client'
 
-export type Provider = 'openai' | 'anthropic' | 'gemini' | 'grok' | 'antigravity' | 'kimi' | 'zhipu' | 'deepseek'
+export type Provider = 'openai' | 'anthropic' | 'gemini' | 'grok' | 'antigravity' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'opencode_go'
 export type MonitorStatus = 'operational' | 'degraded' | 'failed' | 'error'
 export type MonitorHealthWindowStatus = 'known' | 'unknown'
 

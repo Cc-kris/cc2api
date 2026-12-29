@@ -107,7 +107,7 @@ func (r *accountRepository) Create(ctx context.Context, account *service.Account
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
-		SetExtra(normalizeJSONMap(mergeManagedCatalogExtra(account.Extra, nil))).
+		SetExtra(normalizeJSONMap(stripOpenCodeGoManagedExtra(mergeManagedCatalogExtra(account.Extra, nil)))).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).
@@ -190,7 +190,7 @@ func (r *accountRepository) CreateWithUpstreamMultiplierAudit(ctx context.Contex
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
-		SetExtra(normalizeJSONMap(mergeManagedCatalogExtra(account.Extra, nil))).
+		SetExtra(normalizeJSONMap(stripOpenCodeGoManagedExtra(mergeManagedCatalogExtra(account.Extra, nil)))).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).
@@ -440,7 +440,7 @@ func (r *accountRepository) UpdateAccountWithUpstreamMultiplierAudit(
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
-		SetExtra(normalizeJSONMap(mergeAccountExtraForUpdate(account.Extra, current.Extra))).
+		SetExtra(normalizeJSONMap(mergeOpenCodeGoManagedExtraForUpdate(account, current, mergeAccountExtraForUpdate(account.Extra, current.Extra)))).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).
@@ -955,10 +955,12 @@ func (r *accountRepository) Update(ctx context.Context, account *service.Account
 		defer func() { _ = tx.Rollback() }()
 		client = tx.Client()
 	}
-	// Preserve sync-owned JSON under the same row lock as the edit. A
-	// service-level merge from the pre-edit read can still race catalog CAS.
+	// Preserve sync-owned JSON and OpenCode managed usage state under the same
+	// row lock as the edit. A service-level merge from the pre-edit read can
+	// still race catalog CAS or concurrent usage refresh writes.
 	current, err := client.Account.Query().Where(dbaccount.IDEQ(account.ID)).
-		Select(dbaccount.FieldExtra).ForUpdate().Only(ctx)
+		Select(dbaccount.FieldPlatform, dbaccount.FieldType, dbaccount.FieldCredentials, dbaccount.FieldProxyID, dbaccount.FieldExtra).
+		ForUpdate().Only(ctx)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
 	}
@@ -968,7 +970,7 @@ func (r *accountRepository) Update(ctx context.Context, account *service.Account
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
-		SetExtra(normalizeJSONMap(mergeAccountExtraForUpdate(account.Extra, current.Extra))).
+		SetExtra(normalizeJSONMap(mergeOpenCodeGoManagedExtraForUpdate(account, current, mergeAccountExtraForUpdate(account.Extra, current.Extra)))).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).
@@ -1143,15 +1145,57 @@ func (r *accountRepository) SaveOAuthCredentials(ctx context.Context, existing *
 }
 
 func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, credentials map[string]any) error {
-	_, err := r.client.Account.UpdateOneID(id).
-		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(credentials))).
-		Save(ctx)
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.UpdateCredentials(ctx, id, credentials)
+	}
+	normalized := normalizeJSONMap(service.SanitizeStoredCredentials(credentials))
+	payload, err := json.Marshal(normalized)
+	if err != nil {
+		return err
+	}
+	res, err := clientFromContext(ctx, r.client).ExecContext(ctx, updateAccountCredentialsSQL, string(payload), id)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return service.ErrAccountNotFound
 	}
 	r.syncSchedulerAccountSnapshot(ctx, id)
 	return nil
 }
+
+const updateAccountCredentialsSQL = `
+	UPDATE accounts
+	SET
+		credentials = $1::jsonb,
+		extra = CASE
+			WHEN type = 'apikey'
+				AND credentials IS DISTINCT FROM $1::jsonb
+				AND (
+					(platform = 'opencode_go'
+						AND COALESCE(btrim(credentials ->> 'account_mode') <> 'zen', true))
+					OR (platform IN (` + opencodeGoUsageMountPlatformsSQL + `)
+						AND ` + opencodeGoBaseURLMatchSQLPrefix + `credentials ->> 'base_url'` + opencodeGoBaseURLMatchSQLSuffix + `)
+				)
+				AND (
+					credentials -> 'api_key' IS DISTINCT FROM $1::jsonb -> 'api_key'
+					OR (platform = 'opencode_go'
+						AND COALESCE(btrim($1::jsonb ->> 'account_mode') <> 'zen', true) IS NOT TRUE)
+					OR (platform IN (` + opencodeGoUsageMountPlatformsSQL + `)
+						AND (` + opencodeGoBaseURLMatchSQLPrefix + `$1::jsonb ->> 'base_url'` + opencodeGoBaseURLMatchSQLSuffix + `) IS NOT TRUE)
+				)
+			THEN COALESCE(extra, '{}'::jsonb)
+				- 'opencode_go_usage_auto_refresh'
+				- 'opencode_go_usage_snapshot'
+			ELSE extra
+		END,
+		updated_at = NOW()
+	WHERE id = $2 AND deleted_at IS NULL
+`
 
 func (r *accountRepository) Delete(ctx context.Context, id int64) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
@@ -2292,15 +2336,152 @@ func (r *accountRepository) SetOllamaCloudRateLimitedIfLater(ctx context.Context
 }
 
 func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time) error {
-	return r.setModelRateLimit(ctx, id, scope, resetAt, nil)
+	return r.setModelRateLimit(ctx, id, scope, resetAt, "", nil)
+}
+
+func (r *accountRepository) SetModelRateLimitWithReason(ctx context.Context, id int64, scope string, resetAt time.Time, reason string) error {
+	return r.setModelRateLimit(ctx, id, scope, resetAt, reason, nil)
+}
+
+// SetModelRateLimitIfManageable updates extra.model_rate_limits[scope] only when
+// the existing entry is absent/expired or carries a reason starting with one of
+// manageablePrefixes. Used by Cline quota probes so an active unprovable reason
+// (such as cline_spend_limit or cline_inference_cap) is never overwritten.
+func (r *accountRepository) SetModelRateLimitIfManageable(
+	ctx context.Context,
+	id int64,
+	scope string,
+	resetAt time.Time,
+	reason string,
+	manageablePrefixes []string,
+	now time.Time,
+) (bool, error) {
+	if scope == "" {
+		return false, nil
+	}
+	nowUTC := now.UTC()
+	if nowUTC.IsZero() {
+		nowUTC = time.Now().UTC()
+	}
+	payload := map[string]string{
+		"rate_limited_at":     nowUTC.Format(time.RFC3339),
+		"rate_limit_reset_at": resetAt.UTC().Format(time.RFC3339),
+	}
+	if trimmedReason := strings.TrimSpace(reason); trimmedReason != "" {
+		payload["reason"] = trimmedReason
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return false, err
+	}
+
+	client := clientFromContext(ctx, r.client)
+	var updated, exists bool
+	err = scanSingleRow(ctx, client, `WITH updated AS (
+		UPDATE accounts SET
+			extra = jsonb_set(
+				jsonb_set(COALESCE(extra, '{}'::jsonb), '{model_rate_limits}'::text[], COALESCE(extra->'model_rate_limits', '{}'::jsonb), true),
+				ARRAY['model_rate_limits', $1]::text[],
+				$2::jsonb,
+				true
+			),
+			updated_at = NOW()
+		WHERE id = $3 AND deleted_at IS NULL
+			AND (
+				NOT COALESCE(jsonb_path_match_tz(
+					'null'::jsonb, '$current.datetime() > $now.datetime()',
+					jsonb_build_object('current', extra #> ARRAY['model_rate_limits', $1, 'rate_limit_reset_at']::text[], 'now', $4::text), true
+				), false)
+				OR EXISTS (
+					SELECT 1 FROM unnest($5::text[]) AS p
+					WHERE left(COALESCE(extra #>> ARRAY['model_rate_limits', $1, 'reason']::text[], ''), char_length(p)) = p
+				)
+			)
+		RETURNING id
+	)
+	SELECT EXISTS (SELECT 1 FROM updated), EXISTS (SELECT 1 FROM accounts WHERE id = $3 AND deleted_at IS NULL)`,
+		[]any{scope, raw, id, nowUTC.Format(time.RFC3339), pq.Array(manageablePrefixes)}, &updated, &exists,
+	)
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, service.ErrAccountNotFound
+	}
+	if updated {
+		if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+			logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue model rate limit failed: account=%d err=%v", id, err)
+		}
+	}
+	return updated, nil
+}
+
+// ClearModelRateLimitIfMatches expires extra.model_rate_limits[scope] only when
+// both stored reason and rate_limit_reset_at still match the snapshot observed by
+// the recovery probe, preventing stale probes from wiping concurrent limits.
+func (r *accountRepository) ClearModelRateLimitIfMatches(
+	ctx context.Context,
+	id int64,
+	scope string,
+	expectedReason string,
+	expectedResetAt time.Time,
+	clearAt time.Time,
+) (bool, error) {
+	if scope == "" {
+		return false, nil
+	}
+	clearUTC := clearAt.UTC()
+	if clearUTC.IsZero() {
+		clearUTC = time.Now().UTC()
+	}
+	payload := map[string]string{
+		"rate_limited_at":     clearUTC.Format(time.RFC3339),
+		"rate_limit_reset_at": clearUTC.Format(time.RFC3339),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return false, err
+	}
+
+	client := clientFromContext(ctx, r.client)
+	var updated, exists bool
+	err = scanSingleRow(ctx, client, `WITH updated AS (
+		UPDATE accounts SET
+			extra = jsonb_set(
+				jsonb_set(COALESCE(extra, '{}'::jsonb), '{model_rate_limits}'::text[], COALESCE(extra->'model_rate_limits', '{}'::jsonb), true),
+				ARRAY['model_rate_limits', $1]::text[],
+				$2::jsonb,
+				true
+			),
+			updated_at = NOW()
+		WHERE id = $3 AND deleted_at IS NULL
+			AND COALESCE(extra #>> ARRAY['model_rate_limits', $1, 'reason']::text[], '') = $4
+			AND COALESCE(extra #>> ARRAY['model_rate_limits', $1, 'rate_limit_reset_at']::text[], '') = $5
+		RETURNING id
+	)
+	SELECT EXISTS (SELECT 1 FROM updated), EXISTS (SELECT 1 FROM accounts WHERE id = $3 AND deleted_at IS NULL)`,
+		[]any{scope, raw, id, expectedReason, expectedResetAt.UTC().Format(time.RFC3339)}, &updated, &exists,
+	)
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, service.ErrAccountNotFound
+	}
+	if updated {
+		if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+			logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue clear model rate limit failed: account=%d err=%v", id, err)
+		}
+	}
+	return updated, nil
 }
 
 func (r *accountRepository) SetGrokModelRateLimitIfGeneration(ctx context.Context, id int64, scope string, resetAt time.Time, generation uint64) error {
 	expected := strconv.FormatUint(generation, 10)
-	return r.setModelRateLimit(ctx, id, scope, resetAt, &expected)
+	return r.setModelRateLimit(ctx, id, scope, resetAt, "", &expected)
 }
 
-func (r *accountRepository) setModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time, expectedGeneration *string) error {
+func (r *accountRepository) setModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time, reason string, expectedGeneration *string) error {
 	if scope == "" {
 		return nil
 	}
@@ -2308,6 +2489,9 @@ func (r *accountRepository) setModelRateLimit(ctx context.Context, id int64, sco
 	payload := map[string]string{
 		"rate_limited_at":     now.Format(time.RFC3339),
 		"rate_limit_reset_at": resetAt.UTC().Format(time.RFC3339),
+	}
+	if trimmedReason := strings.TrimSpace(reason); trimmedReason != "" {
+		payload["reason"] = trimmedReason
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -2412,6 +2596,39 @@ func (r *accountRepository) ClearTempUnschedulable(ctx context.Context, id int64
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue clear temp unschedulable failed: account=%d err=%v", id, err)
 	}
 	return nil
+}
+
+// ClearTempUnschedulableIfMatches clears temp_unschedulable_* only when both
+// temp_unschedulable_reason and temp_unschedulable_until still match the values
+// observed before the probe ran, preventing stale probes from wiping newer pauses.
+func (r *accountRepository) ClearTempUnschedulableIfMatches(ctx context.Context, id int64, expectedReason string, expectedUntil time.Time) (bool, error) {
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.ClearTempUnschedulableIfMatches(ctx, id, expectedReason, expectedUntil)
+	}
+	result, err := r.sql.ExecContext(ctx, `
+		UPDATE accounts
+		SET temp_unschedulable_until = NULL,
+			temp_unschedulable_reason = NULL,
+			updated_at = NOW()
+		WHERE id = $1
+			AND deleted_at IS NULL
+			AND temp_unschedulable_reason = $2
+			AND temp_unschedulable_until = $3
+	`, id, expectedReason, expectedUntil.UTC())
+	if err != nil {
+		return false, err
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if rowsAffected == 0 {
+		return false, nil
+	}
+	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue clear temp unschedulable failed: account=%d err=%v", id, err)
+	}
+	return true, nil
 }
 
 func (r *accountRepository) ClearRateLimit(ctx context.Context, id int64) error {
@@ -2569,7 +2786,7 @@ const restoreProxyFromFallbackOriginSQL = `
 			SET proxy_id = $1::bigint,
 				proxy_fallback_origin_id = NULL,
 				extra = CASE WHEN a.type = $7::text AND a.proxy_id IS DISTINCT FROM $1::bigint
-					THEN COALESCE(a.extra, '{}'::jsonb) - $8::text
+					THEN COALESCE(a.extra, '{}'::jsonb) - $8::text - 'opencode_go_usage_snapshot'
 					ELSE a.extra END,
 				updated_at = NOW()
 			WHERE a.id = $2::bigint
@@ -2698,7 +2915,7 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.UpdateExtra(ctx, id, updates)
 	}
-	updates = mergeManagedCatalogExtra(updates, nil)
+	updates = stripOpenCodeGoManagedExtra(mergeManagedCatalogExtra(updates, nil))
 	updates = stripCodexFingerprintSeedFromExtraUpdate(updates)
 	if len(updates) == 0 {
 		return nil
@@ -2851,6 +3068,62 @@ func mergeAccountExtraForUpdate(incoming, current map[string]any) map[string]any
 	return incoming
 }
 
+func stripOpenCodeGoManagedExtra(incoming map[string]any) map[string]any {
+	if incoming == nil {
+		return nil
+	}
+	_, hasAuto := incoming[service.OpenCodeGoUsageAutoRefreshExtraKey]
+	_, hasSnapshot := incoming[service.OpenCodeGoUsageSnapshotExtraKey]
+	if !hasAuto && !hasSnapshot {
+		return incoming
+	}
+	extra := maps.Clone(incoming)
+	delete(extra, service.OpenCodeGoUsageAutoRefreshExtraKey)
+	delete(extra, service.OpenCodeGoUsageSnapshotExtraKey)
+	return extra
+}
+
+// mergeOpenCodeGoManagedExtraForUpdate enforces the OpenCode Go managed usage
+// state matrix under the UPDATE row lock:
+//   - client-supplied managed keys are always stripped first;
+//   - when group identity is unchanged and the updated row remains eligible,
+//     auto_refresh is backfilled from the locked DB row, and snapshot is
+//     backfilled iff proxy_id is also unchanged;
+//   - when group identity changes or eligibility is lost, both keys are cleared.
+func mergeOpenCodeGoManagedExtraForUpdate(account *service.Account, current *dbent.Account, merged map[string]any) map[string]any {
+	extra := stripOpenCodeGoManagedExtra(merged)
+	if account == nil || current == nil || !service.IsOpenCodeGoUsageAccount(account) {
+		return extra
+	}
+	oldAccount := &service.Account{
+		Platform:    current.Platform,
+		Type:        current.Type,
+		Credentials: current.Credentials,
+		ProxyID:     current.ProxyID,
+	}
+	if !service.OpenCodeGoUsageGroupIdentityEqual(oldAccount, account) {
+		return extra
+	}
+	autoVal, hasAuto := current.Extra[service.OpenCodeGoUsageAutoRefreshExtraKey]
+	proxyUnchanged := (current.ProxyID == nil && account.ProxyID == nil) ||
+		(current.ProxyID != nil && account.ProxyID != nil && *current.ProxyID == *account.ProxyID)
+	snapVal, hasSnap := current.Extra[service.OpenCodeGoUsageSnapshotExtraKey]
+	if !hasAuto && (!proxyUnchanged || !hasSnap) {
+		return extra
+	}
+	out := maps.Clone(extra)
+	if out == nil {
+		out = make(map[string]any, 2)
+	}
+	if hasAuto {
+		out[service.OpenCodeGoUsageAutoRefreshExtraKey] = autoVal
+	}
+	if proxyUnchanged && hasSnap {
+		out[service.OpenCodeGoUsageSnapshotExtraKey] = snapVal
+	}
+	return out
+}
+
 func buildAccountBulkUpdateSQL(ids []int64, updates service.AccountBulkUpdate) (string, []any, bool, error) {
 	if len(ids) == 0 {
 		return "", nil, false, nil
@@ -2865,12 +3138,16 @@ func buildAccountBulkUpdateSQL(ids []int64, updates service.AccountBulkUpdate) (
 		args = append(args, *updates.Name)
 		idx++
 	}
+	proxyChangedExpr := ""
 	if updates.ProxyID != nil {
 		// 0 表示清除代理（前端发送 0 而不是 null 来表达清除意图）
 		if *updates.ProxyID == 0 {
 			setClauses = append(setClauses, "proxy_id = NULL")
+			proxyChangedExpr = "proxy_id IS NOT NULL"
 		} else {
-			setClauses = append(setClauses, "proxy_id = $"+itoa(idx))
+			proxyPlaceholder := "$" + itoa(idx)
+			setClauses = append(setClauses, "proxy_id = "+proxyPlaceholder)
+			proxyChangedExpr = "proxy_id IS DISTINCT FROM " + proxyPlaceholder + "::bigint"
 			args = append(args, *updates.ProxyID)
 			idx++
 		}
@@ -2910,40 +3187,88 @@ func buildAccountBulkUpdateSQL(ids []int64, updates service.AccountBulkUpdate) (
 		idx++
 	}
 	// JSONB 需要合并而非覆盖，使用 raw SQL 保持旧行为。
-	if credentials := service.SanitizeStoredCredentials(updates.Credentials); len(credentials) > 0 {
+	credentialPlaceholder := ""
+	credentials := service.SanitizeStoredCredentials(updates.Credentials)
+	if len(credentials) > 0 {
 		payload, err := json.Marshal(credentials)
 		if err != nil {
 			return "", nil, false, err
 		}
-		setClauses = append(setClauses, "credentials = COALESCE(credentials, '{}'::jsonb) || $"+itoa(idx)+"::jsonb")
+		credentialPlaceholder = "$" + itoa(idx)
+		setClauses = append(setClauses, "credentials = COALESCE(credentials, '{}'::jsonb) || "+credentialPlaceholder+"::jsonb")
 		args = append(args, payload)
 		idx++
+	}
+	// OpenCode Go 身份清理：组身份（api_key / 挂载平台 base_url / opencode_go
+	// account_mode 转 zen）变更时清除开关与快照；仅代理变更时清除快照保留开关。
+	opencodeOldBaseURL := opencodeGoBaseURLMatchSQLPrefix + "credentials ->> 'base_url'" + opencodeGoBaseURLMatchSQLSuffix
+	opencodeOldUsageIdentity := "((platform = 'opencode_go' AND COALESCE(btrim(credentials ->> 'account_mode') <> 'zen', true))" +
+		" OR (platform IN (" + opencodeGoUsageMountPlatformsSQL + ") AND " + opencodeOldBaseURL + "))"
+	opencodeEligibleAccount := "type = 'apikey' AND " + opencodeOldUsageIdentity
+	opencodeGroupIdentityChanges := make([]string, 0, 3)
+	if credentialPlaceholder != "" {
+		if _, ok := credentials["api_key"]; ok {
+			opencodeGroupIdentityChanges = append(opencodeGroupIdentityChanges,
+				opencodeOldUsageIdentity+" AND credentials -> 'api_key' IS DISTINCT FROM "+credentialPlaceholder+"::jsonb -> 'api_key'")
+		}
+		if _, ok := credentials["base_url"]; ok {
+			opencodeGroupIdentityChanges = append(opencodeGroupIdentityChanges,
+				"platform IN ("+opencodeGoUsageMountPlatformsSQL+") AND "+opencodeOldBaseURL+
+					" AND ("+opencodeGoBaseURLMatchSQLPrefix+credentialPlaceholder+"::jsonb ->> 'base_url'"+opencodeGoBaseURLMatchSQLSuffix+") IS NOT TRUE")
+		}
+		if _, ok := credentials["account_mode"]; ok {
+			opencodeGroupIdentityChanges = append(opencodeGroupIdentityChanges,
+				"platform = 'opencode_go' AND COALESCE(btrim(credentials ->> 'account_mode') <> 'zen', true)"+
+					" AND COALESCE(btrim("+credentialPlaceholder+"::jsonb ->> 'account_mode') <> 'zen', true) IS NOT TRUE")
+		}
+	}
+	opencodeGroupIdentityChanged := ""
+	if len(opencodeGroupIdentityChanges) > 0 {
+		opencodeGroupIdentityChanged = "(" + opencodeEligibleAccount + " AND (" + joinClauses(opencodeGroupIdentityChanges, " OR ") + "))"
+	}
+	opencodeSnapshotIdentityChanged := ""
+	if proxyChangedExpr != "" {
+		opencodeSnapshotIdentityChanged = "(" + opencodeEligibleAccount + " AND " + proxyChangedExpr + ")"
 	}
 	// extra 只允许一条赋值：PostgreSQL 对同一列重复赋值会报
-	// "multiple assignments to same column"。调用方 extra 与指纹种子
-	// 同时存在时合并成一个 JSONB 表达式，先合并调用方 extra，再确保种子存在。
-	extraExpr := ""
-	// 防御性剥离：批量路径与 UpdateExtra 一样不允许调用方手写种子，
-	// 否则合并 SQL 会先写入该值，ensure 的 COALESCE 随后保留它。
-	if extra := mergeManagedCatalogExtra(stripCodexFingerprintSeedFromBulkExtra(updates.Extra), nil); len(extra) > 0 {
-		payload, err := json.Marshal(extra)
-		if err != nil {
-			return "", nil, false, err
+	// "multiple assignments to same column"。调用方 extra、受管清理与指纹种子
+	// 同时存在时合并成一个 JSONB 表达式。
+	extra := stripOpenCodeGoManagedExtra(mergeManagedCatalogExtra(stripCodexFingerprintSeedFromBulkExtra(updates.Extra), nil))
+	if len(extra) > 0 || opencodeGroupIdentityChanged != "" || opencodeSnapshotIdentityChanged != "" || updates.EnsureCodexFingerprintSeed {
+		baseExtra := "COALESCE(extra, '{}'::jsonb)"
+		elseExtra := "extra"
+		if len(extra) > 0 {
+			payload, err := json.Marshal(extra)
+			if err != nil {
+				return "", nil, false, err
+			}
+			baseExtra = "COALESCE(extra, '{}'::jsonb) || $" + itoa(idx) + "::jsonb"
+			elseExtra = baseExtra
+			args = append(args, payload)
+			idx++
 		}
-		extraExpr = "COALESCE(extra, '{}'::jsonb) || $" + itoa(idx) + "::jsonb"
-		args = append(args, payload)
-		idx++
-	}
-	if updates.EnsureCodexFingerprintSeed {
-		// 使用 || 操作确保种子无条件存在
-		ensure := ensureCodexFingerprintSeedSQL()
-		if extraExpr == "" {
-			extraExpr = "COALESCE(extra, '{}'::jsonb) || " + ensure
-		} else {
-			extraExpr += " || " + ensure
+		extraExpr := baseExtra
+		caseBranches := make([]string, 0, 2)
+		if opencodeGroupIdentityChanged != "" {
+			caseBranches = append(caseBranches,
+				" WHEN "+opencodeGroupIdentityChanged+" THEN ("+baseExtra+") - 'opencode_go_usage_auto_refresh' - 'opencode_go_usage_snapshot'")
 		}
-	}
-	if extraExpr != "" {
+		if opencodeSnapshotIdentityChanged != "" {
+			caseBranches = append(caseBranches,
+				" WHEN "+opencodeSnapshotIdentityChanged+" THEN ("+baseExtra+") - 'opencode_go_usage_snapshot'")
+		}
+		if len(caseBranches) > 0 {
+			extraExpr = "CASE" + strings.Join(caseBranches, "") + " ELSE " + elseExtra + " END"
+		}
+		if updates.EnsureCodexFingerprintSeed {
+			// 使用 || 操作确保种子无条件存在
+			ensure := ensureCodexFingerprintSeedSQL()
+			if len(caseBranches) > 0 && len(extra) == 0 {
+				extraExpr = "COALESCE(" + extraExpr + ", '{}'::jsonb) || " + ensure
+			} else {
+				extraExpr += " || " + ensure
+			}
+		}
 		setClauses = append(setClauses, "extra = "+extraExpr)
 	}
 
@@ -3654,6 +3979,8 @@ func (r *accountRepository) accountsToService(ctx context.Context, accounts []*d
 			if metadata, ok := ollamaCloudListMetadataByAccount[acc.ID]; ok {
 				out.OllamaCloudUsageEligible = metadata.eligible
 				out.OllamaCloudSessionConfigured = metadata.sessionConfigured
+				openCodeGoEligible := metadata.openCodeGoEligible
+				out.OpenCodeGoUsageEligible = &openCodeGoEligible
 			}
 		}
 		if acc.ProxyID != nil {
@@ -3682,12 +4009,15 @@ func (r *accountRepository) accountsToService(ctx context.Context, accounts []*d
 }
 
 type ollamaCloudListMetadata struct {
-	eligible          bool
-	sessionConfigured bool
+	eligible           bool
+	sessionConfigured  bool
+	openCodeGoEligible bool
 }
 
-// loadOllamaCloudListMetadata reads only the two credential subfields needed by
-// the compact admin list. The credentials JSON value itself never leaves SQL.
+// loadOllamaCloudListMetadata reads only the non-secret credential subfields
+// (base_url, account_mode, and session_cookie presence) needed by the compact
+// admin list for Ollama Cloud and OpenCode Go usage eligibility. The
+// credentials JSON value itself never leaves SQL.
 func (r *accountRepository) loadOllamaCloudListMetadata(ctx context.Context, accountIDs []int64) (map[int64]ollamaCloudListMetadata, error) {
 	result := make(map[int64]ollamaCloudListMetadata, len(accountIDs))
 	if len(accountIDs) == 0 {
@@ -3700,14 +4030,16 @@ func (r *accountRepository) loadOllamaCloudListMetadata(ctx context.Context, acc
 		args[i] = id
 	}
 	// CAST of the JSON value preserves its quotes, allowing both PostgreSQL and
-	// SQLite to distinguish a string cookie from malformed non-string values.
+	// SQLite to distinguish string subfields from malformed non-string values.
 	// Match strings.TrimSpace for the credential-presence response contract.
 	const whitespace = " \t\n\r\v\f\u0085  " +
 		"           " +
 		"    　"
 	trimArg := fmt.Sprintf("$%d", len(args)+1)
 	args = append(args, whitespace)
-	query := "SELECT id, platform, type, credentials ->> 'base_url', " +
+	query := "SELECT id, platform, type, " +
+		"CASE WHEN CAST(credentials -> 'base_url' AS TEXT) LIKE '\"%' THEN credentials ->> 'base_url' ELSE NULL END, " +
+		"CASE WHEN CAST(credentials -> 'account_mode' AS TEXT) LIKE '\"%' THEN credentials ->> 'account_mode' ELSE NULL END, " +
 		"CASE WHEN CAST(credentials -> 'session_cookie' AS TEXT) LIKE '\"%' " +
 		"THEN COALESCE(LTRIM(RTRIM(credentials ->> 'session_cookie', " + trimArg + "), " + trimArg + "), '') <> '' ELSE FALSE END " +
 		"FROM accounts WHERE deleted_at IS NULL AND id IN (" + strings.Join(placeholders, ",") + ")"
@@ -3725,23 +4057,27 @@ func (r *accountRepository) loadOllamaCloudListMetadata(ctx context.Context, acc
 	for rows.Next() {
 		var accountID int64
 		var platform, accountType string
-		var baseURL sql.NullString
+		var baseURL, accountMode sql.NullString
 		var sessionConfigured bool
-		if err = rows.Scan(&accountID, &platform, &accountType, &baseURL, &sessionConfigured); err != nil {
+		if err = rows.Scan(&accountID, &platform, &accountType, &baseURL, &accountMode, &sessionConfigured); err != nil {
 			return nil, err
 		}
 		credentials := map[string]any{}
 		if baseURL.Valid {
 			credentials["base_url"] = baseURL.String
 		}
-		eligible := service.IsOllamaCloudUsageAccount(&service.Account{
+		if accountMode.Valid {
+			credentials["account_mode"] = accountMode.String
+		}
+		probe := &service.Account{
 			Platform:    platform,
 			Type:        accountType,
 			Credentials: credentials,
-		})
+		}
 		result[accountID] = ollamaCloudListMetadata{
-			eligible:          eligible,
-			sessionConfigured: sessionConfigured,
+			eligible:           service.IsOllamaCloudUsageAccount(probe),
+			sessionConfigured:  sessionConfigured,
+			openCodeGoEligible: service.IsOpenCodeGoUsageAccount(probe),
 		}
 	}
 	if err = rows.Err(); err != nil {

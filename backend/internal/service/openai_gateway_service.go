@@ -29,6 +29,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/Wei-Shaw/sub2api/internal/platform/liveattestation"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/cespare/xxhash/v2"
@@ -407,6 +408,7 @@ type OpenAIForwardResult struct {
 	VideoResolution       string
 	VideoDurationSeconds  int
 	WebSearchCalls        int
+	AudioUsage            *AudioUsage
 	AuxiliaryUsages       []OpenAIAuxiliaryUsage
 	GrokMediaResponseBody []byte
 	GrokMediaStatusCode   int
@@ -523,6 +525,8 @@ type OpenAIGatewayService struct {
 	idempotencyRepo       IdempotencyRepository
 	cnQuotaService        *CNProviderQuotaService
 	gatewayTelemetry      GatewayTelemetryRecorder
+	liveAttestation       liveattestation.Provider
+	liveAttestationCipher SecretEncryptor
 
 	openaiWSPoolOnce              sync.Once
 	openaiWSStateStoreOnce        sync.Once
@@ -709,6 +713,8 @@ func NewOpenAIGatewayServiceWithWSHTTPClient(
 		settingService:        settingService,
 		userPlatformQuotaRepo: userPlatformQuotaRepo,
 		idempotencyRepo:       idempotencyRepo,
+		liveAttestation:       liveattestation.NewProvider(),
+		liveAttestationCipher: newLiveAttestationCipher(cfg),
 		responseHeaderFilter:  compileResponseHeaderFilter(cfg),
 		codexSnapshotThrottle: newAccountWriteThrottle(openAICodexSnapshotPersistMinInterval),
 		openaiModelTransient:  newOpenAIAccountModelTransientState(openAIModelTransientDefaultMax),
@@ -2769,7 +2775,7 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 			}
 			return apiKey, "apikey", nil
 		}
-		apiKey := account.GetOpenAIApiKey()
+		apiKey := account.GetOpenAIProtocolAPIKey()
 		if apiKey == "" {
 			return "", "", errors.New("api_key not found in credentials")
 		}
@@ -2927,6 +2933,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 
 	originalBody := body
+	rememberOpenCodeInboundBody(c, originalBody)
 	rememberOpenAIResponsesClientInstructions(c, body)
 	reqModel, reqStream, promptCacheKey := extractOpenAIRequestMetaFromBody(body)
 	originalModel := reqModel
@@ -2958,12 +2965,26 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		originalModel = reqModel
 		ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 	}
-	if ((account.Platform == PlatformKimi || account.Platform == PlatformZhipu) && !account.UsesNativeResponsesForDomesticProvider()) ||
-		(account.Platform == PlatformDeepSeek && !account.UsesNativeResponsesForDomesticProvider()) {
-		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body)
+	// 上游协议统一由 resolveUpstreamProtocolForRequest 判定（按模型分流或账号配置了
+	// credentials.protocol_rules 时按映射后的模型匹配规则，并结合模型协议目录）。
+	routingModel := upstreamRoutingModel(account, body, "")
+	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(routingModel) {
+		return nil, writeOpenCodeUnsupportedModelError(c, false, routingModel)
 	}
-
-	if account.Type == AccountTypeAPIKey && !openai_compat.ShouldUseResponsesAPI(account.Extra) {
+	upstreamProtocol, routeErr := s.resolveUpstreamProtocolForRequest(ctx, account, APIProtocolResponses, routingModel, body)
+	if routeErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": gin.H{
+				"type":    "invalid_request_error",
+				"message": routeErr.Error(),
+			},
+		})
+		return nil, routeErr
+	}
+	switch upstreamProtocol {
+	case APIProtocolAnthropic:
+		return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, "")
+	case APIProtocolChatCompletions:
 		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body)
 	}
 	if account.IsOpenAIOAuthLike() {
@@ -4513,9 +4534,23 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		return true
 	}
 	for {
+		upstreamBody := body
+		attemptModel := strings.TrimSpace(gjson.GetBytes(upstreamBody, "model").String())
+		if attemptModel == "" {
+			attemptModel = strings.TrimSpace(upstreamPassthroughModel)
+		}
+		if attemptModel == "" {
+			attemptModel = reqModel
+		}
+		if ResolveThinkingProtocol(attemptModel) == ThinkingProtocolPassbackRequired {
+			if rewritten, applied := NormalizeChineseLLMThinking(upstreamBody, attemptModel); applied {
+				upstreamBody = rewritten
+				logger.LegacyPrintf("service.openai_gateway", "Account %d: rewrote thinking.type for %s (Anthropic-SDK default 'enabled' -> vendor-specific)", account.ID, attemptModel)
+			}
+		}
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
-		syncOpenAIResponsesInstructionsEcho(c, body)
-		upstreamReq, err := s.buildUpstreamRequestOpenAIPassthrough(upstreamCtx, c, account, body, token)
+		syncOpenAIResponsesInstructionsEcho(c, upstreamBody)
+		upstreamReq, err := s.buildUpstreamRequestOpenAIPassthrough(upstreamCtx, c, account, upstreamBody, token)
 		releaseUpstreamCtx()
 		if err != nil {
 			return nil, err
@@ -4935,7 +4970,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	}
 	applyOpenAICodexBetaFeatures(c, account, req.Header)
 	s.guardOpenAICodexTurnStateEcho(c, account, req.Header)
+	applyOpenCodeUpstreamUserAgent(account, targetURL, req.Header)
 	account.ApplyHeaderOverrides(req.Header)
+	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, body)
 	return req, nil
 }
 
@@ -6469,7 +6506,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	}
 	applyOpenAICodexBetaFeatures(c, account, req.Header)
 	s.guardOpenAICodexTurnStateEcho(c, account, req.Header)
+	applyOpenCodeUpstreamUserAgent(account, targetURL, req.Header)
 	account.ApplyHeaderOverrides(req.Header)
+	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, body, openCodeSessionHintBody(promptCacheKey))
 	return req, nil
 }
 
@@ -6548,6 +6587,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	canonicalModel ...string,
 ) (*OpenAIForwardResult, error) {
 	_ = canonicalModel
+	scheduleOpenCodeGoUsageActivity(s.deferredService, account)
 	body, _ := s.readUpstreamErrorBodyWithError(resp)
 	body = s.redactAgentIdentitySensitiveBody(ctx, account, body)
 	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
@@ -8774,11 +8814,12 @@ func buildOpenAIResponsesURL(base string) string {
 	return buildOpenAIEndpointURL(base, "/v1/responses")
 }
 
-// buildOpenAIResponsesURLForPlatform 组装按平台区分的 Responses 端点。DeepSeek
-// 官方原生端点为 /responses（无 /v1），其余平台沿用 buildOpenAIResponsesURL。
+// buildOpenAIResponsesURLForPlatform 组装按平台区分的 Responses 端点。
+// 若 provider profile 声明了 ResponsesPath（如 DeepSeek 为 /responses），按该路径拼接；
+// 其余平台沿用 buildOpenAIResponsesURL。
 func buildOpenAIResponsesURLForPlatform(platform, base string) string {
-	if platform == PlatformDeepSeek {
-		return buildOpenAIEndpointURL(base, "/responses")
+	if profile := LookupProviderProfile(platform); profile != nil && profile.ResponsesPath != "" {
+		return buildOpenAIEndpointURL(base, profile.ResponsesPath)
 	}
 	return buildOpenAIResponsesURL(base)
 }
@@ -9356,7 +9397,8 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	} else {
 		multiplier = s.usageRateMultiplier(ctx, apiKey, user.ID)
 	}
-	// 图片/视频倍率基于不含高峰的基础倍率；高峰只乘入文本 token 倍率，且不作用于报价固定的搜索计费。
+	// 图片/视频/音频倍率基于不含高峰的基础倍率；高峰只乘入文本 token 倍率，且不作用于报价固定的搜索计费。
+	baseMultiplier := multiplier
 	imageMultiplier := resolveImageRateMultiplier(apiKey, multiplier)
 	videoMultiplier := resolveVideoRateMultiplier(apiKey, multiplier)
 	if !standaloneSearch && input.AlphaSearchQuote == nil {
@@ -9399,6 +9441,11 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			result.Model,
 		)
 	}
+	hadBillingModels := len(billingModels) > 0
+	billingModels = s.filterCNProviderBillingModelCandidates(ctx, account, apiKey, billingModels)
+	if (account.IsCNProvider() || account.IsOpenCodeGo()) && isClaudeModelName(billingModel) && !s.hasExplicitOpenAIModelPricing(ctx, billingModel, apiKey) && len(billingModels) > 0 {
+		billingModel = billingModels[0]
+	}
 	serviceTier := ""
 	if result.ServiceTier != nil {
 		serviceTier = strings.TrimSpace(*result.ServiceTier)
@@ -9410,8 +9457,20 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		// Copy the admitted quote: a later group price change must not change settlement.
 		quotedCost := input.AlphaSearchQuote.cost
 		cost = &quotedCost
+	} else if hadBillingModels && len(billingModels) == 0 {
+		// 国产平台未配置显式分组/渠道定价的 claude-* 候选已被过滤，走既有零成本告警路径，
+		// 绝不按 Claude 默认价误计费。
+		logger.L().With(
+			zap.String("component", "service.openai_gateway"),
+			zap.String("requested_model", input.OriginalModel),
+			zap.String("mapped_model", input.ChannelMappedModel),
+			zap.String("upstream_model", result.UpstreamModel),
+			zap.Int64("api_key_id", apiKey.ID),
+			zap.Int64("account_id", account.ID),
+		).Warn("openai_usage.pricing_missing_record_zero_cost", zap.String("reason", "cn_provider_claude_requires_explicit_pricing"))
+		cost = &CostBreakdown{BillingMode: string(BillingModeToken)}
 	} else {
-		cost, err = s.calculateOpenAIRecordUsageCost(ctx, result, apiKey, billingModels, multiplier, imageMultiplier, videoMultiplier, tokens, serviceTier, account.IsGrok())
+		cost, err = s.calculateOpenAIRecordUsageCost(ctx, result, apiKey, billingModels, multiplier, imageMultiplier, videoMultiplier, tokens, serviceTier, account.IsGrok(), baseMultiplier)
 		if err != nil {
 			if nativeSearch || input.grokVideoSettlementID != "" || errors.Is(err, errGrokMediaPricingUnavailable) || !isUsagePricingUnavailableError(err) {
 				return err
@@ -9535,7 +9594,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		usageLog.ActualCost = cost.ActualCost
 		usageLog.LongContextBillingApplied = cost.LongContextBillingApplied
 	}
-	if isVideoUsage && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
+	if result.AudioUsage != nil {
+		usageLog.RateMultiplier = baseMultiplier
+	} else if isVideoUsage && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
 		usageLog.RateMultiplier = videoMultiplier
 	} else if result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
 		usageLog.RateMultiplier = imageMultiplier
@@ -9597,14 +9658,25 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		result.UpstreamModel,
 	)
 	if !standaloneSearch {
+		salesPricingCtx := ctx
+		if account.IsCNProvider() {
+			var group *Group
+			if apiKey != nil {
+				group = apiKey.Group
+			}
+			salesPricingCtx = withCNProviderClaudeExplicitPricingOnly(salesPricingCtx, group)
+		}
 		pricingResolver, pricingSettings := s.resolver, s.settingService
-		if input.AlphaSearchQuote != nil {
-			// Snapshot the realized per-call price. Model/channel pricing, including v2,
-			// must not replace a charge that was already admitted.
+		if input.AlphaSearchQuote != nil || result.AudioUsage != nil {
+			// Snapshot the realized per-call/audio price. Model/channel pricing, including v2,
+			// must not replace an admitted search quote or explicit group audio charge.
 			pricingResolver, pricingSettings = nil, nil
 		}
+		if account != nil && (account.IsOpenCodeGo() || account.IsCNProvider()) {
+			salesPricingCtx = WithRejectBuiltinClaudeFallbackPricing(salesPricingCtx)
+		}
 		pricingContext, pricingErr := ResolveLegacySalesPricingContext(
-			ctx,
+			salesPricingCtx,
 			pricingResolver,
 			s.billingService,
 			requestedModel,
@@ -9622,7 +9694,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			logger.L().With(zap.String("component", "service.openai_gateway"), zap.String("billing_model", billingModel)).Warn("usage.sales_pricing_snapshot_failed", zap.Error(pricingErr))
 		} else {
 			appliedCost, applyErr := ApplyConfiguredSalesPricing(
-				ctx, pricingSettings, pricingResolver, s.channelService, s.billingService,
+				salesPricingCtx, pricingSettings, pricingResolver, s.channelService, s.billingService,
 				apiKey.GroupID, requestedModel, usageLog, pricingContext, cost,
 				decimal.NewFromFloat(usageLog.RateMultiplier),
 			)
@@ -9775,6 +9847,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 	tokens UsageTokens,
 	serviceTier string,
 	grokAccount bool,
+	audioMultiplierOpt ...float64,
 ) (*CostBreakdown, error) {
 	if result != nil && result.WebSearchCalls > 0 {
 		// Codex alpha/search 网页搜索按次计费：显式搜索次数 × 单次价 × 分组倍率。
@@ -9788,6 +9861,14 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 			return nil, err
 		}
 		return s.billingService.CalculateWebSearchCostAtPrice(result.WebSearchCalls, price, multiplier), nil
+	}
+	if result != nil && result.AudioUsage != nil {
+		audioMultiplier := multiplier
+		if len(audioMultiplierOpt) > 0 {
+			audioMultiplier = audioMultiplierOpt[0]
+		}
+		cfg := groupAudioPriceConfigFromAPIKey(apiKey)
+		return s.billingService.CalculateAudioCost(result.AudioUsage.Mode, result.AudioUsage.DurationOrUnits, cfg, audioMultiplier), nil
 	}
 	billingModel := firstUsageBillingModel(billingModels)
 	// Final forwarded effort selects the reasoning-effort multiplier (V09-R10).
@@ -9840,7 +9921,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 		return s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, billingModel, multiplier, tokens, serviceTier, true, reasoningEffort)
 	}
 	if len(billingModels) == 0 || billingModel == "" {
-		return nil, errors.New("openai usage billing model is empty")
+		return nil, fmt.Errorf("%w: openai usage billing model is empty", ErrModelPricingUnavailable)
 	}
 	if len(result.AuxiliaryUsages) > 0 {
 		mainTokens := tokens
@@ -9962,6 +10043,28 @@ func isGrokVideoUsageResult(result *OpenAIForwardResult, billingModels []string)
 		}
 	}
 	return false
+}
+
+// filterCNProviderBillingModelCandidates 过滤国产单一厂商（kimi/zhipu/deepseek/minimax）与 OpenCode 账号的
+// 计费候选模型名：claude-* 候选仅在运营者显式配置了分组/渠道定价时保留，避免无显式定价时按 Claude 原价静默出账。
+// 聚合平台（Command Code / Cline）真正提供 Claude 模型，适用默认定价，不在此过滤范围内。
+func (s *OpenAIGatewayService) filterCNProviderBillingModelCandidates(ctx context.Context, account *Account, apiKey *APIKey, candidates []string) []string {
+	if account == nil || (!account.IsCNProvider() && !account.IsOpenCodeGo()) {
+		return candidates
+	}
+	out := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed == "" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(trimmed), "claude") &&
+			!s.hasExplicitOpenAIModelPricing(ctx, trimmed, apiKey) {
+			continue
+		}
+		out = append(out, candidate)
+	}
+	return out
 }
 
 func isUsagePricingUnavailableError(err error) bool {
@@ -10106,10 +10209,80 @@ func (s *OpenAIGatewayService) resolveOpenAIChannelPricing(ctx context.Context, 
 	}
 	gid := apiKey.Group.ID
 	resolved := s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: &gid})
-	if resolved.Source == PricingSourceChannel {
+	if resolved != nil && (resolved.Source == PricingSourceChannel || resolved.Source == PricingSourceMixed) && isExplicitCustomSalesPricing(resolved) {
 		return resolved
 	}
 	return nil
+}
+
+// hasExplicitOpenAIModelPricing 报告模型在当前分组/渠道下是否配置了显式定价
+// （渠道定价或分组级 ModelPricing 显式价格字段）。
+func (s *OpenAIGatewayService) hasExplicitOpenAIModelPricing(ctx context.Context, billingModel string, apiKey *APIKey) bool {
+	if apiKey == nil {
+		return false
+	}
+	var groupID *int64
+	if apiKey.Group != nil {
+		gid := apiKey.Group.ID
+		groupID = &gid
+	} else if apiKey.GroupID != nil {
+		groupID = apiKey.GroupID
+	}
+	if groupID == nil {
+		return false
+	}
+	resolverEnabled := s.settingService == nil || s.settingService.IsSalesPricingResolverEnabled(ctx)
+	if resolverEnabled {
+		if s.resolver != nil {
+			resolved := s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: groupID})
+			if isExplicitCustomSalesPricing(resolved) {
+				return true
+			}
+		}
+		if s.channelService != nil && s.channelService.GetChannelModelPricing(ctx, *groupID, billingModel) != nil {
+			return true
+		}
+	}
+	if groupHasExplicitModelPricing(apiKey.Group, billingModel) {
+		return true
+	}
+	if resolverEnabled && s.resolver != nil && s.resolver.groupRepo != nil {
+		if group, err := s.resolver.groupRepo.GetByIDLite(ctx, *groupID); err == nil && group != nil {
+			if groupHasExplicitModelPricing(group, billingModel) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func groupHasExplicitModelPricing(group *Group, model string) bool {
+	if group == nil || len(group.ModelPricing) == 0 {
+		return false
+	}
+	gp, ok := group.ModelPricing[model]
+	if !ok {
+		for name, pricing := range group.ModelPricing {
+			if strings.EqualFold(name, model) {
+				gp, ok = pricing, true
+				break
+			}
+		}
+	}
+	if !ok {
+		return false
+	}
+	if parseGroupPrice(gp.Input) != nil || parseGroupPrice(gp.Output) != nil || parseGroupPrice(gp.CacheRead) != nil {
+		return true
+	}
+	if group.LongContextPricingEnabled {
+		for _, iv := range gp.Intervals {
+			if parseGroupPrice(iv.Input) != nil || parseGroupPrice(iv.Output) != nil || parseGroupPrice(iv.CacheRead) != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ParseCodexRateLimitHeaders extracts Codex usage limits from response headers.

@@ -58,6 +58,8 @@ func EvaluateAccountSchedulingThreshold(account *Account, thresholds map[string]
 		winner = pickLatestResetSchedulingCandidate(anthropicThresholdCandidates(account), threshold, now)
 	case PlatformGrok:
 		winner = pickLatestResetSchedulingCandidate(grokThresholdCandidates(account), threshold, now)
+	case PlatformOpenCodeGo:
+		winner = pickLatestResetSchedulingCandidate(openCodeGoThresholdCandidates(account), threshold, now)
 	default:
 		return decision
 	}
@@ -343,6 +345,68 @@ func grokThresholdCandidates(account *Account) []*accountSchedulingThresholdCand
 			until:       parseSchedulingResetAt(account.Extra["grok_sched_reset_at"]),
 		},
 	}
+}
+
+// openCodeGoThresholdCandidates extracts the 5h (rolling), weekly, and monthly
+// usage windows for OpenCode Go subscription accounts. Zen payg accounts have
+// no subscription quota windows and yield no threshold candidates.
+func openCodeGoThresholdCandidates(account *Account) []*accountSchedulingThresholdCandidate {
+	if account == nil || len(account.Extra) == 0 || account.IsOpenCodeZen() {
+		return nil
+	}
+	candidates := make([]*accountSchedulingThresholdCandidate, 0, 6)
+	if snap := decodeOpenCodeGoUsageSnapshot(account.Extra); snap != nil && snap.Data != nil {
+		addWindow := func(window string, w OpenCodeGoUsageWindow) {
+			if w.ResetsAt.IsZero() {
+				return
+			}
+			resetAt := w.ResetsAt.UTC()
+			candidates = append(candidates, &accountSchedulingThresholdCandidate{
+				window:      window,
+				scope:       PlatformOpenCodeGo,
+				usedPercent: w.Percent,
+				until:       &resetAt,
+			})
+		}
+		addWindow("5h", snap.Data.Rolling)
+		addWindow("weekly", snap.Data.Weekly)
+		addWindow("monthly", snap.Data.Monthly)
+	}
+	if cnSnap := decodeCNQuotaSnapshot(account.Extra[CNQuotaSnapshotExtraKey]); cnSnap != nil {
+		for _, tier := range cnSnap.Tiers {
+			if tier.ResetAt == nil || tier.ResetAt.IsZero() {
+				continue
+			}
+			resetAt := tier.ResetAt.UTC()
+			candidates = append(candidates, &accountSchedulingThresholdCandidate{
+				window:      tier.Window,
+				scope:       PlatformOpenCodeGo,
+				usedPercent: tier.UsedPercent,
+				until:       &resetAt,
+			})
+		}
+	}
+	for _, spec := range []struct {
+		window   string
+		usedKey  string
+		resetKey string
+	}{
+		{window: "5h", usedKey: "opencode_go_5h_used_percent", resetKey: "opencode_go_5h_reset_at"},
+		{window: "weekly", usedKey: "opencode_go_weekly_used_percent", resetKey: "opencode_go_weekly_reset_at"},
+		{window: "monthly", usedKey: "opencode_go_monthly_used_percent", resetKey: "opencode_go_monthly_reset_at"},
+	} {
+		usedPercent, ok := account.Extra[spec.usedKey]
+		if !ok {
+			continue
+		}
+		candidates = append(candidates, &accountSchedulingThresholdCandidate{
+			window:      spec.window,
+			scope:       PlatformOpenCodeGo,
+			usedPercent: schedulingPercentValue(usedPercent),
+			until:       parseSchedulingResetAt(account.Extra[spec.resetKey]),
+		})
+	}
+	return candidates
 }
 
 func pickLatestResetSchedulingCandidate(candidates []*accountSchedulingThresholdCandidate, threshold int, now time.Time) *accountSchedulingThresholdCandidate {

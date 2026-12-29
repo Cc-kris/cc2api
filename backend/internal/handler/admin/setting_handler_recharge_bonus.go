@@ -31,3 +31,10 @@ func rechargeBonusTiersToDTO(items []service.RechargeBonusTier) []dto.RechargeBo
 	}
 	return out
 }
+
+// quickAmountsToDTO 始终返回非 nil 切片，空配置输出 []。
+func quickAmountsToDTO(items []float64) []float64 {
+	out := make([]float64, len(items))
+	copy(out, items)
+	return out
+}

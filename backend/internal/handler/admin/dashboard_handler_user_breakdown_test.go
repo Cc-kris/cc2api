@@ -247,7 +247,7 @@ func TestGetUserBreakdown_RequestTypeValidationAndSortBy(t *testing.T) {
 	router := newUserBreakdownRouter(repo)
 
 	// Invalid request_type strings and out-of-range integers return 400 (P2-5).
-	for _, bad := range []string{"bogus", "-1", "5", "99"} {
+	for _, bad := range []string{"bogus", "-1", "6", "99"} {
 		badReq := httptest.NewRequest(http.MethodGet,
 			"/admin/dashboard/user-breakdown?start_date=2026-03-01&end_date=2026-03-16&request_type="+bad, nil)
 		badRec := httptest.NewRecorder()
@@ -255,7 +255,7 @@ func TestGetUserBreakdown_RequestTypeValidationAndSortBy(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, badRec.Code, "request_type=%s must be rejected", bad)
 	}
 
-	// Legacy numeric request_type values (0..4) remain accepted (P2-5).
+	// Legacy numeric request_type values (0..5) remain accepted (P2-5 + V11-R08).
 	for _, tc := range []struct {
 		raw  string
 		want int16
@@ -264,6 +264,8 @@ func TestGetUserBreakdown_RequestTypeValidationAndSortBy(t *testing.T) {
 		{"1", int16(service.RequestTypeSync)},
 		{"2", int16(service.RequestTypeStream)},
 		{"3", int16(service.RequestTypeWSV2)},
+		{"4", int16(service.RequestTypeCyberBlocked)},
+		{"5", int16(service.RequestTypeLive)},
 	} {
 		numReq := httptest.NewRequest(http.MethodGet,
 			"/admin/dashboard/user-breakdown?start_date=2026-03-01&end_date=2026-03-16&request_type="+tc.raw, nil)

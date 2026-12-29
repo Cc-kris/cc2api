@@ -56,11 +56,58 @@ describe('AmountInput', () => {
     expect(wrapper.text()).toContain('payment.bonus.payAfterDiscount')
   })
 
+  it('hides custom amount input by default (allowCustom defaults to false)', () => {
+    const wrapper = mount(AmountInput, {
+      props: {
+        modelValue: 10,
+        currency: 'CNY',
+      },
+    })
+
+    expect(wrapper.find('#payment-custom-amount').exists()).toBe(false)
+    expect(wrapper.text()).toContain('payment.quickAmounts')
+  })
+
+  it('hides quick amount heading and grid when quick amounts are empty and allowCustom is true', () => {
+    const wrapper = mount(AmountInput, {
+      props: {
+        modelValue: null,
+        amounts: [],
+        allowCustom: true,
+        currency: 'CNY',
+      },
+    })
+
+    expect(wrapper.text()).not.toContain('payment.quickAmounts')
+    expect(wrapper.find('[data-testid="no-available-quick-amounts"]').exists()).toBe(false)
+    expect(wrapper.find('#payment-custom-amount').exists()).toBe(true)
+  })
+
+  it('shows unavailable prompt when no quick amounts match limits and allowCustom is false', () => {
+    const wrapper = mount(AmountInput, {
+      props: {
+        modelValue: null,
+        amounts: [10, 50],
+        min: 100,
+        max: 500,
+        allowCustom: false,
+        currency: 'CNY',
+      },
+    })
+
+    expect(wrapper.text()).not.toContain('payment.quickAmounts')
+    expect(wrapper.find('[data-testid="no-available-quick-amounts"]').text()).toBe(
+      'payment.noAvailableQuickAmounts',
+    )
+    expect(wrapper.find('#payment-custom-amount').exists()).toBe(false)
+  })
+
   it('rolls back DOM input value immediately when invalid input is rejected (V10-T47)', async () => {
     const wrapper = mount(AmountInput, {
       props: {
         modelValue: 10,
         currency: 'CNY',
+        allowCustom: true,
       },
     })
 
@@ -81,6 +128,7 @@ describe('AmountInput', () => {
       props: {
         modelValue: 10,
         currency: 'CNY',
+        allowCustom: true,
       },
     })
 

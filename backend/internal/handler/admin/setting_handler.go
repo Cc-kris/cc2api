@@ -363,6 +363,8 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		PaymentEnabled:                          paymentCfg.Enabled,
 		PaymentMinAmount:                        paymentCfg.MinAmount,
 		PaymentMaxAmount:                        paymentCfg.MaxAmount,
+		PaymentQuickAmounts:                     quickAmountsToDTO(paymentCfg.QuickAmounts),
+		PaymentCustomAmountEnabled:              paymentCfg.CustomAmountEnabled,
 		PaymentDailyLimit:                       paymentCfg.DailyLimit,
 		PaymentOrderTimeoutMin:                  paymentCfg.OrderTimeoutMin,
 		PaymentMaxPendingOrders:                 paymentCfg.MaxPendingOrders,
@@ -766,10 +768,12 @@ type UpdateSettingsRequest struct {
 	AccountQuotaNotifyEmails        *[]dto.NotifyEmailEntry `json:"account_quota_notify_emails"`
 
 	// Payment configuration (integrated into settings, full replace)
-	PaymentEnabled                   *bool    `json:"payment_enabled"`
-	PaymentMinAmount                 *float64 `json:"payment_min_amount"`
-	PaymentMaxAmount                 *float64 `json:"payment_max_amount"`
-	PaymentDailyLimit                *float64 `json:"payment_daily_limit"`
+	PaymentEnabled                   *bool      `json:"payment_enabled"`
+	PaymentMinAmount                 *float64   `json:"payment_min_amount"`
+	PaymentMaxAmount                 *float64   `json:"payment_max_amount"`
+	PaymentQuickAmounts              *[]float64 `json:"payment_quick_amounts"`
+	PaymentCustomAmountEnabled       *bool      `json:"payment_custom_amount_enabled"`
+	PaymentDailyLimit                *float64   `json:"payment_daily_limit"`
 	PaymentOrderTimeoutMin           *int     `json:"payment_order_timeout_minutes"`
 	PaymentMaxPendingOrders          *int     `json:"payment_max_pending_orders"`
 	PaymentEnabledTypes              []string `json:"payment_enabled_types"`
@@ -2591,12 +2595,48 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		},
 		ForceEmailOnThirdPartySignup: boolValueOrDefault(req.ForceEmailOnThirdPartySignup, previousAuthSourceDefaults.ForceEmailOnThirdPartySignup),
 	}
-	if err := h.settingService.UpdateSettingsWithAuthSourceDefaultsOmitting(c.Request.Context(), settings, authSourceDefaults, omitted); err != nil {
-		response.ErrorFrom(c, err)
+
+	// Commit general system settings and payment configuration together inside one atomic
+	// serialized lock / database transaction so concurrent payment updates cannot create a
+	// TOCTOU window that persists general settings before returning 400 on payment validation.
+	var (
+		paymentReq     *service.UpdatePaymentConfigRequest
+		paymentUpdated bool
+	)
+	if h.paymentConfigService != nil && hasPaymentFields(req) {
+		r := buildPaymentConfigUpdateRequest(req)
+		paymentReq = &r
+	}
+	var persistErr error
+	if paymentReq != nil {
+		persistErr = h.settingService.UpdateSettingsWithAuthSourceDefaultsAndWriterOmitting(
+			c.Request.Context(),
+			settings,
+			authSourceDefaults,
+			omitted,
+			func(ctx context.Context, updates map[string]string) error {
+				var err error
+				paymentUpdated, err = h.paymentConfigService.PersistPaymentConfigWithExtraSettings(ctx, *paymentReq, updates)
+				return err
+			},
+		)
+	} else {
+		persistErr = h.settingService.UpdateSettingsWithAuthSourceDefaultsOmitting(
+			c.Request.Context(),
+			settings,
+			authSourceDefaults,
+			omitted,
+		)
+	}
+	if persistErr != nil {
+		response.ErrorFrom(c, persistErr)
 		return
 	}
+	if paymentUpdated {
+		h.paymentConfigService.NotifyUpdated()
+	}
 	// The write is committed at this point. Record the actual persisted state before
-	// optional Fast Policy or payment side effects so a later failure cannot hide an
+	// optional Fast Policy side effects so a later failure cannot hide an
 	// applied change from the audit log.
 	h.auditSettingsUpdate(c, previousSettings, settings, previousAuthSourceDefaults, authSourceDefaults, auditReq)
 
@@ -2608,45 +2648,9 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		}
 	}
 
-	// Update payment configuration (integrated into system settings).
-	// Skip if no payment fields were provided (prevents accidental wipe).
-	if h.paymentConfigService != nil && hasPaymentFields(req) {
-		paymentReq := service.UpdatePaymentConfigRequest{
-			Enabled:                   req.PaymentEnabled,
-			MinAmount:                 req.PaymentMinAmount,
-			MaxAmount:                 req.PaymentMaxAmount,
-			DailyLimit:                req.PaymentDailyLimit,
-			OrderTimeoutMin:           req.PaymentOrderTimeoutMin,
-			MaxPendingOrders:          req.PaymentMaxPendingOrders,
-			EnabledTypes:              req.PaymentEnabledTypes,
-			BalanceDisabled:                  req.PaymentBalanceDisabled,
-			BalanceRechargeMultiplier:        req.PaymentBalanceRechargeMultiplier,
-			SubscriptionCNYConversionEnabled: req.PaymentSubscriptionCNYConversionEnabled,
-			RechargeFeeRate:                  req.PaymentRechargeFeeRate,
-			RechargeBonusTiers:               rechargeBonusTiersFromDTO(req.PaymentRechargeBonusTiers),
-			RechargeBonusMode:                req.PaymentRechargeBonusMode,
-			RechargeBonusNotice:              req.PaymentRechargeBonusNotice,
-			LoadBalanceStrategy:              req.PaymentLoadBalanceStrat,
-			ProductNamePrefix:                req.PaymentProductNamePrefix,
-			ProductNameSuffix:                req.PaymentProductNameSuffix,
-			HelpImageURL:                     req.PaymentHelpImageURL,
-			HelpText:                         req.PaymentHelpText,
-			CancelRateLimitEnabled:           req.PaymentCancelRateLimitEnabled,
-			CancelRateLimitMax:               req.PaymentCancelRateLimitMax,
-			CancelRateLimitWindow:            req.PaymentCancelRateLimitWindow,
-			CancelRateLimitUnit:              req.PaymentCancelRateLimitUnit,
-			CancelRateLimitMode:              req.PaymentCancelRateLimitMode,
-			AlipayForceQRCode:                req.PaymentAlipayForceQRCode,
-			AlipayMobilePrecreateDeepLink:    req.PaymentAlipayMobilePrecreateDeepLink,
-		}
-		if err := h.paymentConfigService.UpdatePaymentConfig(c.Request.Context(), paymentReq); err != nil {
-			response.ErrorFrom(c, err)
-			return
-		}
-		// Refresh in-memory provider registry so config changes take effect immediately
-		if h.paymentService != nil {
-			h.paymentService.RefreshProviders(c.Request.Context())
-		}
+	// Refresh in-memory provider registry so payment config changes take effect immediately
+	if paymentReq != nil && h.paymentService != nil {
+		h.paymentService.RefreshProviders(c.Request.Context())
 	}
 
 	// 重新获取设置返回
@@ -2877,6 +2881,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PaymentEnabled:                          updatedPaymentCfg.Enabled,
 		PaymentMinAmount:                        updatedPaymentCfg.MinAmount,
 		PaymentMaxAmount:                        updatedPaymentCfg.MaxAmount,
+		PaymentQuickAmounts:                     quickAmountsToDTO(updatedPaymentCfg.QuickAmounts),
+		PaymentCustomAmountEnabled:              updatedPaymentCfg.CustomAmountEnabled,
 		PaymentDailyLimit:                       updatedPaymentCfg.DailyLimit,
 		PaymentOrderTimeoutMin:                  updatedPaymentCfg.OrderTimeoutMin,
 		PaymentMaxPendingOrders:                 updatedPaymentCfg.MaxPendingOrders,
@@ -2956,9 +2962,43 @@ func mapDingTalkValidateError(err error) string {
 	}
 }
 
+func buildPaymentConfigUpdateRequest(req UpdateSettingsRequest) service.UpdatePaymentConfigRequest {
+	return service.UpdatePaymentConfigRequest{
+		Enabled:                          req.PaymentEnabled,
+		MinAmount:                        req.PaymentMinAmount,
+		MaxAmount:                        req.PaymentMaxAmount,
+		QuickAmounts:                     req.PaymentQuickAmounts,
+		CustomAmountEnabled:              req.PaymentCustomAmountEnabled,
+		DailyLimit:                       req.PaymentDailyLimit,
+		OrderTimeoutMin:                  req.PaymentOrderTimeoutMin,
+		MaxPendingOrders:                 req.PaymentMaxPendingOrders,
+		EnabledTypes:                     req.PaymentEnabledTypes,
+		BalanceDisabled:                  req.PaymentBalanceDisabled,
+		BalanceRechargeMultiplier:        req.PaymentBalanceRechargeMultiplier,
+		SubscriptionCNYConversionEnabled: req.PaymentSubscriptionCNYConversionEnabled,
+		RechargeFeeRate:                  req.PaymentRechargeFeeRate,
+		RechargeBonusTiers:               rechargeBonusTiersFromDTO(req.PaymentRechargeBonusTiers),
+		RechargeBonusMode:                req.PaymentRechargeBonusMode,
+		RechargeBonusNotice:              req.PaymentRechargeBonusNotice,
+		LoadBalanceStrategy:              req.PaymentLoadBalanceStrat,
+		ProductNamePrefix:                req.PaymentProductNamePrefix,
+		ProductNameSuffix:                req.PaymentProductNameSuffix,
+		HelpImageURL:                     req.PaymentHelpImageURL,
+		HelpText:                         req.PaymentHelpText,
+		CancelRateLimitEnabled:           req.PaymentCancelRateLimitEnabled,
+		CancelRateLimitMax:               req.PaymentCancelRateLimitMax,
+		CancelRateLimitWindow:            req.PaymentCancelRateLimitWindow,
+		CancelRateLimitUnit:              req.PaymentCancelRateLimitUnit,
+		CancelRateLimitMode:              req.PaymentCancelRateLimitMode,
+		AlipayForceQRCode:                req.PaymentAlipayForceQRCode,
+		AlipayMobilePrecreateDeepLink:    req.PaymentAlipayMobilePrecreateDeepLink,
+	}
+}
+
 func hasPaymentFields(req UpdateSettingsRequest) bool {
 	return req.PaymentEnabled != nil || req.PaymentMinAmount != nil ||
-		req.PaymentMaxAmount != nil || req.PaymentDailyLimit != nil ||
+		req.PaymentMaxAmount != nil || req.PaymentQuickAmounts != nil ||
+		req.PaymentCustomAmountEnabled != nil || req.PaymentDailyLimit != nil ||
 		req.PaymentOrderTimeoutMin != nil || req.PaymentMaxPendingOrders != nil ||
 		req.PaymentEnabledTypes != nil || req.PaymentBalanceDisabled != nil ||
 		req.PaymentBalanceRechargeMultiplier != nil || req.PaymentSubscriptionCNYConversionEnabled != nil ||

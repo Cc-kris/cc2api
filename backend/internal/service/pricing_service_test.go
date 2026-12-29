@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -291,4 +293,103 @@ func TestListModelNamesByProvider_EmptyCatalog(t *testing.T) {
 	got := svc.ListModelNamesByProvider("openai")
 	require.NotNil(t, got)
 	require.Empty(t, got)
+}
+
+func TestPricingService_GetIdentifiedModelPricingAndCacheStorageOverride(t *testing.T) {
+	svc := &PricingService{}
+	data, err := svc.parsePricingData([]byte(`{
+		"claude-sonnet-4-5": {"litellm_provider": "anthropic", "input_cost_per_token": 3e-6, "output_cost_per_token": 1.5e-5},
+		"gemini-3.6-flash": {
+			"litellm_provider": "vertex_ai-language-models",
+			"input_cost_per_token": 7.5e-7,
+			"output_cost_per_token": 3.75e-6,
+			"cache_read_input_token_cost": 7.5e-8,
+			"cache_storage_cost_per_token_per_hour": 1.25e-6
+		}
+	}`))
+	require.NoError(t, err)
+	svc.pricingData = data
+
+	identified := svc.GetIdentifiedModelPricing("models/gemini-3.6-flash")
+	require.NotNil(t, identified)
+	require.InDelta(t, 1.25e-6, identified.CacheStorageCostPerTokenPerHour, 1e-15)
+
+	// GetIdentifiedModelPricing 不退化为家族模糊匹配
+	require.Nil(t, svc.GetIdentifiedModelPricing("custom-sonnet-alias"))
+	require.NotNil(t, svc.GetModelPricing("custom-sonnet-alias"))
+}
+
+func TestBillingService_Gemini36FlashPromoWindowAndRestore(t *testing.T) {
+	beforeCutoff := time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC)
+	atCutoff := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	billing := NewBillingService(&config.Config{}, nil)
+	for _, model := range []string{"gemini-3.6-flash", "gemini-3.6-flash-high", "gemini-3.6-flash-tiered"} {
+		promo, err := billing.GetModelPricingAt(model, beforeCutoff)
+		require.NoError(t, err)
+		require.InDelta(t, 0.75e-6, promo.InputPricePerToken, 1e-12, "2026-12-31 输入优惠价: "+model)
+		require.InDelta(t, 3.75e-6, promo.OutputPricePerToken, 1e-12, "2026-12-31 输出优惠价: "+model)
+		require.InDelta(t, 0.075e-6, promo.CacheReadPricePerToken, 1e-12, "2026-12-31 缓存读优惠价: "+model)
+
+		restored, err := billing.GetModelPricingAt(model, atCutoff)
+		require.NoError(t, err)
+		require.InDelta(t, 1.5e-6, restored.InputPricePerToken, 1e-12, "2027-01-01 输入恢复价: "+model)
+		require.InDelta(t, 7.5e-6, restored.OutputPricePerToken, 1e-12, "2027-01-01 输出恢复价: "+model)
+		require.InDelta(t, 0.15e-6, restored.CacheReadPricePerToken, 1e-12, "2027-01-01 缓存读恢复价: "+model)
+	}
+}
+
+// P1-11: 加载真实动态定价目录（含 data/model_pricing.json 风格的 gemini-3.6-flash 优惠项）时，
+// 2026-12-31 走优惠价，2027-01-01 自动恢复为标准价 $1.50/$7.50/$0.15，且运营商自定义非优惠价不被覆盖。
+func TestBillingService_Gemini36FlashDynamicCatalogPromoCutoff(t *testing.T) {
+	beforeCutoff := time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC)
+	atCutoff := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	dir := t.TempDir()
+	catalog := `{
+		"gemini-3.6-flash": {
+			"litellm_provider": "gemini",
+			"mode": "chat",
+			"input_cost_per_token": 7.5e-07,
+			"output_cost_per_token": 3.75e-06,
+			"cache_read_input_token_cost": 7.5e-08,
+			"cache_storage_cost_per_token_per_hour": 5e-07
+		},
+		"gemini-3.8-flash-custom-override": {
+			"litellm_provider": "gemini",
+			"mode": "chat",
+			"input_cost_per_token": 2e-06,
+			"output_cost_per_token": 9e-06,
+			"cache_read_input_token_cost": 2e-07,
+			"cache_storage_cost_per_token_per_hour": 2e-06
+		}
+	}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "model_pricing.json"), []byte(catalog), 0o644))
+
+	cfg := &config.Config{}
+	cfg.Pricing.DataDir = dir
+	cfg.Pricing.UpdateIntervalHours = 100000
+	pricingSvc := NewPricingService(cfg, nil)
+	require.NoError(t, pricingSvc.Initialize())
+	billing := NewBillingService(cfg, pricingSvc)
+
+	promo, err := billing.GetModelPricingAt("gemini-3.6-flash", beforeCutoff)
+	require.NoError(t, err)
+	require.InDelta(t, 0.75e-6, promo.InputPricePerToken, 1e-12)
+	require.InDelta(t, 3.75e-6, promo.OutputPricePerToken, 1e-12)
+	require.InDelta(t, 0.075e-6, promo.CacheReadPricePerToken, 1e-12)
+	require.InDelta(t, 0.5e-6, billing.CacheStoragePricePerTokenHourAt("gemini-3.6-flash", beforeCutoff), 1e-12)
+
+	restored, err := billing.GetModelPricingAt("gemini-3.6-flash", atCutoff)
+	require.NoError(t, err)
+	require.InDelta(t, 1.5e-6, restored.InputPricePerToken, 1e-12, "动态目录 2027-01-01 自动恢复标准输入价")
+	require.InDelta(t, 7.5e-6, restored.OutputPricePerToken, 1e-12, "动态目录 2027-01-01 自动恢复标准输出价")
+	require.InDelta(t, 0.15e-6, restored.CacheReadPricePerToken, 1e-12, "动态目录 2027-01-01 自动恢复标准缓存读价")
+	require.InDelta(t, 1.0e-6, billing.CacheStoragePricePerTokenHourAt("gemini-3.6-flash", atCutoff), 1e-12, "动态目录 2027-01-01 自动恢复标准存储价")
+
+	// 运营商自定义非优惠价在 2027-01-01 后保持不变
+	custom, err := billing.GetModelPricingAt("gemini-3.8-flash-custom-override", atCutoff)
+	require.NoError(t, err)
+	require.InDelta(t, 2e-6, custom.InputPricePerToken, 1e-12)
+	require.InDelta(t, 2e-6, billing.CacheStoragePricePerTokenHourAt("gemini-3.8-flash-custom-override", atCutoff), 1e-12)
 }

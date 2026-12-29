@@ -32,6 +32,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -75,6 +76,7 @@ type AccountHandler struct {
 	rpmCache                service.RPMCache
 	tokenCacheInvalidator   service.TokenCacheInvalidator
 	claudeResetCredits      claudeResetReader
+	opencodeGoUsage         *service.OpenCodeGoUsageService
 	cfg                     *config.Config
 }
 
@@ -82,6 +84,12 @@ func (h *AccountHandler) SetGrokServices(oauth service.GrokOAuthTokenService, pr
 	if h != nil {
 		h.grokOAuthService = oauth
 		h.grokImportProber = prober
+	}
+}
+
+func (h *AccountHandler) SetOpenCodeGoUsageService(svc *service.OpenCodeGoUsageService) {
+	if h != nil {
+		h.opencodeGoUsage = svc
 	}
 }
 
@@ -327,6 +335,16 @@ func (h *AccountHandler) List(c *gin.Context) {
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if h.opencodeGoUsage != nil && len(accounts) > 0 {
+		accountPointers := make([]*service.Account, len(accounts))
+		for i := range accounts {
+			accountPointers[i] = &accounts[i]
+		}
+		if err := h.opencodeGoUsage.ResolveOpenCodeGoUsageAccounts(c.Request.Context(), accountPointers); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
 	}
 
 	// Get current concurrency counts for all accounts
@@ -639,6 +657,12 @@ func (h *AccountHandler) GetByID(c *gin.Context) {
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if h.opencodeGoUsage != nil {
+		if err := h.opencodeGoUsage.ResolveOpenCodeGoUsageAccounts(c.Request.Context(), []*service.Account{account}); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
 	}
 
 	result := h.buildAccountResponseWithRuntime(c.Request.Context(), account)
@@ -2601,6 +2625,33 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 }
 
 func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service.Account) {
+	// TypeSafe accounts serve only the native System One model.
+	if account.IsTypeSafe() {
+		response.Success(c, []claude.Model{{ID: typesafe.JevLatestModel, Type: "model", DisplayName: typesafe.JevLatestModel}})
+		return
+	}
+
+	// Handle new multi-protocol platforms (OpenCode / Cline / Command Code / MiniMax)
+	// using each platform's real default test model and catalog instead of falling back
+	// to claude.DefaultModels.
+	if defaultModelIDs, ok := service.DefaultAvailableModelsForAccount(account); ok {
+		if mapping := account.GetModelMapping(); len(mapping) > 0 {
+			modelIDs := make([]string, 0, len(mapping))
+			for requestedModel := range mapping {
+				if strings.TrimSpace(requestedModel) != "" {
+					modelIDs = append(modelIDs, requestedModel)
+				}
+			}
+			sort.Strings(modelIDs)
+			if len(modelIDs) > 0 {
+				response.Success(c, claudeModelsFromIDs(modelIDs))
+				return
+			}
+		}
+		response.Success(c, claudeModelsFromIDs(defaultModelIDs))
+		return
+	}
+
 	// Handle OpenAI accounts
 	if account.IsOpenAI() {
 		// Prefer live discovery so the picker is scoped to models the upstream
@@ -2810,6 +2861,19 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
 	}
 
 	response.Success(c, models)
+}
+
+func claudeModelsFromIDs(ids []string) []claude.Model {
+	models := make([]claude.Model, 0, len(ids))
+	for _, id := range ids {
+		models = append(models, claude.Model{
+			ID:          id,
+			Type:        "model",
+			DisplayName: id,
+			CreatedAt:   "",
+		})
+	}
+	return models
 }
 
 type upstreamModelInfo struct {

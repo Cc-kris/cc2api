@@ -1,7 +1,7 @@
 <template>
   <div class="space-y-4">
     <!-- Quick Amount Buttons -->
-    <div>
+    <div v-if="quickAmountItems.length > 0">
       <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
         {{ t('payment.quickAmounts') }}
       </label>
@@ -41,6 +41,13 @@
         </button>
       </div>
     </div>
+    <p
+      v-else-if="!allowCustom"
+      class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-700 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-300"
+      data-testid="no-available-quick-amounts"
+    >
+      {{ t('payment.noAvailableQuickAmounts') }}
+    </p>
 
     <!-- Custom Amount Input -->
     <div v-if="allowCustom">
@@ -101,7 +108,7 @@ const props = withDefaults(defineProps<{
   multiplier: 1,
   bonusTiers: () => [],
   bonusMode: 'bonus',
-  allowCustom: true,
+  allowCustom: false,
 })
 
 const emit = defineEmits<{

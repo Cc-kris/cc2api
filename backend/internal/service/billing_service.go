@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -182,12 +183,13 @@ type UsageTokens struct {
 
 // CostBreakdown 费用明细
 type CostBreakdown struct {
-	InputCost         float64 // 文本输入费用（不含图片输入，图片输入单独记入 ImageInputCost）
-	ImageInputCost    float64 // 图片输入 token 费用（V03-T14）
-	OutputCost        float64
-	ImageOutputCost   float64
-	CacheCreationCost float64
-	CacheReadCost     float64
+	InputCost                 float64 // 文本输入费用（不含图片输入，图片输入单独记入 ImageInputCost）
+	ImageInputCost            float64 // 图片输入 token 费用（V03-T14）
+	OutputCost                float64
+	ImageOutputCost           float64
+	CacheCreationCost         float64
+	CacheReadCost             float64
+	CacheStorageCost          float64 // Gemini 显式上下文缓存存储费（倍率前 USD，V11-R07）
 	TotalCost                 float64
 	ActualCost                float64 // 应用倍率后的实际费用
 	BillingMode               string  // 计费模式（"token"/"per_request"/"image"/"per_second"），由 CalculateCostUnified 填充
@@ -541,10 +543,82 @@ func (s *BillingService) initFallbackPricing() {
 		CacheReadPricePerTokenPriority: 0.3e-6,
 		SupportsCacheBreakdown:         false,
 	}
+
+	// TypeSafe Jev bills input tokens only: $0.042 per million tokens.
+	s.fallbackPrices["jev-latest"] = &ModelPricing{
+		InputPricePerToken:  0.042 / 1_000_000,
+		OutputPricePerToken: 0,
+	}
+
+	// ============================================================
+	// MiniMax M 系列兜底定价（数据源：官方定价页/USD 口径，上游 a4ce73391）
+	// Source: https://platform.minimax.io/docs/guides/pricing-paygo
+	// 注意：MiniMax M3 在 >512K context 时价格翻倍，本兜底采用 ≤512K 标准 tier（保守口径，对用户有利）。
+	// ============================================================
+	s.fallbackPrices["minimax-m3"] = &ModelPricing{
+		InputPricePerToken:     0.60e-6, // $0.60 per MTok (≤512K standard tier)
+		OutputPricePerToken:    2.40e-6,
+		CacheReadPricePerToken: 0.12e-6,
+		SupportsCacheBreakdown: false,
+	}
+	s.fallbackPrices["minimax-m2.7"] = &ModelPricing{
+		InputPricePerToken:     0.30e-6, // $0.30 per MTok
+		OutputPricePerToken:    1.20e-6,
+		CacheReadPricePerToken: 0.06e-6,
+		SupportsCacheBreakdown: false,
+	}
+	s.fallbackPrices["minimax-m2.7-highspeed"] = &ModelPricing{
+		InputPricePerToken:     0.60e-6,
+		OutputPricePerToken:    2.40e-6,
+		CacheReadPricePerToken: 0.06e-6,
+		SupportsCacheBreakdown: false,
+	}
+	s.fallbackPrices["minimax-m2.5"] = &ModelPricing{
+		InputPricePerToken:     0.30e-6,
+		OutputPricePerToken:    1.20e-6,
+		CacheReadPricePerToken: 0.03e-6,
+		SupportsCacheBreakdown: false,
+	}
+	s.fallbackPrices["minimax-m2.1"] = &ModelPricing{
+		InputPricePerToken:     0.30e-6,
+		OutputPricePerToken:    1.20e-6,
+		CacheReadPricePerToken: 0.03e-6,
+		SupportsCacheBreakdown: false,
+	}
+	s.fallbackPrices["minimax-m2"] = &ModelPricing{
+		InputPricePerToken:     0.30e-6,
+		OutputPricePerToken:    1.20e-6,
+		CacheReadPricePerToken: 0.03e-6,
+		SupportsCacheBreakdown: false,
+	}
 }
 
 // getFallbackPricing 根据模型系列获取回退价格
 func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
+	return s.getFallbackPricingAt(model, time.Now().UTC())
+}
+
+func (s *BillingService) geminiFlashPromoOrStandardFallback(key string, at time.Time) *ModelPricing {
+	base := s.fallbackPrices[key]
+	if base == nil || isGeminiFlashPromoActiveAt(at) {
+		return base
+	}
+	// 2027-01-01 起 3.6/3.7/3.8 Flash 官方价恢复 $1.50 输入 / $7.50 输出 / $0.15 缓存读 per MTok。
+	restored := *base
+	restored.InputPricePerToken = 1.5e-6
+	restored.OutputPricePerToken = 7.5e-6
+	restored.CacheReadPricePerToken = 0.15e-6
+	return &restored
+}
+
+func (s *BillingService) getFallbackPricingAt(model string, at time.Time) *ModelPricing {
+	if strings.EqualFold(model, "jev-latest") {
+		if price := s.fallbackPrices["jev-latest"]; price != nil {
+			cloned := *price
+			return &cloned
+		}
+		return nil
+	}
 	if isKimiK3Model(model) {
 		if price := s.fallbackPrices["kimi-k3"]; price != nil {
 			cloned := *price // prevent channel overrides from changing the shared card
@@ -625,13 +699,13 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 		return s.fallbackPrices["gemini-3.1-pro"]
 	}
 	if strings.Contains(modelLower, "gemini-3.6-flash") || strings.Contains(modelLower, "gemini-3-6-flash") {
-		return s.fallbackPrices["gemini-3.6-flash"]
+		return s.geminiFlashPromoOrStandardFallback("gemini-3.6-flash", at)
 	}
 	if strings.Contains(modelLower, "gemini-3.7-flash") || strings.Contains(modelLower, "gemini-3-7-flash") {
-		return s.fallbackPrices["gemini-3.7-flash"]
+		return s.geminiFlashPromoOrStandardFallback("gemini-3.7-flash", at)
 	}
 	if strings.Contains(modelLower, "gemini-3.8-flash") || strings.Contains(modelLower, "gemini-3-8-flash") {
-		return s.fallbackPrices["gemini-3.8-flash"]
+		return s.geminiFlashPromoOrStandardFallback("gemini-3.8-flash", at)
 	}
 	// Cyber 变体不享受 Gemini 4 Argon 的优惠价，必须先于 "gemini-4-argon" 判。
 	if strings.Contains(modelLower, "gemini-4-argon-cyber") {
@@ -639,6 +713,33 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	}
 	if strings.Contains(modelLower, "gemini-4-argon") {
 		return s.fallbackPrices["gemini-4-argon"]
+	}
+
+	// MiniMax M 系列兜底匹配（上游 a4ce73391；长 key 优先，未知型号不误计价）。
+	cloneFallback := func(key string) *ModelPricing {
+		if price := s.fallbackPrices[key]; price != nil {
+			cloned := *price
+			return &cloned
+		}
+		return nil
+	}
+	if strings.Contains(modelLower, "minimax-m3") || strings.Contains(modelLower, "minimax-m-3") {
+		return cloneFallback("minimax-m3")
+	}
+	if strings.Contains(modelLower, "minimax-m2.7-highspeed") || strings.Contains(modelLower, "minimax-m2-7-highspeed") {
+		return cloneFallback("minimax-m2.7-highspeed")
+	}
+	if strings.Contains(modelLower, "minimax-m2.7") || strings.Contains(modelLower, "minimax-m2-7") {
+		return cloneFallback("minimax-m2.7")
+	}
+	if strings.Contains(modelLower, "minimax-m2.5") || strings.Contains(modelLower, "minimax-m2-5") {
+		return cloneFallback("minimax-m2.5")
+	}
+	if strings.Contains(modelLower, "minimax-m2.1") || strings.Contains(modelLower, "minimax-m2-1") {
+		return cloneFallback("minimax-m2.1")
+	}
+	if strings.Contains(modelLower, "minimax-m2") || strings.Contains(modelLower, "minimax-m-2") {
+		return cloneFallback("minimax-m2")
 	}
 
 	// OpenAI 仅匹配已知 GPT-5/Codex 族，避免未知 OpenAI 型号误计价。
@@ -668,8 +769,69 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	return nil
 }
 
+// CacheStoragePricePerTokenHour 返回模型的显式上下文缓存存储单价（每 token 每小时，USD）。
+// 优先级：价格表（override_file 等）按确定性识别配置的值 > 内置型号价 > 内置 Pro/Flash 系列兜底价；
+// 均未命中返回 0。
+func (s *BillingService) CacheStoragePricePerTokenHour(model string) float64 {
+	return s.CacheStoragePricePerTokenHourAt(model, time.Now().UTC())
+}
+
+// CacheStoragePricePerTokenHourAt 返回指定时刻 at 的显式上下文缓存存储单价（每 token 每小时，USD）。
+func (s *BillingService) CacheStoragePricePerTokenHourAt(model string, at time.Time) float64 {
+	if s != nil && s.pricingService != nil {
+		if pricing := s.pricingService.GetIdentifiedModelPricing(model); pricing != nil && pricing.CacheStorageCostPerTokenPerHour > 0 {
+			price := pricing.CacheStorageCostPerTokenPerHour
+			// 动态目录中仍保留 3.6/3.7/3.8 Flash 优惠存储价 $0.50/1M 时，2027-01-01 UTC 起自动恢复标准价 $1.00/1M。
+			if isGeminiFlashPromoModel(model) && !isGeminiFlashPromoActiveAt(at) && math.Abs(price-geminiFlashPromoCacheStoragePrice) < 1e-12 {
+				return geminiFlashCacheStoragePrice
+			}
+			return price
+		}
+	}
+	return builtinGeminiCacheStoragePriceAt(model, at)
+}
+
+// restoreExpiredGeminiFlashPromoPricing 在 2027-01-01 00:00:00 UTC 及之后，将动态价格目录中尚未更新的
+// Gemini 3.6/3.7/3.8 Flash 优惠 token 价（$0.75 / $3.75 / $0.075）自动恢复为标准价（$1.50 / $7.50 / $0.15）。
+// 运营商自定义非优惠价覆盖不受影响。
+func restoreExpiredGeminiFlashPromoPricing(model string, pricing *ModelPricing, at time.Time) {
+	if pricing == nil || !isGeminiFlashPromoModel(model) || isGeminiFlashPromoActiveAt(at) {
+		return
+	}
+	const (
+		promoIn        = 0.75e-6
+		promoOut       = 3.75e-6
+		promoCacheRead = 0.075e-6
+		stdIn          = 1.50e-6
+		stdOut         = 7.50e-6
+		stdCacheRead   = 0.15e-6
+		tol            = 1e-12
+	)
+	if math.Abs(pricing.InputPricePerToken-promoIn) < tol && math.Abs(pricing.OutputPricePerToken-promoOut) < tol {
+		pricing.InputPricePerToken = stdIn
+		pricing.OutputPricePerToken = stdOut
+		if math.Abs(pricing.CacheReadPricePerToken-promoCacheRead) < tol {
+			pricing.CacheReadPricePerToken = stdCacheRead
+		}
+		if math.Abs(pricing.CacheCreationPricePerToken-promoIn) < tol {
+			pricing.CacheCreationPricePerToken = stdIn
+		}
+		if math.Abs(pricing.CacheCreation5mPrice-promoIn) < tol {
+			pricing.CacheCreation5mPrice = stdIn
+		}
+		if math.Abs(pricing.CacheCreation1hPrice-promoIn) < tol {
+			pricing.CacheCreation1hPrice = stdIn
+		}
+	}
+}
+
 // GetModelPricing 获取模型价格配置
 func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
+	return s.GetModelPricingAt(model, time.Now().UTC())
+}
+
+// GetModelPricingAt 获取指定时刻 at 的模型价格配置（便于在优惠窗边界测试和历史时点复算）。
+func (s *BillingService) GetModelPricingAt(model string, at time.Time) (*ModelPricing, error) {
 	// 标准化模型名称（转小写）
 	model = strings.ToLower(model)
 
@@ -683,7 +845,7 @@ func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
 			price5m := litellmPricing.CacheCreationInputTokenCost
 			price1h := litellmPricing.CacheCreationInputTokenCostAbove1hr
 			enableBreakdown := price1h > 0 && price1h > price5m
-			return s.applyModelSpecificPricingPolicy(model, &ModelPricing{
+			mp := &ModelPricing{
 				InputPricePerToken:             litellmPricing.InputCostPerToken,
 				InputPricePerTokenPriority:     litellmPricing.InputCostPerTokenPriority,
 				OutputPricePerToken:            litellmPricing.OutputCostPerToken,
@@ -703,12 +865,14 @@ func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
 				ImageInputPricePerToken:        litellmPricing.InputCostPerImageToken,
 				ImageCacheReadPricePerToken:    litellmPricing.CacheReadInputImageTokenCost,
 				ImageOutputPricePerToken:       litellmPricing.OutputCostPerImageToken,
-			}), nil
+			}
+			restoreExpiredGeminiFlashPromoPricing(model, mp, at)
+			return s.applyModelSpecificPricingPolicy(model, mp), nil
 		}
 	}
 
 	// 2. 使用硬编码回退价格
-	fallback := s.getFallbackPricing(model)
+	fallback := s.getFallbackPricingAt(model, at)
 	if fallback != nil {
 		log.Printf("[Billing] Using fallback pricing for model: %s", model)
 		return s.applyModelSpecificPricingPolicy(model, fallback), nil
@@ -1065,20 +1229,25 @@ func LongContextPricingEnabledForGroup(group *Group) bool {
 // CalculateCostForGroup 与 CalculateCostWithServiceTier 相同，但目录长上下文阶梯受分组开关控制。
 // 用于不经过 ModelPricingResolver 的计费路径。
 func (s *BillingService) CalculateCostForGroup(model string, tokens UsageTokens, rateMultiplier float64, serviceTier string, group *Group) (*CostBreakdown, error) {
-	return s.calculateCostInternalWithPolicy(model, tokens, rateMultiplier, serviceTier, nil, LongContextPricingEnabledForGroup(group))
+	return s.calculateCostInternalWithPolicyAt(model, tokens, rateMultiplier, serviceTier, nil, LongContextPricingEnabledForGroup(group), time.Now().UTC())
+}
+
+// CalculateCostForGroupAt 在指定计价时刻 at 计算费用（用于显式缓存创建等需要报价与结算同口径时点的场景）。
+func (s *BillingService) CalculateCostForGroupAt(model string, tokens UsageTokens, rateMultiplier float64, serviceTier string, group *Group, at time.Time) (*CostBreakdown, error) {
+	return s.calculateCostInternalWithPolicyAt(model, tokens, rateMultiplier, serviceTier, nil, LongContextPricingEnabledForGroup(group), at)
 }
 
 func (s *BillingService) calculateCostInternal(model string, tokens UsageTokens, rateMultiplier float64, serviceTier string, channelPricing *ChannelModelPricing) (*CostBreakdown, error) {
-	return s.calculateCostInternalWithPolicy(model, tokens, rateMultiplier, serviceTier, channelPricing, true)
+	return s.calculateCostInternalWithPolicyAt(model, tokens, rateMultiplier, serviceTier, channelPricing, true, time.Now().UTC())
 }
 
-func (s *BillingService) calculateCostInternalWithPolicy(model string, tokens UsageTokens, rateMultiplier float64, serviceTier string, channelPricing *ChannelModelPricing, longContextEnabled bool) (*CostBreakdown, error) {
+func (s *BillingService) calculateCostInternalWithPolicyAt(model string, tokens UsageTokens, rateMultiplier float64, serviceTier string, channelPricing *ChannelModelPricing, longContextEnabled bool, at time.Time) (*CostBreakdown, error) {
 	var pricing *ModelPricing
 	var err error
 	if channelPricing != nil {
 		pricing, err = s.GetModelPricingWithChannel(model, channelPricing)
 	} else {
-		pricing, err = s.GetModelPricing(model)
+		pricing, err = s.GetModelPricingAt(model, at)
 	}
 	if err != nil {
 		return nil, err
@@ -1238,6 +1407,60 @@ const (
 
 // defaultOpenAIWebSearchPricePerCallUSD is independent of Grok search pricing.
 const defaultOpenAIWebSearchPricePerCallUSD = 0.01
+
+// Grok Voice 默认单价（分组列 NULL 时使用；显式配 0 表示免费）。
+const (
+	defaultAudioRealtimePricePerMin     = 0.05
+	defaultAudioTTSPricePerMillionChars = 15.0
+	defaultAudioSTTPricePerHour         = 0.10
+)
+
+type audioPriceConfig struct {
+	RealtimePerMin *float64
+	TTSPerMChars   *float64
+	STTPerHour     *float64
+}
+
+// CalculateAudioCost calculates Grok Voice audio cost for realtime (per min),
+// tts (per million chars), and stt (per hour).
+// Missing (nil) group prices fall back to official defaults; explicit 0 means free.
+func (s *BillingService) CalculateAudioCost(mode string, durationOrUnits float64, groupConfig *audioPriceConfig, rateMultiplier float64) *CostBreakdown {
+	if durationOrUnits <= 0 || math.IsNaN(durationOrUnits) || math.IsInf(durationOrUnits, 0) {
+		return &CostBreakdown{}
+	}
+	var unitPrice float64
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "realtime":
+		unitPrice = defaultAudioRealtimePricePerMin
+		if groupConfig != nil && groupConfig.RealtimePerMin != nil {
+			unitPrice = *groupConfig.RealtimePerMin
+		}
+	case "tts":
+		unitPrice = defaultAudioTTSPricePerMillionChars
+		if groupConfig != nil && groupConfig.TTSPerMChars != nil {
+			unitPrice = *groupConfig.TTSPerMChars
+		}
+	case "stt":
+		unitPrice = defaultAudioSTTPricePerHour
+		if groupConfig != nil && groupConfig.STTPerHour != nil {
+			unitPrice = *groupConfig.STTPerHour
+		}
+	default:
+		return &CostBreakdown{}
+	}
+	if unitPrice <= 0 || math.IsNaN(unitPrice) || math.IsInf(unitPrice, 0) {
+		return &CostBreakdown{}
+	}
+	if rateMultiplier < 0 || math.IsNaN(rateMultiplier) || math.IsInf(rateMultiplier, 0) {
+		rateMultiplier = 0
+	}
+	total := unitPrice * durationOrUnits
+	return &CostBreakdown{
+		TotalCost:   total,
+		ActualCost:  total * rateMultiplier,
+		BillingMode: string(BillingModePerRequest),
+	}
+}
 
 // CalculateWebSearchCost 计算 OpenAI 网页搜索（alpha/search）按次费用。
 // callCount: 显式搜索调用次数（上游 usage 字段不参与计费）。

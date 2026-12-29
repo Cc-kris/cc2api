@@ -48,6 +48,8 @@ const messages: Record<string, string> = {
   'usage.stream': 'Stream',
   'usage.ws': 'WS',
   'usage.sync': 'Sync',
+  'usage.cyberBlocked': 'Cyber blocked',
+  'usage.live': 'Live',
   'usage.unknown': 'Unknown',
 }
 
@@ -661,5 +663,20 @@ describe('admin UsageTable V10 long-context, request ID copy, 0-multiplier, and 
     expect(wrapper.find('[data-testid="ip-geo-fetch"]').exists()).toBe(false)
     expect(fetchSpy).not.toHaveBeenCalled()
     fetchSpy.mockRestore()
+  })
+
+  it('renders both Live and Cyber blocked request type badges', () => {
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [
+          { ...baseImageRow, id: 101, request_id: 'live-1', request_type: 'live', stream: false },
+          { ...baseImageRow, id: 102, request_id: 'cyber-1', request_type: 'cyber_blocked', stream: true },
+        ] as any,
+        columns: [],
+      },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    expect(wrapper.text()).toContain('Live')
+    expect(wrapper.text()).toContain('Cyber blocked')
   })
 })

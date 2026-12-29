@@ -2,7 +2,32 @@ import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+import { mount } from '@vue/test-utils'
+import { defineComponent, h } from 'vue'
+import { useAppStore, useAuthStore } from '@/stores'
+import AppSidebar from '../AppSidebar.vue'
+
+const mockGetCurrentUser = vi.hoisted(() => vi.fn())
+vi.mock('@/api/auth', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/auth')>()
+  return {
+    ...actual,
+    authAPI: {
+      ...actual.authAPI,
+      getCurrentUser: (...args: unknown[]) => mockGetCurrentUser(...args)
+    }
+  }
+})
+vi.mock('vue-router', () => ({
+  useRoute: () => ({ path: '/dashboard' }),
+  useRouter: () => ({ push: vi.fn() })
+}))
+vi.mock('vue-i18n', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('vue-i18n')>()),
+  useI18n: () => ({ t: (key: string) => key })
+}))
 
 const componentPath = resolve(dirname(fileURLToPath(import.meta.url)), '../AppSidebar.vue')
 const componentSource = readFileSync(componentPath, 'utf8')
@@ -94,13 +119,13 @@ describe('AppSidebar security audit navigation', () => {
   })
 })
 
-describe('AppSidebar V10 navigation polish (R35)', () => {
-  it('links the logo and brand title to /home while keeping VersionBadge outside the link', () => {
-    expect(componentSource).toContain('data-testid="sidebar-logo-link"')
-    expect(componentSource).toContain('to="/home"')
-    const logoLinkMatch = componentSource.match(/<router-link[\s\S]*?data-testid="sidebar-logo-link"[\s\S]*?<\/router-link>/)
-    expect(logoLinkMatch).not.toBeNull()
-    expect(logoLinkMatch?.[0]).not.toContain('VersionBadge')
+describe('AppSidebar header link removal & navigation polish', () => {
+  it('keeps the logo and brand title static without linking to /home', () => {
+    expect(componentSource).not.toContain('data-testid="sidebar-logo-link"')
+    expect(componentSource).not.toContain('to="/home"')
+    expect(componentSource).toContain('class="sidebar-logo')
+    expect(componentSource).toContain('class="sidebar-brand"')
+    expect(componentSource).toContain('VersionBadge')
   })
 
   it('preserves sidebar scroll position across route transitions', () => {
@@ -114,5 +139,77 @@ describe('AppSidebar V10 navigation polish (R35)', () => {
     expect(componentSource).toContain('function expandActiveGroups')
     expect(componentSource).toContain("route.path.startsWith(child.path + '/')")
     expect(componentSource).toContain('expandActiveGroups()')
+  })
+})
+
+describe('AppSidebar MCP navigation', () => {
+  it('shows the MCP entry with the official logo only when mcp_enabled is on', () => {
+    expect(componentSource).toContain('const flagMCP = makeSidebarFlag(FeatureFlags.mcp)')
+    expect(componentSource).toContain("h(Icon, { name: 'mcp' })")
+    expect(componentSource).toContain("{ path: '/settings/mcp', label: t('mcp.title'), icon: MCPIcon, featureFlag: flagMCP }")
+    expect(componentSource).toContain("if (flagMCP()) {\n      filtered.push({ path: '/settings/mcp', label: t('mcp.title'), icon: MCPIcon })")
+  })
+
+  async function mountSidebar(options: { mcpEnabled: boolean; role: 'user' | 'admin'; runMode: 'standard' | 'simple' }) {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn()
+      }))
+    })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const appStore = useAppStore()
+    appStore.cachedPublicSettings = { mcp_enabled: options.mcpEnabled } as any
+    appStore.publicSettingsLoaded = true
+    const authStore = useAuthStore()
+    mockGetCurrentUser.mockResolvedValueOnce({
+      data: { id: 1, email: 'test@example.com', role: options.role, run_mode: options.runMode }
+    })
+    authStore.token = 'tok'
+    await authStore.refreshUser()
+    expect(authStore.isSimpleMode).toBe(options.runMode === 'simple')
+
+    const RouterLinkStub = defineComponent({
+      props: ['to'],
+      setup(props, { slots }) {
+        return () => h('a', { href: typeof props.to === 'string' ? props.to : '' }, slots.default?.())
+      }
+    })
+
+    return mount(AppSidebar, {
+      global: {
+        plugins: [pinia],
+        stubs: {
+          'router-link': RouterLinkStub,
+          RouterLink: RouterLinkStub,
+          VersionBadge: true,
+          transition: false
+        }
+      }
+    })
+  }
+
+  it.each([
+    ['user standard disabled', { mcpEnabled: false, role: 'user' as const, runMode: 'standard' as const }, false],
+    ['user standard enabled', { mcpEnabled: true, role: 'user' as const, runMode: 'standard' as const }, true],
+    ['user simple disabled', { mcpEnabled: false, role: 'user' as const, runMode: 'simple' as const }, false],
+    ['user simple enabled', { mcpEnabled: true, role: 'user' as const, runMode: 'simple' as const }, true],
+    ['admin standard disabled', { mcpEnabled: false, role: 'admin' as const, runMode: 'standard' as const }, false],
+    ['admin standard enabled', { mcpEnabled: true, role: 'admin' as const, runMode: 'standard' as const }, true],
+    ['admin simple disabled', { mcpEnabled: false, role: 'admin' as const, runMode: 'simple' as const }, false],
+    ['admin simple enabled', { mcpEnabled: true, role: 'admin' as const, runMode: 'simple' as const }, true],
+  ])('mounted sidebar gating: %s', async (_label, opts, visible) => {
+    const wrapper = await mountSidebar(opts)
+    expect(wrapper.find('a[href="/settings/mcp"]').exists()).toBe(visible)
+    wrapper.unmount()
   })
 })

@@ -20,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/shopspring/decimal"
 )
@@ -35,6 +36,7 @@ type Account struct {
 	// Compact admin rows carry safe metadata while Credentials remains nil.
 	OllamaCloudUsageEligible     bool
 	OllamaCloudSessionConfigured bool
+	OpenCodeGoUsageEligible      *bool `json:"-"`
 	ProxyID                      *int64
 	// ProxyFallbackOriginID is the proxy the account was moved off by expiry fallback.
 	ProxyFallbackOriginID *int64
@@ -235,7 +237,12 @@ func (a *Account) IsCNQuotaExhausted() bool {
 	return cnProviderSnapshotBlocksScheduling(snapshot, time.Now())
 }
 
-// IsCNProvider 报告账号是否属于国产供应商（kimi/zhipu/deepseek）。
+// IsMiniMax 报告账号是否属于 MiniMax 平台。
+func (a *Account) IsMiniMax() bool {
+	return a != nil && a.Platform == PlatformMiniMax
+}
+
+// IsCNProvider 报告账号是否属于国产供应商（kimi/zhipu/deepseek/minimax）。
 // 余额不足、配额耗尽等可恢复状态走 ratelimit_cn_providers.go 的临时冷却路径。
 func (a *Account) IsCNProvider() bool {
 	return a != nil && isDomesticOpenAICompatiblePlatform(a.Platform)
@@ -328,6 +335,13 @@ func (a *Account) IsGeminiCodeAssist() bool {
 
 func (a *Account) IsGeminiGoogleOne() bool {
 	return a != nil && a.Platform == PlatformGemini && a.Type == AccountTypeOAuth && a.GeminiOAuthType() == "google_one"
+}
+
+// IsGeminiThirdPartyAPIKey reports whether a Gemini API Key account points at a
+// non-Google base URL. Such upstreams carry no AI Studio tier or daily quota.
+func (a *Account) IsGeminiThirdPartyAPIKey() bool {
+	return a != nil && a.Platform == PlatformGemini && a.Type == AccountTypeAPIKey &&
+		!isOfficialGeminiAPIBaseURL(a.GetCredential("base_url"))
 }
 
 func (a *Account) CanGetUsage() bool {
@@ -965,12 +979,42 @@ func (a *Account) GetBaseURL() string {
 	}
 	baseURL := a.GetCredential("base_url")
 	if baseURL == "" {
+		// TypeSafe keys must never fall back to the Anthropic host.
+		if a.Platform == PlatformTypeSafe {
+			return typesafe.DefaultBaseURL
+		}
 		return "https://api.anthropic.com"
 	}
 	if a.Platform == PlatformAntigravity {
 		return strings.TrimRight(baseURL, "/") + "/antigravity"
 	}
 	return baseURL
+}
+
+func (a *Account) IsTypeSafe() bool {
+	return a != nil && a.Platform == PlatformTypeSafe
+}
+
+func (a *Account) GetTypeSafeBaseURL() string {
+	if a == nil || !a.IsTypeSafe() || a.Type != AccountTypeAPIKey {
+		return ""
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(a.GetCredential("base_url")), "/")
+	// The System One path already carries /v1; accept a base URL pasted with it.
+	if len(baseURL) >= 3 && strings.EqualFold(baseURL[len(baseURL)-3:], "/v1") {
+		baseURL = strings.TrimRight(baseURL[:len(baseURL)-3], "/")
+	}
+	if baseURL == "" {
+		return typesafe.DefaultBaseURL
+	}
+	return baseURL
+}
+
+func (a *Account) GetTypeSafeAPIKey() string {
+	if a == nil || !a.IsTypeSafe() || a.Type != AccountTypeAPIKey {
+		return ""
+	}
+	return strings.TrimSpace(a.GetCredential("api_key"))
 }
 
 // GetGeminiBaseURL 返回 Gemini 兼容端点的 base URL。
@@ -1374,6 +1418,8 @@ func (a *Account) IsSeedaceURLRelayEnabled() bool {
 const (
 	AccountModePayG   = "payg"
 	AccountModeCoding = "coding"
+	AccountModeGo     = "go"
+	AccountModeZen    = "zen"
 )
 
 func (a *Account) GetAccountMode() string {
@@ -1387,7 +1433,7 @@ func (a *Account) GetAccountMode() string {
 // remove trailing slashes or otherwise turn a rejected path into an official one.
 func (a *Account) codingPlanBaseURL() string {
 	protocol := a.GetOpenAIAPIProtocol()
-	if protocol == OpenAIAPIProtocolResponses && a.Platform != PlatformDeepSeek {
+	if protocol == OpenAIAPIProtocolResponses && a.Platform != PlatformDeepSeek && !a.UsesNativeResponsesForDomesticProvider() {
 		protocol = OpenAIAPIProtocolChat
 	}
 	if protocol != OpenAIAPIProtocolAdaptive {
@@ -1413,7 +1459,13 @@ func (a *Account) codingPlanBaseURL() string {
 // GetCodingPlanProvider only recognizes official endpoints. Relay keys must
 // never be sent to a vendor simply because the URL contains its name.
 func (a *Account) GetCodingPlanProvider() string {
-	if a == nil || !a.IsCNProvider() || a.Type != AccountTypeAPIKey || a.GetAccountMode() != AccountModeCoding {
+	if a == nil || a.Type != AccountTypeAPIKey {
+		return ""
+	}
+	if a.IsOpenCodeGoPlan() {
+		return PlatformOpenCodeGo
+	}
+	if !a.IsCNProvider() || a.GetAccountMode() != AccountModeCoding {
 		return ""
 	}
 	base := a.codingPlanBaseURL()
@@ -1429,7 +1481,23 @@ func (a *Account) GetCodingPlanProvider() string {
 			}
 		}
 	}
+	if a.Platform == PlatformMiniMax && isMiniMaxCodingBaseURL(base) {
+		return PlatformMiniMax
+	}
 	return ""
+}
+
+func isMiniMaxCodingBaseURL(baseURL string) bool {
+	parsed, ok := officialCodingURL(baseURL, "api.minimaxi.com", "api.minimax.io")
+	if !ok {
+		return false
+	}
+	switch parsed.EscapedPath() {
+	case "", "/", "/v1", "/v1/", "/anthropic", "/anthropic/", "/anthropic/v1", "/anthropic/v1/":
+		return true
+	default:
+		return false
+	}
 }
 
 func officialCodingURL(baseURL string, hosts ...string) (*url.URL, bool) {
@@ -1473,22 +1541,10 @@ func (a *Account) GetOpenAIBaseURL() string {
 
 // Keep gateway defaults and built-in quota selection on the same account plan.
 func (a *Account) defaultOpenAIBaseURL() string {
-	switch a.Platform {
-	case PlatformKimi:
-		if a.GetAccountMode() == AccountModeCoding {
-			return "https://api.kimi.com/coding/v1"
-		}
-		return "https://api.moonshot.cn"
-	case PlatformZhipu:
-		if a.GetAccountMode() == AccountModeCoding {
-			return "https://open.bigmodel.cn/api/coding/paas/v4"
-		}
-		return "https://open.bigmodel.cn/api/paas"
-	case PlatformDeepSeek:
-		return "https://api.deepseek.com"
-	default:
-		return "https://api.openai.com"
+	if baseURL := a.defaultProviderBaseURL(OpenAIAPIProtocolChat); baseURL != "" {
+		return baseURL
 	}
+	return "https://api.openai.com"
 }
 
 const (
@@ -1512,37 +1568,131 @@ func (a *Account) GetOpenAIAPIProtocol() string {
 	}
 }
 
+// resolveMultiProtocolBaseURL 按统一优先级解析多协议账号目标协议的上游基址：
+// api_base_urls[protocol] > 账号显式 base_url > provider profile 默认端点。
+// 保证各 Base URL Getter 对同一账号同一协议返回一致上游，绝不忽略显式 base_url 回落官方地址。
+func (a *Account) resolveMultiProtocolBaseURL(protocol string) string {
+	if a == nil {
+		return ""
+	}
+	if a.Credentials != nil {
+		if raw, ok := a.Credentials[openAIAPIBaseURLsCredential].(map[string]any); ok {
+			if value, ok := raw[protocol].(string); ok && strings.TrimSpace(value) != "" {
+				return strings.TrimRight(strings.TrimSpace(value), "/")
+			}
+		}
+		if baseURL := strings.TrimSpace(a.GetCredential("base_url")); baseURL != "" {
+			return strings.TrimRight(baseURL, "/")
+		}
+	}
+	if baseURL := a.defaultProviderBaseURL(protocol); baseURL != "" {
+		return strings.TrimRight(baseURL, "/")
+	}
+	return ""
+}
+
 func (a *Account) GetOpenAIBaseURLForProtocol(protocol string) string {
 	if a == nil || a.Credentials == nil {
 		return ""
 	}
-	if raw, ok := a.Credentials[openAIAPIBaseURLsCredential].(map[string]any); ok {
-		if value, ok := raw[protocol].(string); ok && strings.TrimSpace(value) != "" {
-			return strings.TrimRight(strings.TrimSpace(value), "/")
-		}
-	}
-	if baseURL := strings.TrimSpace(a.GetCredential("base_url")); baseURL != "" {
-		return strings.TrimRight(baseURL, "/")
+	if baseURL := a.resolveMultiProtocolBaseURL(protocol); baseURL != "" {
+		return baseURL
 	}
 	return a.defaultOpenAIBaseURL()
 }
 
+// GetAPIProtocol 返回多协议 API Key 供应商账号的上游 API 协议（存储于 credentials.api_protocol）。
+// 按模型分流的供应商缺失时默认 adaptive；单一厂商缺失或与能力不匹配时默认 chat_completions。
+func (a *Account) GetAPIProtocol() string {
+	if a == nil || !a.IsMultiProtocolAPIKey() {
+		return APIProtocolChatCompletions
+	}
+	switch strings.ToLower(strings.TrimSpace(a.GetCredential(openAIAPIProtocolCredential))) {
+	case APIProtocolAdaptive:
+		return APIProtocolAdaptive
+	case APIProtocolAnthropic:
+		return APIProtocolAnthropic
+	case APIProtocolResponses:
+		if a.SupportsNativeCNResponses() {
+			return APIProtocolResponses
+		}
+	case APIProtocolChatCompletions:
+		return APIProtocolChatCompletions
+	}
+	if a.routesByModel() {
+		return APIProtocolAdaptive
+	}
+	return APIProtocolChatCompletions
+}
+
+// IsAdaptiveAPIProtocol 报告多协议供应商账号是否处于 adaptive 动态分流模式。
+func (a *Account) IsAdaptiveAPIProtocol() bool {
+	return a != nil && a.IsMultiProtocolAPIKey() && a.GetAPIProtocol() == APIProtocolAdaptive
+}
+
+// IsAnthropicProtocol 报告多协议供应商账号是否固定以原生 Anthropic 协议接入上游。
+func (a *Account) IsAnthropicProtocol() bool {
+	return a != nil && a.IsMultiProtocolAPIKey() && a.GetAPIProtocol() == APIProtocolAnthropic
+}
+
+// GetCNProtocolBaseURL 返回多协议供应商指定协议的上游 base URL。
+// 严格遵循统一优先级：api_base_urls[protocol] > 账号显式 base_url > provider profile 默认端点。
+// 未配置显式地址且该模式不支持此协议时返回空串。
+func (a *Account) GetCNProtocolBaseURL(protocol string) string {
+	if a == nil || !a.IsMultiProtocolAPIKey() {
+		return ""
+	}
+	return a.resolveMultiProtocolBaseURL(protocol)
+}
+
+// GetOpenAIFormatBaseURL 返回供 OpenAI 格式端点（/v1/models、/v1/chat/completions 等）
+// 使用的 base。对多协议账号（adaptive / anthropic / chat_completions）按统一优先级
+// api_base_urls.chat_completions > base_url > profile 默认端点解析，避免 adaptive 模式下
+// api_base_urls.chat_completions 被通用 base_url 遮蔽。
+func (a *Account) GetOpenAIFormatBaseURL() string {
+	if a == nil {
+		return ""
+	}
+	if a.IsMultiProtocolAPIKey() {
+		switch a.GetOpenAIAPIProtocol() {
+		case OpenAIAPIProtocolAdaptive, OpenAIAPIProtocolAnthropic, OpenAIAPIProtocolChat:
+			if baseURL := a.resolveMultiProtocolBaseURL(APIProtocolChatCompletions); baseURL != "" {
+				return baseURL
+			}
+		}
+	}
+	return a.GetOpenAIBaseURL()
+}
+
+// GetOpenAIProtocolAPIKey 返回 OpenAI 协议族或多协议 API Key 供应商账号的 api_key 凭据。
+func (a *Account) GetOpenAIProtocolAPIKey() string {
+	if a == nil {
+		return ""
+	}
+	if a.IsMultiProtocolAPIKey() {
+		if a.Type != AccountTypeAPIKey {
+			return ""
+		}
+		return strings.TrimSpace(a.GetCredential("api_key"))
+	}
+	return a.GetOpenAIApiKey()
+}
+
 // GetAnthropicProtocolBaseURL returns the upstream base used by the native
-// Anthropic gateway (/v1/messages and count_tokens). For domestic API-key
+// Anthropic gateway (/v1/messages and count_tokens). For multi-protocol API-key
 // accounts in adaptive or anthropic protocol, an explicit api_base_urls.anthropic
-// entry wins. Every other account keeps GetBaseURL, so the generic base_url
+// entry wins, followed by base_url, then the provider profile default Anthropic
+// endpoint. Every other account keeps GetBaseURL, so the generic base_url
 // fallback is unchanged.
 func (a *Account) GetAnthropicProtocolBaseURL() string {
 	if a == nil {
 		return ""
 	}
-	if a.IsOpenAICompatibleAPIKey() && isDomesticOpenAICompatiblePlatform(a.Platform) {
+	if a.IsOpenAICompatibleAPIKey() && a.IsMultiProtocolAPIKey() {
 		switch a.GetOpenAIAPIProtocol() {
 		case OpenAIAPIProtocolAdaptive, OpenAIAPIProtocolAnthropic:
-			if raw, ok := a.Credentials[openAIAPIBaseURLsCredential].(map[string]any); ok {
-				if value, ok := raw[OpenAIAPIProtocolAnthropic].(string); ok && strings.TrimSpace(value) != "" {
-					return strings.TrimRight(strings.TrimSpace(value), "/")
-				}
+			if baseURL := a.resolveMultiProtocolBaseURL(OpenAIAPIProtocolAnthropic); baseURL != "" {
+				return baseURL
 			}
 		}
 	}
@@ -1550,13 +1700,13 @@ func (a *Account) GetAnthropicProtocolBaseURL() string {
 }
 
 // UsesNativeResponsesForDomesticProvider 报告国产账号是否走供应商原生 Responses
-// 端点。DeepSeek 与 Kimi（按量与 Coding Plan）均提供原生端点；仅当 protocol 为
-// responses/adaptive 且显式配置了 responses 基址时启用，其余账号保持原行为。
+// 端点。支持原生 Responses 的供应商（由 provider profile 声明，如 DeepSeek 与 Kimi）
+// 仅当 protocol 为 responses/adaptive 且显式配置了 responses 基址时启用，其余账号保持原行为。
 func (a *Account) UsesNativeResponsesForDomesticProvider() bool {
 	if a == nil || a.Credentials == nil {
 		return false
 	}
-	if a.Platform != PlatformDeepSeek && a.Platform != PlatformKimi {
+	if !a.SupportsNativeCNResponses() {
 		return false
 	}
 	protocol := a.GetOpenAIAPIProtocol()
@@ -1582,10 +1732,10 @@ func ValidateDomesticOpenAIAccountCredentials(platform, accountType string, cred
 	// for adaptive accounts, where the gateway chooses a controlled default or
 	// a protocol-specific override.
 	selectedProtocol := protocol
-	// Kimi uses its explicit Responses endpoint when configured. Legacy Kimi
-	// accounts and Zhipu continue to require the Chat endpoint for the bridge.
+	// Kimi and MiniMax use their explicit Responses endpoint when configured.
+	// Legacy Kimi/MiniMax accounts and Zhipu continue to require the Chat endpoint for the bridge.
 	if protocol == OpenAIAPIProtocolResponses && platform != PlatformDeepSeek &&
-		(platform != PlatformKimi || !hasProtocolBaseURL(credentials, OpenAIAPIProtocolResponses)) {
+		((platform != PlatformKimi && platform != PlatformMiniMax) || !hasProtocolBaseURL(credentials, OpenAIAPIProtocolResponses)) {
 		selectedProtocol = OpenAIAPIProtocolChat
 	}
 	if protocol != OpenAIAPIProtocolAdaptive && !hasProtocolBaseURL(credentials, selectedProtocol) {

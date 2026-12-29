@@ -78,9 +78,10 @@ type Request struct {
 	Provider   string
 	Endpoint   string
 	Protocol   string
-	Model      string
-	Body       []byte
-	Stage      string
+	Model           string
+	Body            []byte
+	Stage           string
+	SuppressExcerpt bool
 }
 
 func (r Request) Clone() Request {
@@ -111,12 +112,22 @@ type PromptSnapshot struct {
 	PromptLength       int    `json:"prompt_length"`
 	MessageCount       int    `json:"message_count"`
 	Stage              string `json:"stage"`
+	SuppressExcerpt    bool   `json:"suppress_excerpt,omitempty"`
 
 	ScanText string `json:"-"`
 }
 
+func (s PromptSnapshot) ShouldSuppressExcerpt() bool {
+	return s.SuppressExcerpt || isExcerptSuppressedEndpoint(s.Endpoint)
+}
+
 func (s PromptSnapshot) Redacted() PromptSnapshot {
 	s.ScanText = ""
+	if s.ShouldSuppressExcerpt() {
+		s.SuppressExcerpt = true
+		s.RedactedPreview = ""
+		s.FullPrompt = ""
+	}
 	return s
 }
 

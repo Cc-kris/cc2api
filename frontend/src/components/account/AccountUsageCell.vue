@@ -1,6 +1,13 @@
 <template>
   <div ref="rootRef" v-if="showUsageWindows" :aria-busy="loading || activeQueryLoading">
-    <OllamaCloudUsageCell v-if="showOllamaCloudUsage" :usage="usageInfo" :loading="loading" :error="error" />
+    <OpenCodeGoUsageCell
+      v-if="showOpenCodeGoUsage"
+      :account="account"
+      :can-manage="canManageOpenCodeGo"
+      @account-updated="emit('account-updated', $event)"
+      @group-state-changed="emit('group-state-changed', $event)"
+    />
+    <OllamaCloudUsageCell v-else-if="showOllamaCloudUsage" :usage="usageInfo" :loading="loading" :error="error" />
     <!-- Anthropic OAuth and Setup Token accounts: fetch real usage data -->
     <template
       v-else-if="
@@ -486,6 +493,7 @@
         </span>
         <!-- Help icon -->
         <span
+          v-if="showGeminiQuotaPolicyHelp"
           class="group relative cursor-help"
         >
           <svg
@@ -550,8 +558,8 @@
           <div class="h-3 w-8 animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
           <div class="h-3 w-12 animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
         </div>
-        <!-- Vertex 设置了配额上限：显示配额进度条 -->
-        <template v-if="isGeminiVertex">
+        <!-- Vertex / 第三方 API Key 设置了配额上限：显示配额进度条 -->
+        <template v-if="isGeminiVertex || isGeminiThirdPartyApiKey">
           <UsageProgressBar
             v-if="quotaDailyBar"
             label="1d"
@@ -584,7 +592,7 @@
           {{ error }}
         </div>
         <!-- Gemini: show daily usage bars when available -->
-        <div v-else-if="geminiUsageAvailable" class="space-y-1">
+        <div v-else-if="geminiUsageAvailable && !isGeminiVertex && !isGeminiThirdPartyApiKey" class="space-y-1">
           <UsageProgressBar
             v-for="bar in geminiUsageBars"
             :key="bar.key"
@@ -597,6 +605,10 @@
           <p class="mt-1 text-[9px] leading-tight text-gray-400 dark:text-gray-500 italic">
             * {{ t('admin.accounts.gemini.quotaPolicy.simulatedNote') || 'Simulated quota' }}
           </p>
+        </div>
+        <!-- Vertex / third-party API Key: no AI Studio simulated quota -->
+        <div v-else-if="isGeminiVertex || isGeminiThirdPartyApiKey" class="text-xs text-gray-400">
+          {{ t('admin.accounts.gemini.rateLimit.unlimited') }}
         </div>
         <!-- AI Studio Client OAuth: show unlimited flow (no usage tracking) -->
         <div v-else class="text-xs text-gray-400">
@@ -687,12 +699,15 @@ import type { Account, AccountUsageInfo, GeminiCredentials, WindowStats } from '
 import type { AccountUsageBatch } from '@/composables/useAccountUsageBatch'
 import { ACCOUNT_USAGE_DESKTOP_QUERY, accountUsageIdentity, buildAccountUsageRefreshKey, canLoadAccountUsage, getAccountUsageCacheTTL } from '@/utils/accountUsageRefresh'
 import { isOfficialOllamaCloudAccount } from '@/utils/ollamaCloudUsage'
+import { isOpenCodeGoUsageAccount } from '@/utils/opencodeGoUsage'
+import { isGeminiThirdPartyApiKeyBaseUrl } from '@/utils/geminiExplicitCache'
 import { enqueueUsageRequest } from '@/utils/usageLoadQueue'
 import { formatCompactNumber, formatRelativeTime } from '@/utils/format'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 import UsageProgressBar from './UsageProgressBar.vue'
 import AccountQuotaInfo from './AccountQuotaInfo.vue'
 import OllamaCloudUsageCell from './OllamaCloudUsageCell.vue'
+import OpenCodeGoUsageCell from './OpenCodeGoUsageCell.vue'
 import GrokQuotaProbeCell from './GrokQuotaProbeCell.vue'
 import ClaudeResetCreditsCell from './ClaudeResetCreditsCell.vue'
 import OpenAIQuotaResetCell from './OpenAIQuotaResetCell.vue'
@@ -704,15 +719,20 @@ const props = withDefaults(
     todayStatsLoading?: boolean
     manualRefreshToken?: number
     desktopBatch?: AccountUsageBatch
+    canManageOpenCodeGo?: boolean
   }>(),
   {
     todayStats: null,
     todayStatsLoading: false,
-    manualRefreshToken: 0
+    manualRefreshToken: 0,
+    canManageOpenCodeGo: false
   }
 )
 
-const emit = defineEmits<{ 'account-updated': [account: Account] }>()
+const emit = defineEmits<{
+  'account-updated': [account: Account]
+  'group-state-changed': [account: Account]
+}>()
 
 // A reset-credit response already carries the fresh account. Its updated_at
 // change would otherwise trigger a second usage fetch, so the watcher skips
@@ -753,20 +773,24 @@ let desktopViewportListener: ((event: MediaQueryListEvent) => void) | null = nul
 let visibilityObserver: IntersectionObserver | null = null
 
 // Show usage windows for OAuth and Setup Token accounts
+const showOpenCodeGoUsage = computed(() => isOpenCodeGoUsageAccount(props.account))
 const officialOllamaCloud = computed(() => isOfficialOllamaCloudAccount(props.account))
 const showOllamaCloudUsage = computed(() => officialOllamaCloud.value || props.account.platform === 'ollama')
 const showUsageWindows = computed(() => {
   // Gemini: we can always compute local usage windows from DB logs (simulated quotas).
   if (props.account.platform === 'gemini') return true
+  if (showOpenCodeGoUsage.value) return true
   if (showOllamaCloudUsage.value) return true
   return props.account.type === 'oauth' || props.account.type === 'setup-token'
 })
 
-// Vertex 没有本地模拟配额，不请求 usage 接口
-const shouldFetchUsage = computed(() => canLoadAccountUsage(props.account) && !isGeminiVertex.value)
+// Vertex 与第三方 API Key 没有本地模拟配额，不请求 usage 接口
+const shouldFetchUsage = computed(() =>
+  canLoadAccountUsage(props.account) && !isGeminiVertex.value && !isGeminiThirdPartyApiKey.value
+)
 
 const showGeminiTodayStats = computed(() => {
-  return props.account.platform === 'gemini' && props.account.type === 'service_account'
+  return isGeminiVertex.value || isGeminiThirdPartyApiKey.value
 })
 
 const geminiUsageAvailable = computed(() => {
@@ -936,17 +960,32 @@ const isGeminiVertex = computed(() => {
   return props.account.platform === 'gemini' && props.account.type === 'service_account'
 })
 
+// 第三方 Gemini API Key：不走 AI Studio 模拟配额
+const isGeminiThirdPartyApiKey = computed(() => {
+  if (props.account.platform !== 'gemini' || props.account.type !== 'apikey') return false
+  const creds = props.account.credentials as Record<string, unknown> | undefined
+  const baseUrl = typeof creds?.base_url === 'string' ? creds.base_url : ''
+  return isGeminiThirdPartyApiKeyBaseUrl(baseUrl)
+})
+
+const showGeminiQuotaPolicyHelp = computed(() => {
+  return props.account.platform === 'gemini' && !isGeminiVertex.value && !isGeminiThirdPartyApiKey.value
+})
+
 // Gemini 是否为 Code Assist OAuth
 const isGeminiCodeAssist = computed(() => {
-  if (props.account.platform !== 'gemini') return false
+  if (props.account.platform !== 'gemini' || props.account.type === 'service_account' || isGeminiThirdPartyApiKey.value) return false
   const creds = props.account.credentials as GeminiCredentials | undefined
   return creds?.oauth_type === 'code_assist' || (!creds?.oauth_type && !!creds?.project_id)
 })
 
-const geminiChannelShort = computed((): 'ai studio' | 'gcp' | 'google one' | 'client' | null => {
+const geminiChannelShort = computed((): 'ai studio' | 'gcp' | 'google one' | 'client' | 'vertex' | 'third_party' | null => {
   if (props.account.platform !== 'gemini') return null
 
-  // API Key accounts are AI Studio.
+  if (isGeminiVertex.value) return 'vertex'
+  if (isGeminiThirdPartyApiKey.value) return 'third_party'
+
+  // Official API Key accounts are AI Studio.
   if (props.account.type === 'apikey') return 'ai studio'
 
   if (geminiOAuthType.value === 'google_one') return 'google one'
@@ -959,6 +998,7 @@ const geminiChannelShort = computed((): 'ai studio' | 'gcp' | 'google one' | 'cl
 
 const geminiUserLevel = computed((): string | null => {
   if (props.account.platform !== 'gemini') return null
+  if (isGeminiVertex.value || isGeminiThirdPartyApiKey.value) return null
 
   const tier = (geminiTier.value || '').toString().trim()
   const tierLower = tier.toLowerCase()
@@ -1006,6 +1046,8 @@ const geminiUserLevel = computed((): string | null => {
 // Gemini 认证类型（按要求：授权方式简称 + 用户等级）
 const geminiAuthTypeLabel = computed(() => {
   if (props.account.platform !== 'gemini') return null
+  if (isGeminiVertex.value) return 'Agent Platform (Vertex)'
+  if (isGeminiThirdPartyApiKey.value) return t('admin.accounts.gemini.quotaPolicy.thirdPartyApiKey')
   if (!geminiChannelShort.value) return null
   return geminiUserLevel.value ? `${geminiChannelShort.value} ${geminiUserLevel.value}` : geminiChannelShort.value
 })
@@ -1015,6 +1057,14 @@ const geminiTierClass = computed(() => {
   // Use channel+level to choose a stable color without depending on raw tier_id variants.
   const channel = geminiChannelShort.value
   const level = geminiUserLevel.value
+
+  if (channel === 'vertex') {
+    return 'bg-sky-100 text-sky-700 dark:bg-sky-900/40 dark:text-sky-300'
+  }
+
+  if (channel === 'third_party') {
+    return 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+  }
 
   if (channel === 'client' || channel === 'ai studio') {
     return 'bg-blue-100 text-blue-600 dark:bg-blue-900/40 dark:text-blue-300'

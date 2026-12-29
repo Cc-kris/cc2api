@@ -74,6 +74,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return nil, fmt.Errorf("missing model in request")
 	}
+	ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 	clientStream := gjson.GetBytes(body, "stream").Bool()
 
 	// 1b. Extract service tier from the raw body before any transformation.
@@ -108,6 +109,12 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		upstreamBody = ReplaceModelInBody(body, upstreamModel)
 	}
 	upstreamBody = normalizeGLMChatRequestEffort(upstreamBody, upstreamModel)
+	if ResolveThinkingProtocol(upstreamModel) == ThinkingProtocolPassbackRequired {
+		if rewritten, applied := NormalizeChineseLLMThinking(upstreamBody, upstreamModel); applied {
+			upstreamBody = rewritten
+			logger.LegacyPrintf("service.openai_gateway", "Account %d: rewrote thinking.type for %s (Anthropic-SDK default 'enabled' -> vendor-specific)", account.ID, upstreamModel)
+		}
+	}
 	if account.IsGrok() {
 		var err error
 		upstreamBody, err = normalizeGrokHighReasoningEffort(upstreamBody, upstreamModel, "reasoning_effort", "reasoningEffort")
@@ -212,6 +219,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
+	upstreamBody = ensureDeepSeekChatReasoningPlaceholders(account, upstreamBody)
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(upstreamBody))
 	releaseUpstreamCtx()
@@ -250,7 +258,9 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		if customUA := account.GetOpenAIUserAgent(); customUA != "" {
 			upstreamReq.Header.Set("user-agent", customUA)
 		}
+		applyOpenCodeUpstreamUserAgent(account, targetURL, upstreamReq.Header)
 		account.ApplyHeaderOverrides(upstreamReq.Header)
+		applyOpenCodeSessionHeader(c, account, targetURL, upstreamReq.Header, upstreamBody)
 	}
 
 	// 6. Send request

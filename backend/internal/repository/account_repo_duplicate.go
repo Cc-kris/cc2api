@@ -53,7 +53,7 @@ func (r *accountRepository) CreateDuplicateCopy(ctx context.Context, account *se
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
-		SetExtra(normalizeJSONMap(mergeManagedCatalogExtra(account.Extra, nil))).
+		SetExtra(normalizeJSONMap(stripOpenCodeGoManagedExtra(mergeManagedCatalogExtra(account.Extra, nil)))).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).

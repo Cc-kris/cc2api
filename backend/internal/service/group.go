@@ -69,6 +69,11 @@ type Group struct {
 	VideoPrice1080P      *float64
 	VideoModelPrices     map[string]map[string]float64
 
+	// Grok Voice 显式定价（分组级，NULL 走代码默认价，0 表示免费）。
+	AudioRealtimePricePerMin     *float64
+	AudioTTSPricePerMillionChars *float64
+	AudioSTTPricePerHour         *float64
+
 	// DuplicateOperationID is internal idempotency state for admin group duplication.
 	DuplicateOperationID string
 
@@ -96,6 +101,7 @@ type Group struct {
 
 	// OpenAI Messages 调度配置（仅 openai 平台使用）
 	AllowMessagesDispatch       bool
+	AllowLive                   bool
 	RequireOAuthOnly            bool // 仅允许非 apikey 类型账号关联（OpenAI/Antigravity/Anthropic/Gemini）
 	RequirePrivacySet           bool // 调度时仅允许 privacy 已成功设置的账号（OpenAI/Antigravity/Anthropic/Gemini）
 	DefaultMappedModel          string

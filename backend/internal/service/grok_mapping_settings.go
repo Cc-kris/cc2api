@@ -166,11 +166,25 @@ func (s *SettingService) LoadGrokModelMappingSettings(ctx context.Context) error
 }
 
 func (s *SettingService) persistSystemSettings(ctx context.Context, updates map[string]string, settings *SystemSettings, omitted OmittedSettingKeys) error {
+	return s.persistSystemSettingsWithWriter(ctx, updates, settings, omitted, nil)
+}
+
+func (s *SettingService) persistSystemSettingsWithWriter(
+	ctx context.Context,
+	updates map[string]string,
+	settings *SystemSettings,
+	omitted OmittedSettingKeys,
+	writeFn func(ctx context.Context, updates map[string]string) error,
+) error {
 	// Persist and publish in the same order even when administrators save concurrently.
 	err := func() error {
 		s.grokSettingsMu.Lock()
 		defer s.grokSettingsMu.Unlock()
-		if err := s.settingRepo.SetMultiple(ctx, updates); err != nil {
+		if writeFn != nil {
+			if err := writeFn(ctx, updates); err != nil {
+				return err
+			}
+		} else if err := s.settingRepo.SetMultiple(ctx, updates); err != nil {
 			return err
 		}
 		if len(omitted) == 0 {

@@ -261,10 +261,12 @@ type SystemSettings struct {
 	OpenAIAdvancedSchedulerEffectiveWeightUpstreamCost string `json:"openai_advanced_scheduler_effective_weight_upstream_cost"`
 
 	// Payment configuration
-	PaymentEnabled                   bool     `json:"payment_enabled"`
-	PaymentMinAmount                 float64  `json:"payment_min_amount"`
-	PaymentMaxAmount                 float64  `json:"payment_max_amount"`
-	PaymentDailyLimit                float64  `json:"payment_daily_limit"`
+	PaymentEnabled                   bool      `json:"payment_enabled"`
+	PaymentMinAmount                 float64   `json:"payment_min_amount"`
+	PaymentMaxAmount                 float64   `json:"payment_max_amount"`
+	PaymentQuickAmounts              []float64 `json:"payment_quick_amounts"`
+	PaymentCustomAmountEnabled       bool      `json:"payment_custom_amount_enabled"`
+	PaymentDailyLimit                float64   `json:"payment_daily_limit"`
 	PaymentOrderTimeoutMin           int      `json:"payment_order_timeout_minutes"`
 	PaymentMaxPendingOrders          int      `json:"payment_max_pending_orders"`
 	PaymentEnabledTypes              []string `json:"payment_enabled_types"`
@@ -399,6 +401,7 @@ type PublicSettings struct {
 	GoogleOAuthEnabled               bool                     `json:"google_oauth_enabled"`
 	SoraClientEnabled                bool                     `json:"sora_client_enabled"`
 	BackendModeEnabled               bool                     `json:"backend_mode_enabled"`
+	MCPEnabled                       bool                     `json:"mcp_enabled"`
 	PaymentEnabled                   bool                     `json:"payment_enabled"`
 	PaymentBalanceDisabled           bool                     `json:"payment_balance_disabled"`
 	Version                          string                   `json:"version"`

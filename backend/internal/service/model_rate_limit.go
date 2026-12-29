@@ -60,6 +60,11 @@ func (a *Account) isModelRateLimitedWithContext(ctx context.Context, requestedMo
 	if a.IsGrokOAuth() {
 		return a.grokModelQuotaRemaining(modelKey) > 0
 	}
+	if a.Platform == PlatformCline {
+		if walletKey := clineWalletRateLimitKey(modelKey); walletKey != "" && a.isRateLimitActiveForKey(walletKey) {
+			return true
+		}
+	}
 	return a.isRateLimitActiveForKey(modelKey) || isAntigravityFamilyRateLimited(a, modelKey) || a.isAnthropicFableFamilyLimited(modelKey)
 }
 
@@ -95,6 +100,13 @@ func (a *Account) GetModelRateLimitRemainingTimeWithContext(ctx context.Context,
 	if a.Platform == PlatformAnthropic && isAnthropicFableModel(modelKey) {
 		if fableRemaining := a.getRateLimitRemainingForKey(anthropicFableRateLimitKey); fableRemaining > remaining {
 			remaining = fableRemaining
+		}
+	}
+	if a.Platform == PlatformCline {
+		if walletKey := clineWalletRateLimitKey(modelKey); walletKey != "" {
+			if walletRemaining := a.getRateLimitRemainingForKey(walletKey); walletRemaining > remaining {
+				remaining = walletRemaining
+			}
 		}
 	}
 	return remaining
@@ -173,6 +185,39 @@ func (a *Account) modelRateLimitResetAt(scope string) *time.Time {
 		return nil
 	}
 	return &resetAt
+}
+
+// modelRateLimitReason 返回指定 scope 冷却记录中的原因；没有记录时为空。
+func (a *Account) modelRateLimitReason(scope string) string {
+	if a == nil || a.Extra == nil || scope == "" {
+		return ""
+	}
+	rawLimits, _ := a.Extra[modelRateLimitsKey].(map[string]any)
+	rawLimit, _ := rawLimits[scope].(map[string]any)
+	reason, _ := rawLimit["reason"].(string)
+	return reason
+}
+
+// modelRateLimitWithReasonRepo 是可选扩展接口，供支持持久化 reason 的 AccountRepository 实现。
+type modelRateLimitWithReasonRepo interface {
+	SetModelRateLimitWithReason(ctx context.Context, id int64, scope string, resetAt time.Time, reason string) error
+}
+
+// conditionalModelRateLimitRepo 是可选扩展接口，供探针按条件写入/清除模型级冷却，
+// 防止旧快照竞争覆盖或误清并发写入的不可探测冷却原因。
+type conditionalModelRateLimitRepo interface {
+	SetModelRateLimitIfManageable(ctx context.Context, id int64, scope string, resetAt time.Time, reason string, manageablePrefixes []string, now time.Time) (bool, error)
+	ClearModelRateLimitIfMatches(ctx context.Context, id int64, scope string, expectedReason string, expectedResetAt time.Time, clearAt time.Time) (bool, error)
+}
+
+func persistAccountModelRateLimit(ctx context.Context, repo AccountRepository, id int64, scope string, resetAt time.Time, reason string) error {
+	if repo == nil {
+		return nil
+	}
+	if withReason, ok := repo.(modelRateLimitWithReasonRepo); ok {
+		return withReason.SetModelRateLimitWithReason(ctx, id, scope, resetAt, reason)
+	}
+	return repo.SetModelRateLimit(ctx, id, scope, resetAt)
 }
 
 func setAccountModelRateLimitSnapshot(account *Account, scope string, resetAt time.Time, reason string, now time.Time) {

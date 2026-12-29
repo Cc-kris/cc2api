@@ -62,6 +62,12 @@ type ResolvedPricing struct {
 	// reasoning-effort sources (V09-R10). ReasoningEffortMultiplier picks one per effort.
 	GroupReasoningEffortMultipliers   map[string]float64
 	ChannelReasoningEffortMultipliers map[string]float64
+
+	// ExplicitChannelPrice / ExplicitGroupPrice record whether an explicit custom
+	// price was supplied by channel pricing or group model_pricing (as opposed to
+	// metadata-only entries such as reasoning-effort multipliers over built-in pricing).
+	ExplicitChannelPrice bool
+	ExplicitGroupPrice   bool
 }
 
 // LongContextPricingEnabled 报告目录长上下文阶梯是否可以生效。
@@ -121,15 +127,18 @@ func (r *ModelPricingResolver) Resolve(ctx context.Context, input PricingInput) 
 			}
 			if mode == BillingModePerRequest || mode == BillingModeImage || mode == BillingModeVideo || mode == BillingModePerSecond {
 				resolved := &ResolvedPricing{
-					Mode:      mode,
-					Source:    PricingSourceChannel,
-					RuleLayer: "channel",
+					Mode:                 mode,
+					Source:               PricingSourceChannel,
+					RuleLayer:            "channel",
+					ExplicitChannelPrice: channelPricingHasExplicitPrice(chPricing),
 				}
 				r.applyRequestTierOverrides(chPricing, resolved)
 				if input.GroupID != nil && r.groupRepo != nil {
 					if group, err := r.groupRepo.GetByIDLite(ctx, *input.GroupID); err == nil && group != nil {
 						resolved.LongContextPricingDisabled = !LongContextPricingEnabledForGroup(group)
-						r.applyGroupOverrides(input.Model, group, resolved)
+						if r.applyGroupOverrides(input.Model, group, resolved) {
+							resolved.ExplicitGroupPrice = true
+						}
 					}
 				}
 				r.applyChannelModifiers(chPricing, resolved, input)
@@ -138,8 +147,8 @@ func (r *ModelPricingResolver) Resolve(ctx context.Context, input PricingInput) 
 		}
 	}
 
-	// 1. 获取基础定价
-	basePricing, source := r.resolveBasePricing(input.Model)
+	// 1. 获取基础定价（贯通 RequestStartedAt 以便跨优惠截止窗 / 历史时点复算一致）
+	basePricing, source := r.resolveBasePricingAt(input.Model, input.RequestStartedAt)
 
 	resolved := &ResolvedPricing{
 		Mode:                   BillingModeToken,
@@ -152,6 +161,7 @@ func (r *ModelPricingResolver) Resolve(ctx context.Context, input PricingInput) 
 	if chPricing != nil {
 		resolved.Source = PricingSourceChannel
 		resolved.RuleLayer = "channel"
+		resolved.ExplicitChannelPrice = channelPricingHasExplicitPrice(chPricing)
 		r.applyTokenOverrides(chPricing, resolved)
 	} else if input.GroupID != nil && r.channelService != nil {
 		r.applyChannelOverrides(ctx, input, resolved)
@@ -159,7 +169,9 @@ func (r *ModelPricingResolver) Resolve(ctx context.Context, input PricingInput) 
 	if input.GroupID != nil && r.groupRepo != nil {
 		if group, err := r.groupRepo.GetByIDLite(ctx, *input.GroupID); err == nil && group != nil {
 			resolved.LongContextPricingDisabled = !LongContextPricingEnabledForGroup(group)
-			r.applyGroupOverrides(input.Model, group, resolved)
+			if r.applyGroupOverrides(input.Model, group, resolved) {
+				resolved.ExplicitGroupPrice = true
+			}
 		}
 	}
 	if chPricing != nil {
@@ -338,9 +350,17 @@ func parseGroupPrice(s string) *float64 {
 	return &v
 }
 
-// resolveBasePricing 从 LiteLLM 或 Fallback 获取基础定价
-func (r *ModelPricingResolver) resolveBasePricing(model string) (*ModelPricing, string) {
-	pricing, err := r.billingService.GetModelPricing(model)
+// resolveBasePricingAt 在指定时刻 at 从 LiteLLM 或 Fallback 获取基础定价（at 为零时取当前时刻）。
+func (r *ModelPricingResolver) resolveBasePricingAt(model string, at time.Time) (*ModelPricing, string) {
+	var (
+		pricing *ModelPricing
+		err     error
+	)
+	if at.IsZero() {
+		pricing, err = r.billingService.GetModelPricing(model)
+	} else {
+		pricing, err = r.billingService.GetModelPricingAt(model, at)
+	}
 	if err != nil {
 		slog.Debug("failed to get model pricing from LiteLLM, using fallback",
 			"model", model, "error", err)
@@ -361,6 +381,7 @@ func (r *ModelPricingResolver) applyChannelOverrides(ctx context.Context, input 
 	resolved.ChannelReasoningEffortMultipliers = maps.Clone(chPricing.ReasoningEffortMultipliers)
 
 	resolved.Source = PricingSourceChannel
+	resolved.ExplicitChannelPrice = channelPricingHasExplicitPrice(chPricing)
 	resolved.Mode = chPricing.BillingMode
 	if resolved.Mode == "" {
 		resolved.Mode = BillingModeToken
@@ -479,6 +500,23 @@ func (r *ModelPricingResolver) applyRequestTierOverrides(chPricing *ChannelModel
 		resolved.DefaultPerRequestPrice = *chPricing.PerRequestPrice
 		resolved.DefaultPerRequestPricePresent = true
 	}
+}
+
+func channelPricingHasExplicitPrice(chPricing *ChannelModelPricing) bool {
+	if chPricing == nil {
+		return false
+	}
+	if chPricing.InputPrice != nil ||
+		chPricing.OutputPrice != nil ||
+		chPricing.CacheWritePrice != nil ||
+		chPricing.CacheWrite1hPrice != nil ||
+		chPricing.CacheReadPrice != nil ||
+		chPricing.ImageInputPrice != nil ||
+		chPricing.ImageOutputPrice != nil ||
+		chPricing.PerRequestPrice != nil {
+		return true
+	}
+	return len(filterValidIntervals(chPricing.Intervals)) > 0
 }
 
 // filterValidIntervals 过滤掉所有价格字段都为空的无效 interval。

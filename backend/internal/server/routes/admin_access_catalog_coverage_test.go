@@ -112,6 +112,12 @@ var fullAccessOnlyRoutes = map[string]struct{}{
 	"POST /api/v1/admin/system/rollback": {},
 	"POST /api/v1/admin/system/restart":  {},
 
+	// 7.1 OpenCode Go 用量全局设置、组级自动刷新开关与主动外呼刷新（V11-R03/R15）
+	"GET /api/v1/admin/accounts/opencode-go-usage/settings":         {},
+	"PUT /api/v1/admin/accounts/opencode-go-usage/settings":         {},
+	"PUT /api/v1/admin/accounts/:id/opencode-go-usage/auto-refresh": {},
+	"POST /api/v1/admin/accounts/:id/opencode-go-usage/refresh":     {},
+
 	// 8. 数据管理与外部 S3/数据源配置
 	"GET /api/v1/admin/data-management/agent/health":                                        {},
 	"GET /api/v1/admin/data-management/config":                                              {},
@@ -186,6 +192,7 @@ var fullAccessOnlyRoutes = map[string]struct{}{
 	"POST /api/v1/admin/groups/:id/duplicate":          {},
 	"PUT /api/v1/admin/groups/sort-order":              {},
 	"GET /api/v1/admin/groups/usage-summary":           {},
+	"GET /api/v1/admin/groups/live-capability":         {},
 	"GET /api/v1/admin/groups/:id/stats":               {},
 	"PUT /api/v1/admin/groups/:id/rate-multipliers":    {},
 	"DELETE /api/v1/admin/groups/:id/rate-multipliers": {},

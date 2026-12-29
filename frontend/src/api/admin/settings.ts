@@ -617,6 +617,8 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   cyber_policy_user_allowlist: string;
   payment_min_amount: number;
   payment_max_amount: number;
+  payment_quick_amounts?: number[];
+  payment_custom_amount_enabled?: boolean;
   payment_daily_limit: number;
   payment_order_timeout_minutes: number;
   payment_max_pending_orders: number;
@@ -927,6 +929,8 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   cyber_policy_user_allowlist?: string;
   payment_min_amount?: number;
   payment_max_amount?: number;
+  payment_quick_amounts?: number[];
+  payment_custom_amount_enabled?: boolean;
   payment_daily_limit?: number;
   payment_order_timeout_minutes?: number;
   payment_max_pending_orders?: number;

@@ -245,6 +245,8 @@ const doubaoModels = [
 
 // MiniMax
 const minimaxModels = [
+  'MiniMax-M3', 'MiniMax-M2.7', 'MiniMax-M2.7-highspeed',
+  'MiniMax-M2.5', 'MiniMax-M2.1', 'MiniMax-M2',
   'abab6.5-chat', 'abab6.5s-chat', 'abab6.5s-chat-pro',
   'abab6-chat',
   'abab5.5-chat', 'abab5.5s-chat'
@@ -505,6 +507,8 @@ export const commonErrorCodes = [
 // =====================
 
 // 按平台获取模型
+import { getPlatformMultiProtocol } from '@/constants/platformCatalog'
+
 export function getModelsByPlatform(platform: string): string[] {
   switch (platform) {
     case 'openai': return openaiModels
@@ -529,7 +533,10 @@ export function getModelsByPlatform(platform: string): string[] {
     case 'spark': return sparkModels
     case 'hunyuan': return hunyuanModels
     case 'perplexity': return perplexityModels
-    default: return claudeModels
+    case 'typesafe': return ['jev-latest']
+    default:
+      if (getPlatformMultiProtocol(platform)) return []
+      return claudeModels
   }
 }
 

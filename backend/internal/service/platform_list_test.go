@@ -11,23 +11,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// 改造前 AllowedQuotaPlatforms 的手写列表（9 项），作为派生等价基准。
+// 改造前 AllowedQuotaPlatforms 的手写列表及新增平台，作为派生等价基准。
 var legacyQuotaPlatforms = []string{
 	PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity,
-	PlatformGrok, PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+	PlatformGrok, PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
+	PlatformCommandCode, PlatformCline, PlatformTypeSafe, PlatformOpenCodeGo,
 }
 
-// TestPlatformListQuotaMatchesLegacy 断言派生列表与旧手写列表完全相等（含顺序），
-// 差异只允许新增 grok、kimi、zhipu、deepseek 四项（相对更早的 5 项基线），
+// TestPlatformListQuotaMatchesLegacy 断言派生列表与等价基准完全相等（含顺序），
 // 且不包含 ollama、composite 或任何未登记平台。
 func TestPlatformListQuotaMatchesLegacy(t *testing.T) {
 	require.Equal(t, legacyQuotaPlatforms, AllowedQuotaPlatforms)
 	require.Equal(t, domain.QuotaPlatformIDs(), AllowedQuotaPlatforms)
 
-	// 只允许新增的四项（grok/kimi/zhipu/deepseek 在旧 5 项基础上补齐）。
+	// 只允许在旧 5 项基础上补齐已登记的新增平台。
 	legacyFive := []string{PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformSeedace}
 	require.ElementsMatch(t,
-		[]string{PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek},
+		[]string{PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax, PlatformCommandCode, PlatformCline, PlatformTypeSafe, PlatformOpenCodeGo},
 		diffStringSets(AllowedQuotaPlatforms, legacyFive),
 	)
 
@@ -53,12 +53,12 @@ func TestPlatformListDerivedPredicatesMatchLegacy(t *testing.T) {
 	require.False(t, IsAllowedQuotaPlatform(PlatformOllama))
 	require.False(t, domain.UsesOpenAIGateway(PlatformOllama))
 
-	// 保留旧 OpenAI 账号范围，确保账号与 HTTP 网关使用同一平台判断。
-	for _, p := range []string{PlatformOpenAI, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek} {
+	// 保留旧 OpenAI 账号范围并包含新接入的 MiniMax / Command Code / Cline / OpenCode，确保账号与 HTTP 网关使用同一平台判断。
+	for _, p := range []string{PlatformOpenAI, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax, PlatformCommandCode, PlatformCline, PlatformOpenCodeGo} {
 		require.True(t, domain.UsesOpenAIGateway(p), p)
 		require.True(t, (&Account{Platform: p}).IsOpenAICompatible(), p)
 	}
-	for _, p := range []string{PlatformAnthropic, PlatformGemini, PlatformAntigravity, PlatformSeedace, PlatformOllama, "unknown"} {
+	for _, p := range []string{PlatformAnthropic, PlatformGemini, PlatformAntigravity, PlatformSeedace, PlatformOllama, PlatformTypeSafe, "unknown"} {
 		require.False(t, (&Account{Platform: p}).IsOpenAICompatible(), p)
 	}
 	require.False(t, (*Account)(nil).IsOpenAICompatible())
@@ -67,7 +67,8 @@ func TestPlatformListDerivedPredicatesMatchLegacy(t *testing.T) {
 func TestPlatformListGatewayConsumers(t *testing.T) {
 	want := []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity,
-		PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
+		PlatformCommandCode, PlatformCline, PlatformTypeSafe, PlatformOpenCodeGo,
 	}
 	// AC03: every chat gateway platform gets both canonical scheduler modes.
 	require.ElementsMatch(t, want, schedulerSnapshotPlatforms())
@@ -75,6 +76,7 @@ func TestPlatformListGatewayConsumers(t *testing.T) {
 
 	const groupID int64 = 51
 	buckets := schedulerCanonicalBuckets(groupID)
+	require.Len(t, buckets, schedulerCanonicalBucketCount())
 	for _, platform := range want {
 		for _, mode := range []string{SchedulerModeSingle, SchedulerModeForced} {
 			require.Contains(t, buckets, SchedulerBucket{GroupID: groupID, Platform: platform, Mode: mode})
@@ -105,7 +107,8 @@ func TestSchedulerRealtimeBucketsTrackGatewayManifest(t *testing.T) {
 	require.ElementsMatch(t,
 		[]string{
 			PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity,
-			PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+			PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
+			PlatformCommandCode, PlatformCline, PlatformTypeSafe, PlatformOpenCodeGo,
 		},
 		gatewayPlatforms,
 	)
@@ -175,8 +178,8 @@ func TestGetDefaultPlatformQuotas_DerivedKeys(t *testing.T) {
 		require.Nil(t, pq.WeeklyLimitUSD, p)
 		require.Nil(t, pq.MonthlyLimitUSD, p)
 	}
-	// 新增的四项必须为零值（不限制）。
-	for _, p := range []string{PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek} {
+	// 新增的五项必须为零值（不限制）。
+	for _, p := range []string{PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax} {
 		pq := got[p]
 		require.NotNil(t, pq, p)
 		require.Nil(t, pq.DailyLimitUSD, p)

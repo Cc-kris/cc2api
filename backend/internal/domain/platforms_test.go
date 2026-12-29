@@ -9,25 +9,30 @@ import (
 // 重构前各处手写的平台列表，作为平台清单派生结果的等价基准。
 var (
 	// legacyDisplayOrder 是改造前平台清单登记的展示顺序（tech-design 3.1），
-	// 覆盖改造前散落在 domain / service / handler / routes 的各手写列表。
+	// 覆盖改造前散落在 domain / service / handler / routes 的各手写列表；
+	// 新增的 Command Code 与 Cline 按展示顺序补入。
 	legacyDisplayOrder = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
-		PlatformSeedace, PlatformOllama, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformSeedace, PlatformOllama, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
+		PlatformCommandCode, PlatformCline, PlatformTypeSafe, PlatformOpenCodeGo,
 	}
 	// legacyQuotaPlatforms 对应 service/domain_constants.go 改造前的 AllowedQuotaPlatforms。
 	legacyQuotaPlatforms = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
-		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
+		PlatformCommandCode, PlatformCline, PlatformTypeSafe, PlatformOpenCodeGo,
 	}
 	// legacyGroupPlatforms 对应 handler/admin/group_handler.go 改造前的 oneof 列表。
 	legacyGroupPlatforms = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
-		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
+		PlatformCommandCode, PlatformCline, PlatformTypeSafe, PlatformOpenCodeGo,
 	}
 	// legacyOpenAIGateway 对应 server/routes/gateway.go 改造前的 isOpenAICompatiblePlatform。
 	legacyOpenAIGateway = []string{
 		PlatformOpenAI, PlatformGrok,
-		PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
+		PlatformCommandCode, PlatformCline, PlatformOpenCodeGo,
 	}
 )
 
@@ -43,18 +48,23 @@ func TestPlatformListMatchesLegacyLists(t *testing.T) {
 	require.Equal(t, legacyOpenAIGateway, PlatformIDsWhere(func(spec PlatformSpec) bool {
 		return spec.Gateway == PlatformGatewayOpenAI
 	}))
-	// seedace/ollama 没有聊天网关，anthropic/gemini/antigravity 走各自网关。
-	for _, platform := range []string{PlatformSeedace, PlatformOllama, PlatformAnthropic, PlatformGemini, PlatformAntigravity} {
+	// seedace/ollama 没有聊天网关，anthropic/gemini/antigravity/typesafe 走各自网关。
+	for _, platform := range []string{PlatformSeedace, PlatformOllama, PlatformAnthropic, PlatformGemini, PlatformAntigravity, PlatformTypeSafe} {
 		require.False(t, UsesOpenAIGateway(platform), platform)
 	}
 }
 
 func TestPlatformCatalogSeedaceAndOllama(t *testing.T) {
-	require.Len(t, ConcretePlatformIDs(), 10)
+	require.Len(t, ConcretePlatformIDs(), 15)
 	require.Contains(t, ConcretePlatformIDs(), PlatformSeedace)
 	require.Contains(t, ConcretePlatformIDs(), PlatformOllama)
+	require.Contains(t, ConcretePlatformIDs(), PlatformMiniMax)
+	require.Contains(t, ConcretePlatformIDs(), PlatformCommandCode)
+	require.Contains(t, ConcretePlatformIDs(), PlatformCline)
+	require.Contains(t, ConcretePlatformIDs(), PlatformTypeSafe)
 
-	require.Len(t, QuotaPlatformIDs(), 9)
+	require.Contains(t, ConcretePlatformIDs(), PlatformOpenCodeGo)
+	require.Len(t, QuotaPlatformIDs(), 14)
 
 	require.True(t, IsGroupPlatform(PlatformSeedace))
 	require.False(t, IsGroupPlatform(PlatformOllama))
@@ -82,6 +92,19 @@ func TestPlatformCatalogSeedaceAndOllama(t *testing.T) {
 	require.Equal(t, PlatformGatewayNone, ollama.Gateway)
 	require.False(t, ollama.GroupPlatform)
 	require.False(t, ollama.QuotaPlatform)
+
+	minimax, ok := LookupPlatform(PlatformMiniMax)
+	require.True(t, ok)
+	require.Equal(t, PlatformSpec{
+		ID:              PlatformMiniMax,
+		DisplayName:     "MiniMax",
+		Gateway:         PlatformGatewayOpenAI,
+		CNProvider:      true,
+		LiteLLMProvider: "minimax",
+		GroupPlatform:   true,
+		QuotaPlatform:   true,
+	}, minimax)
+	require.True(t, IsCNProviderPlatform(PlatformMiniMax))
 }
 
 func TestPlatformsReturnsCopy(t *testing.T) {

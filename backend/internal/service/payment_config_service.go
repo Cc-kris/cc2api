@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/paymentproviderinstance"
@@ -18,6 +19,8 @@ const (
 	SettingPaymentEnabled      = "payment_enabled"
 	SettingMinRechargeAmount   = "MIN_RECHARGE_AMOUNT"
 	SettingMaxRechargeAmount   = "MAX_RECHARGE_AMOUNT"
+	SettingQuickAmounts        = "PAYMENT_QUICK_AMOUNTS"
+	SettingCustomAmountEnabled = "PAYMENT_CUSTOM_AMOUNT_ENABLED"
 	SettingDailyRechargeLimit  = "DAILY_RECHARGE_LIMIT"
 	SettingOrderTimeoutMinutes = "ORDER_TIMEOUT_MINUTES"
 	SettingMaxPendingOrders    = "MAX_PENDING_ORDERS"
@@ -44,24 +47,27 @@ const (
 
 // Default values for payment configuration settings.
 const (
-	defaultOrderTimeoutMin  = 30
-	defaultMaxPendingOrders = 3
+	defaultOrderTimeoutMin             = 30
+	defaultMaxPendingOrders            = 3
+	paymentConfigUpdateAdvisoryLockKey = "payment_config_quick_custom"
 )
 
 // PaymentConfig holds the payment system configuration.
 type PaymentConfig struct {
-	Enabled                          bool     `json:"enabled"`
-	MinAmount                        float64  `json:"min_amount"`
-	MaxAmount                        float64  `json:"max_amount"`
-	DailyLimit                       float64  `json:"daily_limit"`
-	OrderTimeoutMin                  int      `json:"order_timeout_minutes"`
-	MaxPendingOrders                 int      `json:"max_pending_orders"`
-	EnabledTypes                     []string `json:"enabled_payment_types"`
-	BalanceDisabled                  bool     `json:"balance_disabled"`
-	SubscriptionEnabled              bool     `json:"subscription_enabled"`
-	BalanceRechargeMultiplier        float64  `json:"balance_recharge_multiplier"`
-	SubscriptionCNYConversionEnabled bool     `json:"subscription_cny_conversion_enabled"`
-	RechargeFeeRate                  float64  `json:"recharge_fee_rate"`
+	Enabled                          bool      `json:"enabled"`
+	MinAmount                        float64   `json:"min_amount"`
+	MaxAmount                        float64   `json:"max_amount"`
+	QuickAmounts                     []float64 `json:"quick_amounts"`
+	CustomAmountEnabled              bool      `json:"custom_amount_enabled"`
+	DailyLimit                       float64   `json:"daily_limit"`
+	OrderTimeoutMin                  int       `json:"order_timeout_minutes"`
+	MaxPendingOrders                 int       `json:"max_pending_orders"`
+	EnabledTypes                     []string  `json:"enabled_payment_types"`
+	BalanceDisabled                  bool      `json:"balance_disabled"`
+	SubscriptionEnabled              bool      `json:"subscription_enabled"`
+	BalanceRechargeMultiplier        float64   `json:"balance_recharge_multiplier"`
+	SubscriptionCNYConversionEnabled bool      `json:"subscription_cny_conversion_enabled"`
+	RechargeFeeRate                  float64   `json:"recharge_fee_rate"`
 	// RechargeBonusTiers 余额充值优惠阶梯（按 MinAmount 升序）；空表示无优惠。
 	RechargeBonusTiers []RechargeBonusTier `json:"recharge_bonus_tiers"`
 	// RechargeBonusMode 阶梯模式：bonus（赠金）/ discount（折扣），已归一化。
@@ -90,17 +96,19 @@ type PaymentConfig struct {
 
 // UpdatePaymentConfigRequest contains fields to update payment configuration.
 type UpdatePaymentConfigRequest struct {
-	Enabled                          *bool    `json:"enabled"`
-	MinAmount                        *float64 `json:"min_amount"`
-	MaxAmount                        *float64 `json:"max_amount"`
-	DailyLimit                       *float64 `json:"daily_limit"`
-	OrderTimeoutMin                  *int     `json:"order_timeout_minutes"`
-	MaxPendingOrders                 *int     `json:"max_pending_orders"`
-	EnabledTypes                     []string `json:"enabled_payment_types"`
-	BalanceDisabled                  *bool    `json:"balance_disabled"`
-	BalanceRechargeMultiplier        *float64 `json:"balance_recharge_multiplier"`
-	SubscriptionCNYConversionEnabled *bool    `json:"subscription_cny_conversion_enabled"`
-	RechargeFeeRate                  *float64 `json:"recharge_fee_rate"`
+	Enabled                          *bool      `json:"enabled"`
+	MinAmount                        *float64   `json:"min_amount"`
+	MaxAmount                        *float64   `json:"max_amount"`
+	QuickAmounts                     *[]float64 `json:"quick_amounts"`
+	CustomAmountEnabled              *bool      `json:"custom_amount_enabled"`
+	DailyLimit                       *float64   `json:"daily_limit"`
+	OrderTimeoutMin                  *int       `json:"order_timeout_minutes"`
+	MaxPendingOrders                 *int       `json:"max_pending_orders"`
+	EnabledTypes                     []string   `json:"enabled_payment_types"`
+	BalanceDisabled                  *bool      `json:"balance_disabled"`
+	BalanceRechargeMultiplier        *float64   `json:"balance_recharge_multiplier"`
+	SubscriptionCNYConversionEnabled *bool      `json:"subscription_cny_conversion_enabled"`
+	RechargeFeeRate                  *float64   `json:"recharge_fee_rate"`
 	// RechargeBonusTiers nil 表示不更新；空切片表示清空阶梯。
 	RechargeBonusTiers  *[]RechargeBonusTier `json:"recharge_bonus_tiers"`
 	RechargeBonusMode   *string              `json:"recharge_bonus_mode"`
@@ -209,6 +217,7 @@ type PaymentConfigService struct {
 	settingRepo   SettingRepository
 	encryptionKey []byte
 	onUpdate      func()
+	updateMu      sync.Mutex
 }
 
 // NewPaymentConfigService creates a new PaymentConfigService.
@@ -234,6 +243,7 @@ func (s *PaymentConfigService) IsPaymentEnabled(ctx context.Context) bool {
 func (s *PaymentConfigService) GetPaymentConfig(ctx context.Context) (*PaymentConfig, error) {
 	keys := []string{
 		SettingPaymentEnabled, SettingMinRechargeAmount, SettingMaxRechargeAmount,
+		SettingQuickAmounts, SettingCustomAmountEnabled,
 		SettingDailyRechargeLimit, SettingOrderTimeoutMinutes, SettingMaxPendingOrders,
 		SettingEnabledPaymentTypes, SettingBalancePayDisabled, SettingBalanceRechargeMult,
 		SettingSubscriptionCNYConversionEnabled, SettingRechargeFeeRate, SettingLoadBalanceStrategy,
@@ -262,6 +272,8 @@ func (s *PaymentConfigService) parsePaymentConfig(vals map[string]string) *Payme
 		Enabled:                          vals[SettingPaymentEnabled] == "true",
 		MinAmount:                        pcParseFloat(vals[SettingMinRechargeAmount], 1),
 		MaxAmount:                        pcParseFloat(vals[SettingMaxRechargeAmount], 0),
+		QuickAmounts:                     parseQuickAmounts(vals[SettingQuickAmounts]),
+		CustomAmountEnabled:              vals[SettingCustomAmountEnabled] == "true",
 		DailyLimit:                       pcParseFloat(vals[SettingDailyRechargeLimit], 0),
 		OrderTimeoutMin:                  pcParseInt(vals[SettingOrderTimeoutMinutes], defaultOrderTimeoutMin),
 		MaxPendingOrders:                 pcParseInt(vals[SettingMaxPendingOrders], defaultMaxPendingOrders),
@@ -340,37 +352,176 @@ func (s *PaymentConfigService) getStripePublishableKey(ctx context.Context) stri
 	return cfg[payment.ConfigKeyPublishableKey]
 }
 
-// UpdatePaymentConfig updates the payment configuration settings.
+// ValidateUpdatePaymentConfig validates a payment config update against current stored
+// settings without writing any changes. Callers that persist non-payment settings first
+// (such as PUT /api/v1/admin/settings) should call this beforehand to avoid partial commits.
+func (s *PaymentConfigService) ValidateUpdatePaymentConfig(ctx context.Context, req UpdatePaymentConfigRequest) error {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+
+	neededKeys := paymentConfigCrossValidationKeys(req)
+	stored := map[string]string{}
+	if len(neededKeys) > 0 && s != nil && s.settingRepo != nil {
+		var err error
+		stored, err = s.settingRepo.GetMultiple(ctx, neededKeys)
+		if err != nil {
+			return fmt.Errorf("get payment config settings for validation: %w", err)
+		}
+	}
+	_, err := buildPaymentConfigUpdatesFromStored(req, stored)
+	return err
+}
+
+// NotifyUpdated invokes the registered cache invalidation callback.
+// Callers that use PersistPaymentConfigWithExtraSettings while holding an outer mutex
+// should call NotifyUpdated after releasing that mutex.
+func (s *PaymentConfigService) NotifyUpdated() {
+	if s != nil && s.onUpdate != nil {
+		s.onUpdate()
+	}
+}
+
+// PersistPaymentConfigWithExtraSettings validates req against current stored payment settings
+// and writes both payment settings and extraSettings atomically inside a single serialized
+// critical section (updateMu + TransactionalSettingWriter with PostgreSQL advisory lock).
+// If validation fails, neither payment settings nor extraSettings are written.
+// Returns whether any payment setting was persisted.
+func (s *PaymentConfigService) PersistPaymentConfigWithExtraSettings(
+	ctx context.Context,
+	req UpdatePaymentConfigRequest,
+	extraSettings map[string]string,
+) (bool, error) {
+	neededKeys := paymentConfigCrossValidationKeys(req)
+	paymentUpdated := false
+
+	mergeUpdates := func(paymentUpdates map[string]string) map[string]string {
+		if len(extraSettings) == 0 {
+			return paymentUpdates
+		}
+		merged := make(map[string]string, len(extraSettings)+len(paymentUpdates))
+		for k, v := range extraSettings {
+			merged[k] = v
+		}
+		for k, v := range paymentUpdates {
+			merged[k] = v
+		}
+		return merged
+	}
+
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+
+	if txWriter, ok := s.settingRepo.(TransactionalSettingWriter); ok {
+		err := txWriter.RunSettingsUpdateTx(ctx, paymentConfigUpdateAdvisoryLockKey, neededKeys, func(stored map[string]string) (map[string]string, error) {
+			paymentUpdates, err := buildPaymentConfigUpdatesFromStored(req, stored)
+			if err != nil {
+				return nil, err
+			}
+			if len(paymentUpdates) > 0 {
+				paymentUpdated = true
+			}
+			return mergeUpdates(paymentUpdates), nil
+		})
+		if err != nil {
+			return false, err
+		}
+		return paymentUpdated, nil
+	}
+
+	stored := map[string]string{}
+	if len(neededKeys) > 0 && s.settingRepo != nil {
+		var err error
+		stored, err = s.settingRepo.GetMultiple(ctx, neededKeys)
+		if err != nil {
+			return false, fmt.Errorf("get payment config settings: %w", err)
+		}
+	}
+	paymentUpdates, err := buildPaymentConfigUpdatesFromStored(req, stored)
+	if err != nil {
+		return false, err
+	}
+	merged := mergeUpdates(paymentUpdates)
+	if len(merged) == 0 {
+		return false, nil
+	}
+	if err := s.settingRepo.SetMultiple(ctx, merged); err != nil {
+		return false, err
+	}
+	return len(paymentUpdates) > 0, nil
+}
+
+// UpdatePaymentConfigWithExtraSettings atomically validates and commits payment settings
+// together with extraSettings, then triggers the cache invalidation callback on success.
+func (s *PaymentConfigService) UpdatePaymentConfigWithExtraSettings(
+	ctx context.Context,
+	req UpdatePaymentConfigRequest,
+	extraSettings map[string]string,
+) error {
+	paymentUpdated, err := s.PersistPaymentConfigWithExtraSettings(ctx, req, extraSettings)
+	if err != nil {
+		return err
+	}
+	if paymentUpdated {
+		s.NotifyUpdated()
+	}
+	return nil
+}
+
+// UpdatePaymentConfig updates the payment configuration settings atomically.
+// Paired settings (QuickAmounts + CustomAmountEnabled, RechargeBonusTiers + RechargeBonusMode)
+// are serialized both in-process via updateMu and across instances via TransactionalSettingWriter
+// (PostgreSQL pg_advisory_xact_lock inside a single DB transaction).
+func (s *PaymentConfigService) UpdatePaymentConfig(ctx context.Context, req UpdatePaymentConfigRequest) error {
+	return s.UpdatePaymentConfigWithExtraSettings(ctx, req, nil)
+}
+
+func paymentConfigCrossValidationKeys(req UpdatePaymentConfigRequest) []string {
+	keys := make([]string, 0, 4)
+	if (req.QuickAmounts == nil) != (req.CustomAmountEnabled == nil) {
+		keys = append(keys, SettingQuickAmounts, SettingCustomAmountEnabled)
+	}
+	if (req.RechargeBonusTiers == nil) != (req.RechargeBonusMode == nil) {
+		keys = append(keys, SettingRechargeBonusTiers, SettingRechargeBonusMode)
+	}
+	return keys
+}
+
+// buildPaymentConfigUpdatesFromStored validates req against stored peer values and builds
+// the key/value map to persist.
 // NOTE: This function exceeds 30 lines because each field requires an independent
 // nil-check before serialisation — this is inherent to patch-style update patterns
 // and cannot be meaningfully decomposed without introducing unnecessary abstraction.
-func (s *PaymentConfigService) UpdatePaymentConfig(ctx context.Context, req UpdatePaymentConfigRequest) error {
+func buildPaymentConfigUpdatesFromStored(req UpdatePaymentConfigRequest, stored map[string]string) (map[string]string, error) {
 	if req.BalanceRechargeMultiplier != nil {
 		v := *req.BalanceRechargeMultiplier
 		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
-			return infraerrors.BadRequest("INVALID_BALANCE_RECHARGE_MULTIPLIER", "balance recharge multiplier must be greater than 0")
+			return nil, infraerrors.BadRequest("INVALID_BALANCE_RECHARGE_MULTIPLIER", "balance recharge multiplier must be greater than 0")
 		}
 		if balanceRechargeMultiplierHasExcessPrecision(v) {
-			return infraerrors.BadRequest("INVALID_BALANCE_RECHARGE_MULTIPLIER", "balance recharge multiplier allows at most 6 decimal places")
+			return nil, infraerrors.BadRequest("INVALID_BALANCE_RECHARGE_MULTIPLIER", "balance recharge multiplier allows at most 6 decimal places")
 		}
 	}
 	if req.RechargeFeeRate != nil {
 		v := *req.RechargeFeeRate
 		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
-			return infraerrors.BadRequest("INVALID_RECHARGE_FEE_RATE", "recharge fee rate must be between 0 and 100")
+			return nil, infraerrors.BadRequest("INVALID_RECHARGE_FEE_RATE", "recharge fee rate must be between 0 and 100")
 		}
 		// Enforce max 2 decimal places
 		if math.Round(v*100) != v*100 {
-			return infraerrors.BadRequest("INVALID_RECHARGE_FEE_RATE", "recharge fee rate allows at most 2 decimal places")
+			return nil, infraerrors.BadRequest("INVALID_RECHARGE_FEE_RATE", "recharge fee rate allows at most 2 decimal places")
 		}
 	}
-	rechargeBonusTiersValue, rechargeBonusModeValue, err := s.resolveRechargeBonusUpdate(ctx, req)
+	quickAmountsValue, err := resolveQuickAmountsUpdateFromStored(req, stored)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	rechargeBonusTiersValue, rechargeBonusModeValue, err := resolveRechargeBonusUpdateFromStored(req, stored)
+	if err != nil {
+		return nil, err
 	}
 	if req.RechargeBonusNotice != nil {
 		if err := validateRechargeBonusNotice(*req.RechargeBonusNotice); err != nil {
-			return infraerrors.BadRequest("INVALID_RECHARGE_BONUS_NOTICE", err.Error())
+			return nil, infraerrors.BadRequest("INVALID_RECHARGE_BONUS_NOTICE", err.Error())
 		}
 	}
 	m := make(map[string]string)
@@ -382,6 +533,12 @@ func (s *PaymentConfigService) UpdatePaymentConfig(ctx context.Context, req Upda
 	}
 	if req.MaxAmount != nil {
 		m[SettingMaxRechargeAmount] = formatPositiveFloat(req.MaxAmount)
+	}
+	if req.QuickAmounts != nil {
+		m[SettingQuickAmounts] = quickAmountsValue
+	}
+	if req.CustomAmountEnabled != nil {
+		m[SettingCustomAmountEnabled] = formatBoolOrEmpty(req.CustomAmountEnabled)
 	}
 	if req.DailyLimit != nil {
 		m[SettingDailyRechargeLimit] = formatPositiveFloat(req.DailyLimit)
@@ -464,16 +621,7 @@ func (s *PaymentConfigService) UpdatePaymentConfig(ctx context.Context, req Upda
 	if req.VisibleMethodWxpayEnabled != nil {
 		m[SettingPaymentVisibleMethodWxpayEnabled] = formatBoolOrEmpty(req.VisibleMethodWxpayEnabled)
 	}
-	if len(m) == 0 {
-		return nil
-	}
-	if err := s.settingRepo.SetMultiple(ctx, m); err != nil {
-		return err
-	}
-	if s.onUpdate != nil {
-		s.onUpdate()
-	}
-	return nil
+	return m, nil
 }
 
 const balanceRechargeMultiplierMaxDecimals = 6

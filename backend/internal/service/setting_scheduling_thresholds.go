@@ -16,7 +16,7 @@ import (
 
 const SettingKeyAccountSchedulingThresholds = "account_scheduling_thresholds"
 
-var AllowedSchedulingThresholdPlatforms = []string{PlatformOpenAI, PlatformAnthropic, PlatformGrok}
+var AllowedSchedulingThresholdPlatforms = []string{PlatformOpenAI, PlatformAnthropic, PlatformGrok, PlatformOpenCodeGo}
 
 type cachedAccountSchedulingThresholds struct {
 	owner      *SettingService

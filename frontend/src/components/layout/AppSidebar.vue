@@ -8,26 +8,14 @@
   >
     <!-- Logo/Brand -->
     <div class="sidebar-header" :class="{ 'sidebar-header-collapsed': sidebarCollapsed }">
-      <router-link
-        to="/home"
-        class="flex min-w-0 items-center gap-3 transition-opacity hover:opacity-90"
-        :class="sidebarCollapsed ? 'flex-none justify-center' : 'flex-1'"
-        data-testid="sidebar-logo-link"
-        :title="siteName"
-      >
-        <!-- Custom Logo or Default Logo -->
-        <div class="sidebar-logo flex h-9 w-9 items-center justify-center overflow-hidden rounded-xl shadow-glow">
-          <img v-if="settingsLoaded" :src="siteLogo || '/logo.png'" alt="Logo" class="h-full w-full object-contain" />
-        </div>
-        <span
-          class="sidebar-brand-title truncate text-lg font-bold text-gray-900 dark:text-white"
-          :class="{ 'sidebar-label-collapsed': sidebarCollapsed }"
-          :aria-hidden="sidebarCollapsed ? 'true' : 'false'"
-        >
+      <!-- Custom Logo or Default Logo -->
+      <div class="sidebar-logo flex h-9 w-9 items-center justify-center overflow-hidden rounded-xl shadow-glow">
+        <img v-if="settingsLoaded" :src="siteLogo || '/logo.png'" alt="Logo" class="h-full w-full object-contain" />
+      </div>
+      <div class="sidebar-brand" :class="{ 'sidebar-brand-collapsed': sidebarCollapsed }" :aria-hidden="sidebarCollapsed ? 'true' : 'false'">
+        <span class="sidebar-brand-title text-lg font-bold text-gray-900 dark:text-white">
           {{ siteName }}
         </span>
-      </router-link>
-      <div class="sidebar-brand" :class="{ 'sidebar-brand-collapsed': sidebarCollapsed }" :aria-hidden="sidebarCollapsed ? 'true' : 'false'">
         <!-- Version Badge -->
         <VersionBadge :version="siteVersion" />
       </div>
@@ -201,6 +189,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useAdminSettingsStore, useAppStore, useAuthStore, useOnboardingStore } from '@/stores'
 import VersionBadge from '@/components/common/VersionBadge.vue'
+import Icon from '@/components/icons/Icon.vue'
 import { canAccessAdminPath, hasScopedAdminAccess, isPlatformOwnerRole, normalizeAdminViewerRole } from '@/utils/adminAccess'
 import { sanitizeSvg } from '@/utils/sanitize'
 import { sanitizeSiteLogo } from '@/utils/sanitizeSiteLogo'
@@ -492,6 +481,10 @@ const TicketIcon = {
     )
 }
 
+const MCPIcon = {
+  render: () => h(Icon, { name: 'mcp' })
+}
+
 const CogIcon = {
   render: () =>
     h(
@@ -682,6 +675,7 @@ const purchaseNavLabel = () => {
 const flagModelSquare = makeSidebarFlag(FeatureFlags.modelSquare)
 const flagAffiliate = makeSidebarFlag(FeatureFlags.affiliate)
 const flagRiskControl = makeSidebarFlag(FeatureFlags.riskControl)
+const flagMCP = makeSidebarFlag(FeatureFlags.mcp)
 const flagOpsMonitoring = () => adminSettingsStore.opsMonitoringEnabled
 const flagAdminChannelMonitor = () => adminSettingsStore.channelMonitorEnabled
 const flagAdminPayment = () => adminSettingsStore.paymentEnabled
@@ -706,6 +700,7 @@ function buildSelfNavItems(withDashboard: boolean): NavItem[] {
     { path: '/redeem', label: t('nav.redeem'), icon: GiftIcon, hideInSimpleMode: true },
     { path: '/affiliate', label: t('nav.affiliate'), icon: UsersIcon, hideInSimpleMode: true, featureFlag: flagAffiliate },
     { path: '/profile', label: t('nav.profile'), icon: UserIcon },
+    { path: '/settings/mcp', label: t('mcp.title'), icon: MCPIcon, featureFlag: flagMCP },
     ...customMenuItemsForUser.value.map((item): NavItem => ({
       path: resolveCustomMenuPath(item),
       label: item.label,
@@ -827,6 +822,9 @@ const adminNavItems = computed((): NavItem[] => {
   if (authStore.isSimpleMode) {
     const filtered = visible.filter(item => !item.hideInSimpleMode)
     filtered.push({ path: '/keys', label: t('nav.apiKeys'), icon: KeyIcon })
+    if (flagMCP()) {
+      filtered.push({ path: '/settings/mcp', label: t('mcp.title'), icon: MCPIcon })
+    }
     if (settingsItem) {
       filtered.push(settingsItem)
     }

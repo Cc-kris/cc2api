@@ -1085,7 +1085,7 @@ func TestUsageLogRepositoryGetUserBreakdownStats_SortByAllowlistAndTokenFields(t
 				"total_tokens", "cost", "actual_cost", "account_cost",
 			}).AddRow(int64(7), "alice@example.com", int64(12), int64(100), int64(200), int64(50), int64(350), 2.5, 2.0, 1.8)
 
-			mock.ExpectQuery("(?s)COALESCE\\(SUM\\(ul\\.cache_creation_tokens \\+ ul\\.cache_read_tokens\\), 0\\) as cache_tokens.*" + tc.wantOrderBy + " LIMIT 25").
+			mock.ExpectQuery("(?s)COALESCE\\(SUM\\(ul\\.cache_creation_tokens::bigint \\+ ul\\.cache_read_tokens\\), 0\\) as cache_tokens.*" + tc.wantOrderBy + " LIMIT 25").
 				WithArgs(start, end).
 				WillReturnRows(rows)
 

@@ -151,7 +151,7 @@ func (f *Fixture) process(ctx context.Context, cmd redis.Cmder) error {
 		}
 		reply.SetVal(value)
 		return nil
-	case "get", "set", "zcard", "del", "hset", "hmget", "expire":
+	case "get", "set", "zcard", "del", "hset", "hmget", "hgetall", "expire":
 	default:
 		return f.reject(fmt.Errorf("unsupported client command %q", cmd.Name()))
 	}
@@ -184,6 +184,11 @@ func (f *Fixture) process(ctx context.Context, cmd redis.Cmder) error {
 		}
 	case *redis.SliceCmd:
 		if values, ok := value.([]any); ok {
+			reply.SetVal(values)
+			return nil
+		}
+	case *redis.MapStringStringCmd:
+		if values, ok := value.(map[string]string); ok {
 			reply.SetVal(values)
 			return nil
 		}
@@ -365,7 +370,7 @@ func (f *Fixture) command(name string, args []string) (any, error) {
 	db, key := f.data, args[0]
 	args = args[1:]
 	switch name {
-	case "get", "zcard", "hvals", "pttl":
+	case "get", "zcard", "hvals", "hgetall", "pttl":
 		if len(args) != 0 {
 			break
 		}
@@ -386,6 +391,16 @@ func (f *Fixture) command(name string, args []string) (any, error) {
 				values[i] = db.HGet(key, field)
 			}
 			return values, emptyKeyOK(err)
+		case "hgetall":
+			fields, err := db.HKeys(key)
+			if err := emptyKeyOK(err); err != nil {
+				return nil, err
+			}
+			values := make(map[string]string, len(fields))
+			for _, field := range fields {
+				values[field] = db.HGet(key, field)
+			}
+			return values, nil
 		case "pttl":
 			if !db.Exists(key) {
 				return int64(-2), nil

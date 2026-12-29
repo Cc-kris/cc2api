@@ -284,7 +284,8 @@ const requestTypeOptions = ref<SelectOption[]>([
   { value: 'ws_v2', label: t('usage.ws') },
   { value: 'stream', label: t('usage.stream') },
   { value: 'sync', label: t('usage.sync') },
-  { value: 'cyber_blocked', label: t('usage.cyberBlocked') }
+  { value: 'cyber_blocked', label: t('usage.cyberBlocked') },
+  { value: 'live', label: t('usage.live') }
 ])
 
 const compactionOptions = ref<SelectOption[]>([

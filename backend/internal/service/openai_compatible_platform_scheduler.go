@@ -114,7 +114,7 @@ func grokQuotaSnapshotStaleForPause(snapshot *xai.QuotaSnapshot, now time.Time) 
 	return now.Sub(updatedAt) >= 2*time.Hour
 }
 
-func (s *OpenAIGatewayService) selectCompatiblePlatformAccount(
+func (s *OpenAIGatewayService) listEligibleCompatiblePlatformCandidates(
 	ctx context.Context,
 	groupID *int64,
 	sessionHash string,
@@ -122,8 +122,7 @@ func (s *OpenAIGatewayService) selectCompatiblePlatformAccount(
 	excludedIDs map[int64]struct{},
 	requiredCapability OpenAIEndpointCapability,
 	platform string,
-) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
-	decision := OpenAIAccountScheduleDecision{Layer: openAIAccountScheduleLayerLoadBalance}
+) ([]*Account, int64, error) {
 	_, pinned := compositePlatformForGroup(ctx, groupID)
 	var accounts []Account
 	var err error
@@ -137,7 +136,7 @@ func (s *OpenAIGatewayService) selectCompatiblePlatformAccount(
 		accounts, err = s.accountRepo.ListSchedulableUngroupedByPlatform(ctx, platform)
 	}
 	if err != nil {
-		return nil, decision, err
+		return nil, 0, err
 	}
 
 	var freeQuotaBlocked map[int64]struct{}
@@ -173,9 +172,8 @@ func (s *OpenAIGatewayService) selectCompatiblePlatformAccount(
 		}
 		candidates = append(candidates, account)
 	}
-	decision.CandidateCount = len(candidates)
 	if len(candidates) == 0 {
-		return nil, decision, ErrNoAvailableAccounts
+		return nil, 0, ErrNoAvailableAccounts
 	}
 	var stickyAccountID int64
 	if platform == PlatformGrok && sessionHash != "" {
@@ -197,6 +195,26 @@ func (s *OpenAIGatewayService) selectCompatiblePlatformAccount(
 		}
 		return candidates[i].LastUsedAt.Before(*candidates[j].LastUsedAt)
 	})
+	return candidates, stickyAccountID, nil
+}
+
+func (s *OpenAIGatewayService) selectCompatiblePlatformAccount(
+	ctx context.Context,
+	groupID *int64,
+	sessionHash string,
+	requestedModel string,
+	excludedIDs map[int64]struct{},
+	requiredCapability OpenAIEndpointCapability,
+	platform string,
+) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	decision := OpenAIAccountScheduleDecision{Layer: openAIAccountScheduleLayerLoadBalance}
+	candidates, stickyAccountID, err := s.listEligibleCompatiblePlatformCandidates(
+		ctx, groupID, sessionHash, requestedModel, excludedIDs, requiredCapability, platform,
+	)
+	if err != nil {
+		return nil, decision, err
+	}
+	decision.CandidateCount = len(candidates)
 
 	for _, account := range candidates {
 		acquired, acquireErr := s.tryAcquireAccountSlot(ctx, account.ID, account.Concurrency)

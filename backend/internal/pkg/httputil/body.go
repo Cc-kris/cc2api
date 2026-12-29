@@ -13,9 +13,25 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
+
+// DefaultRequestBodyReadIdleTimeout bounds how long a request body read may wait
+// without receiving any bytes before failing with a read timeout (408).
+const DefaultRequestBodyReadIdleTimeout = 30 * time.Second
+
+// ErrRequestBodyReadIdleTimeout is returned when no bytes arrive from the client
+// body within the idle timeout window.
+var ErrRequestBodyReadIdleTimeout error = &requestBodyReadIdleTimeoutError{}
+
+type requestBodyReadIdleTimeoutError struct{}
+
+func (*requestBodyReadIdleTimeoutError) Error() string   { return "request body read idle timeout" }
+func (*requestBodyReadIdleTimeoutError) Timeout() bool   { return true }
+func (*requestBodyReadIdleTimeoutError) Temporary() bool { return true }
+func (*requestBodyReadIdleTimeoutError) Unwrap() error   { return os.ErrDeadlineExceeded }
 
 const (
 	requestBodyReadInitCap    = 512
@@ -90,6 +106,22 @@ func RequestBodyReadErrorInfo(err error) (*RequestBodyReadError, bool) {
 // on content length, transparently decoding any Content-Encoding the upstream
 // client used to compress the body (zstd, gzip, deflate).
 func ReadRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
+	return ReadRequestBodyWithIdleTimeout(req, 0)
+}
+
+// ReadRequestBodyWithIdleTimeout reads a bounded request body like
+// ReadRequestBodyWithPrealloc while enforcing a refreshable per-read idle timeout
+// whenever idleTimeout > 0. Receiving any bytes refreshes the timer; stalling past
+// idleTimeout aborts the body read and returns an error classified as
+// RequestBodyReadTimeout (408).
+func ReadRequestBodyWithIdleTimeout(req *http.Request, idleTimeout time.Duration) ([]byte, error) {
+	return ReadRequestBodyWithIdleTimeoutAndWriter(req, nil, idleTimeout)
+}
+
+// ReadRequestBodyWithIdleTimeoutAndWriter works like ReadRequestBodyWithIdleTimeout
+// and also refreshes the underlying HTTP connection read deadline via
+// http.ResponseController whenever w supports SetReadDeadline.
+func ReadRequestBodyWithIdleTimeoutAndWriter(req *http.Request, w http.ResponseWriter, idleTimeout time.Duration) ([]byte, error) {
 	if req == nil || req.Body == nil {
 		return nil, nil
 	}
@@ -106,7 +138,16 @@ func ReadRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
 		}
 	}
 
-	raw, bytesRead, err := readRequestBodyChunks(req.Body, capHint, req.ContentLength)
+	var (
+		raw       []byte
+		bytesRead int64
+		err       error
+	)
+	if idleTimeout > 0 {
+		raw, bytesRead, err = readRequestBodyChunksWithIdleTimeout(req.Context(), req.Body, w, capHint, idleTimeout)
+	} else {
+		raw, bytesRead, err = readRequestBodyChunks(req.Body, capHint, req.ContentLength)
+	}
 	if err != nil {
 		return nil, &RequestBodyReadError{
 			Kind:          classifyRequestBodyReadError(err),
@@ -137,6 +178,193 @@ func ReadRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
 	req.ContentLength = int64(len(decoded))
 
 	return decoded, nil
+}
+
+type idleBodyReadChunk struct {
+	data []byte
+	err  error
+}
+
+func isRequestBodyReadTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrRequestBodyReadIdleTimeout) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func readRequestBodyChunksWithIdleTimeout(ctx context.Context, body io.ReadCloser, w http.ResponseWriter, capHint int, idleTimeout time.Duration) (out []byte, total int64, retErr error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+	}
+	if w != nil {
+		rc := http.NewResponseController(w)
+		if err := rc.SetReadDeadline(time.Now().Add(idleTimeout)); err == nil {
+			return readRequestBodyChunksWithSocketIdleDeadline(body, rc, capHint, idleTimeout)
+		}
+	}
+	return readRequestBodyChunksWithTimerIdleTimeout(ctx, body, capHint, idleTimeout)
+}
+
+// readRequestBodyChunksWithSocketIdleDeadline enforces a refreshable per-read
+// idle timeout synchronously using the underlying HTTP connection read deadline.
+// Avoiding a background reader goroutine prevents goroutine leaks and eliminates
+// select races between deadline expiry and request context cancellation.
+func readRequestBodyChunksWithSocketIdleDeadline(body io.ReadCloser, rc *http.ResponseController, capHint int, idleTimeout time.Duration) (out []byte, total int64, retErr error) {
+	const (
+		chunkReadSize            = 32 * 1024
+		maxConsecutiveEmptyReads = 100
+	)
+	defer func() {
+		// Clear the socket read deadline on normal completion so keep-alive
+		// connections remain clean for subsequent requests.
+		if retErr == nil {
+			_ = rc.SetReadDeadline(time.Time{})
+		}
+	}()
+
+	out = make([]byte, 0, capHint)
+	buf := make([]byte, chunkReadSize)
+	emptyReads := 0
+	for {
+		_ = rc.SetReadDeadline(time.Now().Add(idleTimeout))
+		n, err := body.Read(buf)
+		if n > 0 {
+			emptyReads = 0
+			out = append(out, buf[:n]...)
+			total += int64(n)
+		} else if err == nil {
+			emptyReads++
+			if emptyReads >= maxConsecutiveEmptyReads {
+				return nil, total, io.ErrNoProgress
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return out, total, nil
+			}
+			if isRequestBodyReadTimeoutError(err) {
+				return nil, total, ErrRequestBodyReadIdleTimeout
+			}
+			return nil, total, err
+		}
+	}
+}
+
+func readRequestBodyChunksWithTimerIdleTimeout(ctx context.Context, body io.ReadCloser, capHint int, idleTimeout time.Duration) (out []byte, total int64, retErr error) {
+	const (
+		chunkReadSize            = 32 * 1024
+		maxConsecutiveEmptyReads = 100
+	)
+	ch := make(chan idleBodyReadChunk, 1)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(ch)
+		emptyReads := 0
+		for {
+			buf := make([]byte, chunkReadSize)
+			n, err := body.Read(buf)
+			if n > 0 {
+				emptyReads = 0
+			} else if err == nil {
+				emptyReads++
+				if emptyReads >= maxConsecutiveEmptyReads {
+					err = io.ErrNoProgress
+				}
+			}
+			if n > 0 || err != nil {
+				var payload []byte
+				if n > 0 {
+					payload = buf[:n]
+				}
+				select {
+				case ch <- idleBodyReadChunk{data: payload, err: err}:
+				case <-done:
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+			select {
+			case <-done:
+				return
+			default:
+			}
+		}
+	}()
+
+	idleDeadline := time.Now().Add(idleTimeout)
+	timer := time.NewTimer(idleTimeout)
+	defer func() {
+		close(done)
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+
+	abortRead := func() {
+		go func() { _ = body.Close() }()
+	}
+
+	out = make([]byte, 0, capHint)
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
+	for {
+		select {
+		case <-timer.C:
+			abortRead()
+			return nil, total, ErrRequestBodyReadIdleTimeout
+		case <-ctxDone:
+			abortRead()
+			select {
+			case <-timer.C:
+				return nil, total, ErrRequestBodyReadIdleTimeout
+			default:
+			}
+			if !time.Now().Before(idleDeadline) {
+				return nil, total, ErrRequestBodyReadIdleTimeout
+			}
+			return nil, total, ctx.Err()
+		case chunk, ok := <-ch:
+			if !ok {
+				return out, total, nil
+			}
+			if len(chunk.data) > 0 {
+				out = append(out, chunk.data...)
+				total += int64(len(chunk.data))
+				idleDeadline = time.Now().Add(idleTimeout)
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(idleTimeout)
+			}
+			if chunk.err != nil {
+				if errors.Is(chunk.err, io.EOF) {
+					return out, total, nil
+				}
+				if isRequestBodyReadTimeoutError(chunk.err) {
+					return nil, total, ErrRequestBodyReadIdleTimeout
+				}
+				return nil, total, chunk.err
+			}
+		}
+	}
 }
 
 // readRequestBodyChunks reads into independently sized chunks and assembles

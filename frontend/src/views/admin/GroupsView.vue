@@ -1093,6 +1093,54 @@
           </p>
         </div>
 
+        <!-- Grok Voice 音频计费配置 -->
+        <div v-if="createForm.platform === 'grok'" class="border-t pt-4">
+          <label class="block mb-2 font-medium text-gray-700 dark:text-gray-300">
+            {{ t("admin.groups.audioPricing.title") }}
+          </label>
+          <p class="text-xs text-gray-500 dark:text-gray-400 mb-3">
+            {{ t("admin.groups.audioPricing.description") }}
+          </p>
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div>
+              <label class="input-label">{{ t("admin.groups.audioPricing.realtimeLabel") }}</label>
+              <input
+                v-model="createAudioPricing.audio_realtime_price_per_min"
+                type="text"
+                inputmode="decimal"
+                data-testid="create-audio-realtime-price"
+                class="input"
+                placeholder="0.05"
+              />
+            </div>
+            <div>
+              <label class="input-label">{{ t("admin.groups.audioPricing.ttsLabel") }}</label>
+              <input
+                v-model="createAudioPricing.audio_tts_price_per_million_chars"
+                type="text"
+                inputmode="decimal"
+                data-testid="create-audio-tts-price"
+                class="input"
+                placeholder="15"
+              />
+            </div>
+            <div>
+              <label class="input-label">{{ t("admin.groups.audioPricing.sttLabel") }}</label>
+              <input
+                v-model="createAudioPricing.audio_stt_price_per_hour"
+                type="text"
+                inputmode="decimal"
+                data-testid="create-audio-stt-price"
+                class="input"
+                placeholder="0.10"
+              />
+            </div>
+          </div>
+          <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+            {{ t("admin.groups.audioPricing.hint") }}
+          </p>
+        </div>
+
         <!-- 支持的模型系列（仅 antigravity 平台） -->
         <div v-if="createForm.platform === 'antigravity'" class="border-t pt-4">
           <div class="mb-1.5 flex items-center gap-1">
@@ -1533,6 +1581,48 @@
           class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4 space-y-4"
         >
           <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
+            {{ t("admin.groups.openaiLive.title") }}
+          </h4>
+          <div class="flex items-center justify-between">
+            <div>
+              <label class="text-sm text-gray-600 dark:text-gray-400">{{
+                t("admin.groups.openaiLive.allow")
+              }}</label>
+              <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                {{
+                  createForm.allow_live
+                    ? t("admin.groups.openaiLive.enabled")
+                    : t("admin.groups.openaiLive.disabled")
+                }}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              :aria-checked="createForm.allow_live"
+              :disabled="liveCapabilityChecking"
+              data-testid="create-allow-live-toggle"
+              @click="handleToggleAllowLive('create')"
+              class="relative inline-flex h-6 w-12 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none disabled:opacity-60"
+              :class="
+                createForm.allow_live
+                  ? 'bg-primary-500'
+                  : 'bg-gray-300 dark:bg-dark-600'
+              "
+            >
+              <span
+                class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
+                :class="
+                  createForm.allow_live ? 'translate-x-6' : 'translate-x-1'
+                "
+              />
+            </button>
+          </div>
+          <p class="text-xs text-gray-500 dark:text-gray-400 -mt-2">
+            {{ t("admin.groups.openaiLive.hint") }}
+          </p>
+
+          <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 pt-2 mb-3 border-t border-gray-200 dark:border-dark-400">
             {{ t("admin.groups.openaiFast.title") }}
           </h4>
 
@@ -2666,6 +2756,54 @@
           </p>
         </div>
 
+        <!-- Grok Voice 音频计费配置 -->
+        <div v-if="editForm.platform === 'grok'" class="border-t pt-4">
+          <label class="block mb-2 font-medium text-gray-700 dark:text-gray-300">
+            {{ t("admin.groups.audioPricing.title") }}
+          </label>
+          <p class="text-xs text-gray-500 dark:text-gray-400 mb-3">
+            {{ t("admin.groups.audioPricing.description") }}
+          </p>
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div>
+              <label class="input-label">{{ t("admin.groups.audioPricing.realtimeLabel") }}</label>
+              <input
+                v-model="editAudioPricing.audio_realtime_price_per_min"
+                type="text"
+                inputmode="decimal"
+                data-testid="edit-audio-realtime-price"
+                class="input"
+                placeholder="0.05"
+              />
+            </div>
+            <div>
+              <label class="input-label">{{ t("admin.groups.audioPricing.ttsLabel") }}</label>
+              <input
+                v-model="editAudioPricing.audio_tts_price_per_million_chars"
+                type="text"
+                inputmode="decimal"
+                data-testid="edit-audio-tts-price"
+                class="input"
+                placeholder="15"
+              />
+            </div>
+            <div>
+              <label class="input-label">{{ t("admin.groups.audioPricing.sttLabel") }}</label>
+              <input
+                v-model="editAudioPricing.audio_stt_price_per_hour"
+                type="text"
+                inputmode="decimal"
+                data-testid="edit-audio-stt-price"
+                class="input"
+                placeholder="0.10"
+              />
+            </div>
+          </div>
+          <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+            {{ t("admin.groups.audioPricing.hint") }}
+          </p>
+        </div>
+
         <!-- 支持的模型系列（仅 antigravity 平台） -->
         <div v-if="editForm.platform === 'antigravity'" class="border-t pt-4">
           <div class="mb-1.5 flex items-center gap-1">
@@ -3102,6 +3240,48 @@
           class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4 space-y-4"
         >
           <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
+            {{ t("admin.groups.openaiLive.title") }}
+          </h4>
+          <div class="flex items-center justify-between">
+            <div>
+              <label class="text-sm text-gray-600 dark:text-gray-400">{{
+                t("admin.groups.openaiLive.allow")
+              }}</label>
+              <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                {{
+                  editForm.allow_live
+                    ? t("admin.groups.openaiLive.enabled")
+                    : t("admin.groups.openaiLive.disabled")
+                }}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              :aria-checked="editForm.allow_live"
+              :disabled="liveCapabilityChecking"
+              data-testid="edit-allow-live-toggle"
+              @click="handleToggleAllowLive('edit')"
+              class="relative inline-flex h-6 w-12 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none disabled:opacity-60"
+              :class="
+                editForm.allow_live
+                  ? 'bg-primary-500'
+                  : 'bg-gray-300 dark:bg-dark-600'
+              "
+            >
+              <span
+                class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
+                :class="
+                  editForm.allow_live ? 'translate-x-6' : 'translate-x-1'
+                "
+              />
+            </button>
+          </div>
+          <p class="text-xs text-gray-500 dark:text-gray-400 -mt-2">
+            {{ t("admin.groups.openaiLive.hint") }}
+          </p>
+
+          <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 pt-2 mb-3 border-t border-gray-200 dark:border-dark-400">
             {{ t("admin.groups.openaiFast.title") }}
           </h4>
 
@@ -3564,6 +3744,18 @@
       :danger="true"
       @confirm="confirmDelete"
       @cancel="showDeleteDialog = false"
+    />
+
+    <!-- Live Capability Confirmation Dialog -->
+    <ConfirmDialog
+      :show="liveCapabilityDialog.show"
+      :title="t('admin.groups.openaiLive.warningTitle')"
+      :message="liveCapabilityDialog.message"
+      :confirm-text="t('admin.groups.openaiLive.confirmEnable')"
+      :cancel-text="t('common.cancel')"
+      :danger="false"
+      @confirm="confirmEnableLive"
+      @cancel="cancelEnableLive"
     />
 
     <CompositeRoutesEditor
@@ -4159,10 +4351,203 @@ const createForm = reactive({
   // OpenAI Fast 分组开关（仅 openai 平台）
   force_openai_fast: false,
   free_openai_fast: false,
+  // OpenAI Live 分组开关（仅 openai 平台）
+  allow_live: false,
   // OpenAI reasoning effort policy（仅 openai 平台，V07-T22）
   max_reasoning_effort: "",
   max_reasoning_effort_over_limit: "downgrade" as "downgrade" | "deny",
 });
+
+type AudioPricingDraft = {
+  audio_realtime_price_per_min: string;
+  audio_tts_price_per_million_chars: string;
+  audio_stt_price_per_hour: string;
+};
+
+const createEmptyAudioPricingDraft = (): AudioPricingDraft => ({
+  audio_realtime_price_per_min: "",
+  audio_tts_price_per_million_chars: "",
+  audio_stt_price_per_hour: "",
+});
+
+const formatDecimalPlain = (value: number): string => {
+  if (!Number.isFinite(value)) return "";
+  const str = String(value);
+  if (!/[eE]/.test(str)) return str;
+  const [mantissa, expStr] = str.split(/[eE]/);
+  const exp = Number(expStr);
+  const negative = mantissa.startsWith("-");
+  const unsigned = negative ? mantissa.slice(1) : mantissa;
+  const [intPart, fracPart = ""] = unsigned.split(".");
+  const digits = intPart + fracPart;
+  const decimalPos = intPart.length + exp;
+  if (decimalPos <= 0) {
+    return `${negative ? "-" : ""}0.${"0".repeat(-decimalPos)}${digits}`;
+  }
+  if (decimalPos >= digits.length) {
+    return `${negative ? "-" : ""}${digits}${"0".repeat(decimalPos - digits.length)}`;
+  }
+  return `${negative ? "-" : ""}${digits.slice(0, decimalPos)}.${digits.slice(decimalPos)}`;
+};
+
+const formatOptionalAudioPrice = (value: number | null | undefined): string =>
+  value === null || value === undefined ? "" : formatDecimalPlain(value);
+
+const AUDIO_PRICE_DECIMAL_RE = /^(?:\d{1,12}(?:\.\d{1,8})?|\.\d{1,8})$/;
+
+const parseOptionalAudioPrice = (
+  raw: string,
+): { ok: true; value: number | null } | { ok: false } => {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (!AUDIO_PRICE_DECIMAL_RE.test(trimmed)) return { ok: false };
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) return { ok: false };
+  return { ok: true, value: parsed };
+};
+
+const parseAudioPricingDraft = (draft: AudioPricingDraft) => {
+  const rt = parseOptionalAudioPrice(draft.audio_realtime_price_per_min);
+  const tts = parseOptionalAudioPrice(draft.audio_tts_price_per_million_chars);
+  const stt = parseOptionalAudioPrice(draft.audio_stt_price_per_hour);
+  if (!rt.ok || !tts.ok || !stt.ok) return null;
+  return {
+    audio_realtime_price_per_min: rt.value,
+    audio_tts_price_per_million_chars: tts.value,
+    audio_stt_price_per_hour: stt.value,
+  };
+};
+
+const createAudioPricing = reactive<AudioPricingDraft>(createEmptyAudioPricingDraft());
+const editAudioPricing = reactive<AudioPricingDraft>(createEmptyAudioPricingDraft());
+
+const liveCapabilityChecking = ref(false);
+let liveCapabilitySessionSeq = 0;
+let liveCapabilityPending: {
+  seq: number;
+  target: "create" | "edit";
+  groupId: number | null;
+} | null = null;
+const liveCapabilityDialog = reactive({
+  show: false,
+  target: null as "create" | "edit" | null,
+  groupId: null as number | null,
+  seq: 0,
+  message: "",
+});
+
+const resetLiveCapabilityDialog = () => {
+  liveCapabilitySessionSeq += 1;
+  liveCapabilityPending = null;
+  liveCapabilityChecking.value = false;
+  liveCapabilityDialog.show = false;
+  liveCapabilityDialog.target = null;
+  liveCapabilityDialog.groupId = null;
+  liveCapabilityDialog.seq = 0;
+  liveCapabilityDialog.message = "";
+};
+
+const invalidateLiveCapability = (target?: "create" | "edit") => {
+  if (
+    !target ||
+    liveCapabilityPending?.target === target ||
+    liveCapabilityDialog.target === target
+  ) {
+    resetLiveCapabilityDialog();
+  }
+};
+
+const isLiveCapabilitySessionActive = (
+  seq: number,
+  target: "create" | "edit",
+  groupId: number | null,
+): boolean => {
+  if (!liveCapabilityPending || liveCapabilityPending.seq !== seq) return false;
+  if (liveCapabilityPending.target !== target || liveCapabilityPending.groupId !== groupId) return false;
+  if (target === "create") {
+    return showCreateModal.value && createForm.platform === "openai";
+  }
+  return (
+    showEditModal.value &&
+    editForm.platform === "openai" &&
+    (editingGroup.value?.id ?? null) === groupId
+  );
+};
+
+const handleToggleAllowLive = async (target: "create" | "edit") => {
+  const targetForm = target === "create" ? createForm : editForm;
+  if (targetForm.platform !== "openai") return;
+  if (targetForm.allow_live) {
+    invalidateLiveCapability(target);
+    targetForm.allow_live = false;
+    return;
+  }
+  if (liveCapabilityChecking.value) return;
+  const groupId = target === "edit" ? (editingGroup.value?.id ?? null) : null;
+  const seq = ++liveCapabilitySessionSeq;
+  liveCapabilityPending = { seq, target, groupId };
+  liveCapabilityChecking.value = true;
+  try {
+    const capability = await adminAPI.groups.getLiveCapability();
+    if (!isLiveCapabilitySessionActive(seq, target, groupId)) return;
+    liveCapabilityPending = null;
+    if (capability.supported) {
+      targetForm.allow_live = true;
+      return;
+    }
+    liveCapabilityDialog.target = target;
+    liveCapabilityDialog.groupId = groupId;
+    liveCapabilityDialog.seq = seq;
+    liveCapabilityDialog.message = capability.reason
+      ? t("admin.groups.openaiLive.unsupportedReason", { reason: capability.reason })
+      : t("admin.groups.openaiLive.unsupportedMessage");
+    liveCapabilityDialog.show = true;
+  } catch (error) {
+    if (!isLiveCapabilitySessionActive(seq, target, groupId)) return;
+    liveCapabilityPending = null;
+    const reason = extractApiErrorMessage(error, "");
+    liveCapabilityDialog.target = target;
+    liveCapabilityDialog.groupId = groupId;
+    liveCapabilityDialog.seq = seq;
+    liveCapabilityDialog.message = reason
+      ? t("admin.groups.openaiLive.checkFailedReason", { reason })
+      : t("admin.groups.openaiLive.checkFailedMessage");
+    liveCapabilityDialog.show = true;
+  } finally {
+    if (liveCapabilityPending === null || liveCapabilityPending.seq === seq) {
+      if (liveCapabilityPending?.seq === seq) {
+        liveCapabilityPending = null;
+      }
+      liveCapabilityChecking.value = false;
+    }
+  }
+};
+
+const confirmEnableLive = () => {
+  const { target, groupId, seq } = liveCapabilityDialog;
+  const validSession = seq === liveCapabilitySessionSeq;
+  if (
+    validSession &&
+    target === "create" &&
+    showCreateModal.value &&
+    createForm.platform === "openai"
+  ) {
+    createForm.allow_live = true;
+  } else if (
+    validSession &&
+    target === "edit" &&
+    showEditModal.value &&
+    editForm.platform === "openai" &&
+    (editingGroup.value?.id ?? null) === groupId
+  ) {
+    editForm.allow_live = true;
+  }
+  resetLiveCapabilityDialog();
+};
+
+const cancelEnableLive = () => {
+  resetLiveCapabilityDialog();
+};
 const createReasoningEffortRows = ref<ReasoningEffortMappingRow[]>([]);
 
 // 后端 CreateGroup 对这些平台强制开启生图（OR 语义），复选框只做只读展示。
@@ -4524,6 +4909,8 @@ const editForm = reactive({
   // OpenAI Fast 分组开关（仅 openai 平台）
   force_openai_fast: false,
   free_openai_fast: false,
+  // OpenAI Live 分组开关（仅 openai 平台）
+  allow_live: false,
   // OpenAI reasoning effort policy（仅 openai 平台，V07-T22）
   max_reasoning_effort: "",
   max_reasoning_effort_over_limit: "downgrade" as "downgrade" | "deny",
@@ -4753,6 +5140,7 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
 };
 
 const openCreateModal = () => {
+  invalidateLiveCapability("create");
   showCreateModal.value = true;
   createReasoningEffortRows.value = [];
   loadModelsListCandidates("create", 0, createForm.platform);
@@ -4792,6 +5180,9 @@ const closeCreateModal = () => {
   createForm.video_price_480p = null;
   createForm.video_price_720p = null;
   createForm.video_price_1080p = null;
+  Object.assign(createAudioPricing, createEmptyAudioPricingDraft());
+  createForm.allow_live = false;
+  invalidateLiveCapability("create");
   createForm.claude_code_only = false;
   createForm.fallback_group_id = null;
   createForm.fallback_group_id_on_invalid_request = null;
@@ -4870,6 +5261,12 @@ const handleCreateGroup = async () => {
   const videoModelPrices = validateVideoPrices ? createVideoModelPriceFields.value?.validate() : undefined;
   if (validateVideoPrices && videoModelPrices === undefined) return;
 
+  const audioPrices = createForm.platform === "grok" ? parseAudioPricingDraft(createAudioPricing) : undefined;
+  if (createForm.platform === "grok" && audioPrices === null) {
+    appStore.showError(t("admin.groups.audioPricing.invalid"));
+    return;
+  }
+
   if (createForm.platform === "openai" && Object.keys(validateReasoningEffortMappings(createReasoningEffortRows.value, "openai")).length > 0) {
     appStore.showError(t("admin.groups.form.reasoningEffortInvalid"));
     return;
@@ -4880,9 +5277,11 @@ const handleCreateGroup = async () => {
     // 构建请求数据，包含模型路由配置
     const requestData = {
       ...createForm,
+      allow_live: createForm.platform === "openai" ? createForm.allow_live : false,
       reasoning_effort_mappings: undefined as ReasoningEffortMapping[] | undefined,
       allow_image_generation: createAllowImageGeneration.value,
       ...(videoModelPrices && Object.keys(videoModelPrices).length && { video_model_prices: videoModelPrices }),
+      ...(audioPrices && audioPrices),
       ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
       ...(webSearchPrice !== undefined && { web_search_price_per_call: webSearchPrice }),
       i18n: pruneGroupI18n(createI18n.value),
@@ -4963,6 +5362,7 @@ const handleCreateGroup = async () => {
 
 const handleEdit = async (group: SimpleModeGroupResponse) => {
   if (authStore?.runModePending || (isSimpleMode.value && group.platform === "composite")) return;
+  invalidateLiveCapability("edit");
   const generation = ++editCodexManifestGeneration.value;
   const groupId = group.id;
   editingGroup.value = group;
@@ -5008,6 +5408,10 @@ const handleEdit = async (group: SimpleModeGroupResponse) => {
   editForm.video_price_480p = group.video_price_480p;
   editForm.video_price_720p = group.video_price_720p;
   editForm.video_price_1080p = group.video_price_1080p;
+  editAudioPricing.audio_realtime_price_per_min = formatOptionalAudioPrice(group.audio_realtime_price_per_min);
+  editAudioPricing.audio_tts_price_per_million_chars = formatOptionalAudioPrice(group.audio_tts_price_per_million_chars);
+  editAudioPricing.audio_stt_price_per_hour = formatOptionalAudioPrice(group.audio_stt_price_per_hour);
+  editForm.allow_live = group.allow_live ?? false;
   editForm.claude_code_only = group.claude_code_only || false;
   const fallbackGroupID = group.fallback_group_id ?? null;
   editForm.fallback_group_id =
@@ -5105,6 +5509,9 @@ const closeEditModal = () => {
   editingGroup.value = null;
   editModelRoutingRules.value = [];
   editForm.copy_accounts_from_group_ids = [];
+  Object.assign(editAudioPricing, createEmptyAudioPricingDraft());
+  editForm.allow_live = false;
+  invalidateLiveCapability("edit");
   resetMessagesDispatchFormState(editForm);
   resetModelsListState(editModelsListState);
   editCodexManifestConfig.value = createCodexManifestDefaults();
@@ -5159,6 +5566,12 @@ const handleUpdateGroup = async () => {
   const videoModelPrices = validateVideoPrices ? editVideoModelPriceFields.value?.validate() : undefined;
   if (validateVideoPrices && videoModelPrices === undefined) return;
 
+  const audioPrices = editForm.platform === "grok" ? parseAudioPricingDraft(editAudioPricing) : undefined;
+  if (editForm.platform === "grok" && audioPrices === null) {
+    appStore.showError(t("admin.groups.audioPricing.invalid"));
+    return;
+  }
+
   // 固定账号 manifest：开启后至少一个账号，前端阻止提交并提示。
   if (
     editForm.platform === "openai" &&
@@ -5175,8 +5588,10 @@ const handleUpdateGroup = async () => {
     // 转换 fallback_group_id: null -> 0 (后端使用 0 表示清除)
     const payload = {
       ...editForm,
+      allow_live: editForm.platform === "openai" ? editForm.allow_live : false,
       reasoning_effort_mappings: undefined as ReasoningEffortMapping[] | undefined,
       ...(videoModelPrices && { video_model_prices: videoModelPrices }),
+      ...(audioPrices && audioPrices),
       ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
       ...(webSearchPrice !== undefined && { web_search_price_per_call: webSearchPrice }),
       i18n: pruneGroupI18n(editI18n.value),
@@ -5375,6 +5790,10 @@ watch(
       createForm.require_oauth_only = false;
       createForm.require_privacy_set = false;
     }
+    if (newVal !== "openai") {
+      createForm.allow_live = false;
+      invalidateLiveCapability("create");
+    }
     resetModelsListState(createModelsListState);
     if (showCreateModal.value) {
       loadModelsListCandidates("create", 0, newVal);
@@ -5394,6 +5813,10 @@ watch(
     if (!["openai", "antigravity", "anthropic", "gemini", "seedace"].includes(newVal)) {
       editForm.require_oauth_only = false;
       editForm.require_privacy_set = false;
+    }
+    if (newVal !== "openai") {
+      editForm.allow_live = false;
+      invalidateLiveCapability("edit");
     }
     if (editingGroup.value && showEditModal.value) {
       const group = editingGroup.value;

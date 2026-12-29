@@ -148,8 +148,8 @@ func (s *FailoverState) HandleFailoverError(
 		}
 	}
 
-	// 同账号重试用尽，执行临时封禁
-	if failoverErr.RetryableOnSameAccount && failoverErr.Reason != service.AnthropicMessagesForeignOAuthReason {
+	// 同账号重试用尽，执行临时封禁（请求级瞬时故障如上游网关持有缓存的账号限流不得封禁本账号）
+	if failoverErr.RetryableOnSameAccount && !failoverErr.RequestScopedTransient && failoverErr.Reason != service.AnthropicMessagesForeignOAuthReason {
 		gatewayService.TempUnscheduleRetryableError(ctx, accountID, failoverErr)
 	}
 

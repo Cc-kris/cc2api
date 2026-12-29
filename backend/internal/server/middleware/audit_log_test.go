@@ -490,3 +490,47 @@ func TestPasskeyLoginAuditUsesCanonicalLoginActionAndOmitsCredentialBody(t *test
 		t.Fatalf("register RequestBody leaked credential payload: %s", logs[1].RequestBody)
 	}
 }
+
+// MCP OAuth 是机器凭证：只读工具同样可以批量读取邮箱等数据，必须全部入审计并带上 grant。
+func TestAuditRecordsEveryMCPOAuthReadWithGrant(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	auditService, repository := newTestAuditService()
+
+	for _, authMethod := range []string{service.AuditAuthMethodMCPOAuth, ""} {
+		router := gin.New()
+		router.Use(func(c *gin.Context) {
+			c.Set(string(ContextKeyUser), AuthSubject{UserID: 77})
+			c.Set(string(ContextKeyUserRole), service.RoleAdmin)
+			if authMethod != "" {
+				c.Set("auth_method", authMethod)
+				SetAuditExtra(c, map[string]any{"mcp_grant_id": "grant-1", "mcp_tool": "admin_list_users"})
+			}
+			c.Next()
+		})
+		router.Use(gin.HandlerFunc(NewAuditLogMiddleware(auditService)))
+		router.GET("/api/v1/admin/users", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"items": []any{}}) })
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/admin/users?search=a", nil))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", recorder.Code)
+		}
+	}
+	auditService.Stop()
+
+	logs := repository.snapshot()
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 audit log (browser reads stay outside the audit log), got %d", len(logs))
+	}
+	if logs[0].AuthMethod != service.AuditAuthMethodMCPOAuth {
+		t.Fatalf("AuthMethod = %q, want %q", logs[0].AuthMethod, service.AuditAuthMethodMCPOAuth)
+	}
+	if logs[0].Action != "admin.users.read" {
+		t.Fatalf("Action = %q, want %q", logs[0].Action, "admin.users.read")
+	}
+	if logs[0].Extra["mcp_grant_id"] != "grant-1" {
+		t.Fatalf("Extra[mcp_grant_id] = %#v, want grant-1", logs[0].Extra["mcp_grant_id"])
+	}
+	if logs[0].Extra["mcp_tool"] != "admin_list_users" {
+		t.Fatalf("Extra[mcp_tool] = %#v, want admin_list_users", logs[0].Extra["mcp_tool"])
+	}
+}

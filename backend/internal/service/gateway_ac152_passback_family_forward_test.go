@@ -29,13 +29,16 @@ func TestGatewayService_AC152PassbackFamilyForwardKeepsThinkingHistory(t *testin
 		response = `{"id":"msg_ac152_family","type":"message","role":"assistant","content":[{"type":"text","text":"fixture reply"}],"usage":{"input_tokens":5,"output_tokens":2}}`
 	)
 	for _, tc := range []struct {
-		name, wireModel string
+		name, wireModel  string
+		wantThinkingType string
 	}{
-		{name: "MiniMax M-series", wireModel: "MiniMax-M2.7"},
-		{name: "Qwen thinking variant", wireModel: "qwen3-235b-a22b-thinking-2507"},
-		{name: "Qwen non-thinking stays unknown", wireModel: "qwen3-32b"},
-		{name: "Kimi thinking", wireModel: "kimi-k2-thinking"},
-		{name: "GLM", wireModel: "glm-4.6"},
+		// MiniMax M 系列仅接受 thinking.type=adaptive|disabled，网关需将 enabled 改写为 adaptive（V11-R02 / 56c6325d1），
+		// 同时完整保留历史 thinking blocks。
+		{name: "MiniMax M-series", wireModel: "MiniMax-M2.7", wantThinkingType: "adaptive"},
+		{name: "Qwen thinking variant", wireModel: "qwen3-235b-a22b-thinking-2507", wantThinkingType: "enabled"},
+		{name: "Qwen non-thinking stays unknown", wireModel: "qwen3-32b", wantThinkingType: "enabled"},
+		{name: "Kimi thinking", wireModel: "kimi-k2-thinking", wantThinkingType: "enabled"},
+		{name: "GLM", wireModel: "glm-4.6", wantThinkingType: "enabled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			account := newAnthropicAPIKeyAccountForTest()
@@ -63,7 +66,11 @@ func TestGatewayService_AC152PassbackFamilyForwardKeepsThinkingHistory(t *testin
 			require.Equal(t, 1, upstream.calls)
 			require.Equal(t, "/v1/messages", upstream.lastReq.URL.Path)
 			require.Equal(t, tc.wireModel, gjson.GetBytes(upstream.lastBody, "model").String())
-			require.Equal(t, strings.Replace(original, clientModel, tc.wireModel, 1), string(upstream.lastBody))
+			wantBody := strings.Replace(original, clientModel, tc.wireModel, 1)
+			if tc.wantThinkingType != "enabled" {
+				wantBody = strings.Replace(wantBody, `"thinking":{"type":"enabled"`, `"thinking":{"type":"`+tc.wantThinkingType+`"`, 1)
+			}
+			require.Equal(t, wantBody, string(upstream.lastBody))
 			require.Equal(t, http.StatusOK, recorder.Code)
 			require.Equal(t, 5, result.Usage.InputTokens)
 			require.Equal(t, 2, result.Usage.OutputTokens)

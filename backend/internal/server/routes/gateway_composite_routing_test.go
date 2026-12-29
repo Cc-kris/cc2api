@@ -313,7 +313,7 @@ func compositeRouteRouterWithAuthAndUsageRepo(t *testing.T, routes *compositeRou
 		slots.businessLimitedReason = append(slots.businessLimitedReason, reason)
 	})
 	RegisterGatewayRoutes(router, &handler.Handlers{
-		Gateway:       handler.ProvideGatewayHandler(gateway, nil, nil, nil, concurrency, billingCache, nil, keys, nil, passthrough, nil, nil, cfg, settings, nil),
+		Gateway:       handler.ProvideGatewayHandler(gateway, nil, nil, nil, concurrency, billingCache, nil, keys, nil, passthrough, nil, nil, cfg, settings, nil, nil),
 		OpenAIGateway: handler.NewOpenAIGatewayHandler(openai, concurrency, billingCache, keys, nil, passthrough, nil, cfg),
 	}, auth, nil, nil, nil, settings, cfg)
 	return router, upstream, slots

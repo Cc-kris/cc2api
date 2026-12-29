@@ -29,6 +29,9 @@ func TestDuplicateGroupOperationIDIsScopedAndHashed(t *testing.T) {
 
 func TestCloneGroupForDuplicateDeepCopiesConfiguration(t *testing.T) {
 	limit := 10.0
+	audioRT := 0.06
+	audioTTS := 12.0
+	audioSTT := 0.15
 	fallback := int64(7)
 	maxTok := 4096
 	dec := mustDecimal(t, "0.5")
@@ -38,9 +41,12 @@ func TestCloneGroupForDuplicateDeepCopiesConfiguration(t *testing.T) {
 		Status:               StatusActive,
 		DailyLimitUSD:        &limit,
 		FallbackGroupID:      &fallback,
-		SearchPricePer1K:     &dec,
-		VideoPrice480P:       &limit,
-		SupportedModelScopes: []string{"claude"},
+		SearchPricePer1K:             &dec,
+		VideoPrice480P:               &limit,
+		AudioRealtimePricePerMin:     &audioRT,
+		AudioTTSPricePerMillionChars: &audioTTS,
+		AudioSTTPricePerHour:         &audioSTT,
+		SupportedModelScopes:         []string{"claude"},
 		ModelRouting:         map[string][]int64{"gpt-*": {1, 2}},
 		ModelAllowlist:       map[string][]string{GroupModelAllowlistPatternsKey: {"gpt-4*", "gpt-5*"}},
 		I18n: GroupI18n{
@@ -50,6 +56,8 @@ func TestCloneGroupForDuplicateDeepCopiesConfiguration(t *testing.T) {
 		ProfitControlEnabled:      true,
 		ProfitMinMargin:           0.2,
 		ProfitSafetyBuffer:        0.05,
+		AllowMessagesDispatch:     true,
+		AllowLive:                 true,
 		FailoverOnAnyError:        true,
 		LongContextPricingEnabled: true,
 		ModelPricing: map[string]GroupModelPricing{
@@ -73,6 +81,8 @@ func TestCloneGroupForDuplicateDeepCopiesConfiguration(t *testing.T) {
 	require.Equal(t, StatusActive, src.Status)
 	require.Equal(t, duplicateGroupInactiveStatus, dup.Status)
 	require.Zero(t, dup.ID)
+	require.True(t, dup.AllowMessagesDispatch)
+	require.True(t, dup.AllowLive)
 	require.Equal(t, src.FailoverOnAnyError, dup.FailoverOnAnyError)
 	require.Equal(t, src.LongContextPricingEnabled, dup.LongContextPricingEnabled)
 	require.Equal(t, src.ModelPricing, dup.ModelPricing)
@@ -95,6 +105,9 @@ func TestCloneGroupForDuplicateDeepCopiesConfiguration(t *testing.T) {
 	*src.DailyLimitUSD = 99
 	*src.FallbackGroupID = 99
 	*src.VideoPrice480P = 99
+	*src.AudioRealtimePricePerMin = 9.9
+	*src.AudioTTSPricePerMillionChars = 99.9
+	*src.AudioSTTPricePerHour = 8.8
 	src.SupportedModelScopes[0] = "changed"
 	src.ModelRouting["gpt-*"][0] = 99
 	src.ModelAllowlist[GroupModelAllowlistPatternsKey][1] = "source-*"
@@ -109,6 +122,9 @@ func TestCloneGroupForDuplicateDeepCopiesConfiguration(t *testing.T) {
 	require.Equal(t, 10.0, *dup.DailyLimitUSD)
 	require.Equal(t, int64(7), *dup.FallbackGroupID)
 	require.Equal(t, 10.0, *dup.VideoPrice480P)
+	require.Equal(t, 0.06, *dup.AudioRealtimePricePerMin)
+	require.Equal(t, 12.0, *dup.AudioTTSPricePerMillionChars)
+	require.Equal(t, 0.15, *dup.AudioSTTPricePerHour)
 	require.Equal(t, []string{"claude"}, dup.SupportedModelScopes)
 	require.Equal(t, []int64{1, 2}, dup.ModelRouting["gpt-*"])
 	require.Equal(t, []string{"dup-*", "gpt-5*"}, dup.ModelAllowlist[GroupModelAllowlistPatternsKey])

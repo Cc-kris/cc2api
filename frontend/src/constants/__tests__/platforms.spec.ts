@@ -15,7 +15,8 @@ import { platformBadgeClass, platformTextClass, platformLabel as colorPlatformLa
 
 const concretePlatforms = [
   'anthropic', 'openai', 'gemini', 'antigravity', 'grok',
-  'seedace', 'ollama', 'kimi', 'zhipu', 'deepseek'
+  'seedace', 'ollama', 'kimi', 'zhipu', 'deepseek',
+  'minimax', 'command_code', 'cline', 'typesafe', 'opencode_go'
 ]
 const groupPlatforms = concretePlatforms.filter(platform => platform !== 'ollama')
 

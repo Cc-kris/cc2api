@@ -15,7 +15,7 @@ import (
 	"github.com/dgraph-io/ristretto"
 )
 
-const apiKeyAuthSnapshotVersion = 21 // v21: exclusive group authorization fields; v20: group model allowlist; v19: group reasoning effort ceiling, mappings, and over-limit action
+const apiKeyAuthSnapshotVersion = 23 // v23: include OpenAI group allow_live gate; v22: group audio voice pricing fields; v21: exclusive group authorization fields; v20: group model allowlist; v19: group reasoning effort ceiling, mappings, and over-limit action
 
 type apiKeyAuthCacheConfig struct {
 	l1Size        int
@@ -415,6 +415,9 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			VideoPrice720P:                  apiKey.Group.VideoPrice720P,
 			VideoPrice1080P:                 apiKey.Group.VideoPrice1080P,
 			VideoModelPrices:                cloneGroupVideoModelPrices(apiKey.Group.VideoModelPrices),
+			AudioRealtimePricePerMin:        cloneGroupValuePointer(apiKey.Group.AudioRealtimePricePerMin),
+			AudioTTSPricePerMillionChars:    cloneGroupValuePointer(apiKey.Group.AudioTTSPricePerMillionChars),
+			AudioSTTPricePerHour:            cloneGroupValuePointer(apiKey.Group.AudioSTTPricePerHour),
 			ClaudeCodeOnly:                  apiKey.Group.ClaudeCodeOnly,
 			FallbackGroupID:                 apiKey.Group.FallbackGroupID,
 			FallbackGroupIDOnInvalidRequest: apiKey.Group.FallbackGroupIDOnInvalidRequest,
@@ -423,6 +426,7 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			MCPXMLInject:                    apiKey.Group.MCPXMLInject,
 			SupportedModelScopes:            apiKey.Group.SupportedModelScopes,
 			AllowMessagesDispatch:           apiKey.Group.AllowMessagesDispatch,
+			AllowLive:                       apiKey.Group.AllowLive,
 			DefaultMappedModel:              apiKey.Group.DefaultMappedModel,
 			MessagesDispatchModelConfig:     apiKey.Group.MessagesDispatchModelConfig,
 			ModelsListConfig:                apiKey.Group.ModelsListConfig,
@@ -514,6 +518,9 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			VideoPrice720P:                  snapshot.Group.VideoPrice720P,
 			VideoPrice1080P:                 snapshot.Group.VideoPrice1080P,
 			VideoModelPrices:                cloneGroupVideoModelPrices(snapshot.Group.VideoModelPrices),
+			AudioRealtimePricePerMin:        cloneGroupValuePointer(snapshot.Group.AudioRealtimePricePerMin),
+			AudioTTSPricePerMillionChars:    cloneGroupValuePointer(snapshot.Group.AudioTTSPricePerMillionChars),
+			AudioSTTPricePerHour:            cloneGroupValuePointer(snapshot.Group.AudioSTTPricePerHour),
 			ClaudeCodeOnly:                  snapshot.Group.ClaudeCodeOnly,
 			FallbackGroupID:                 snapshot.Group.FallbackGroupID,
 			FallbackGroupIDOnInvalidRequest: snapshot.Group.FallbackGroupIDOnInvalidRequest,
@@ -522,6 +529,7 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			MCPXMLInject:                    snapshot.Group.MCPXMLInject,
 			SupportedModelScopes:            snapshot.Group.SupportedModelScopes,
 			AllowMessagesDispatch:           snapshot.Group.AllowMessagesDispatch,
+			AllowLive:                       snapshot.Group.AllowLive,
 			DefaultMappedModel:              snapshot.Group.DefaultMappedModel,
 			MessagesDispatchModelConfig:     snapshot.Group.MessagesDispatchModelConfig,
 			ModelsListConfig:                snapshot.Group.ModelsListConfig,
