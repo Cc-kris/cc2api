@@ -2499,7 +2499,7 @@
             <label class="input-label mb-0">{{ t('admin.accounts.autoPause5hDisabled') }}</label>
             <button
               type="button"
-              @click="autoPause5hDisabled = !autoPause5hDisabled"
+              @click="autoPause5hDisabled = !autoPause5hDisabled; autoPause5hDisabledDirty = true"
               :class="[
                 'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
                 autoPause5hDisabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
@@ -2527,6 +2527,7 @@
             class="input"
             :disabled="autoPause5hDisabled"
             data-testid="auto-pause-5h-threshold"
+            @input="autoPause5hThresholdDirty = true"
           />
           <p class="input-hint">{{ t('admin.accounts.autoPauseThresholdHint') }}</p>
         </div>
@@ -2535,7 +2536,7 @@
             <label class="input-label mb-0">{{ t('admin.accounts.autoPause7dDisabled') }}</label>
             <button
               type="button"
-              @click="autoPause7dDisabled = !autoPause7dDisabled"
+              @click="autoPause7dDisabled = !autoPause7dDisabled; autoPause7dDisabledDirty = true"
               :class="[
                 'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
                 autoPause7dDisabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
@@ -2563,6 +2564,7 @@
             class="input"
             :disabled="autoPause7dDisabled"
             data-testid="auto-pause-7d-threshold"
+            @input="autoPause7dThresholdDirty = true"
           />
           <p class="input-hint">{{ t('admin.accounts.autoPauseThresholdHint') }}</p>
         </div>
@@ -3122,6 +3124,12 @@ import {
   type OpenAIImageSizeTier
 } from '@/components/account/openaiImageSizeTiers'
 import { applyUpstreamRequestIdHeader, isValidUpstreamRequestIdHeader, readUpstreamRequestIdHeader } from '@/utils/upstreamRequestIdHeader'
+import {
+  parseQuotaDisabledExtra,
+  parseQuotaThresholdExtra,
+  percentToQuotaThreshold,
+  quotaThresholdToPercent
+} from '@/utils/quotaThreshold'
 import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
@@ -3415,6 +3423,10 @@ const autoPause5hThreshold = ref<number | string | null>(null)
 const autoPause7dThreshold = ref<number | string | null>(null)
 const autoPause5hDisabled = ref(false)
 const autoPause7dDisabled = ref(false)
+const autoPause5hThresholdDirty = ref(false)
+const autoPause7dThresholdDirty = ref(false)
+const autoPause5hDisabledDirty = ref(false)
+const autoPause7dDisabledDirty = ref(false)
 const autoResetCreditEnabled = ref(false)
 const autoResetCredit5hThreshold = ref(100)
 const autoResetCredit7dThreshold = ref(100)
@@ -4151,20 +4163,20 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   autoPauseOnExpired.value = newAccount.auto_pause_on_expired === true
   {
     const pauseExtra = newAccount.extra as Record<string, unknown> | undefined
-    autoPause5hThreshold.value =
-      typeof pauseExtra?.auto_pause_5h_threshold === 'number' &&
-      Number.isFinite(pauseExtra.auto_pause_5h_threshold) &&
-      pauseExtra.auto_pause_5h_threshold > 0
-        ? Math.round(pauseExtra.auto_pause_5h_threshold * 1000) / 10
-        : null
-    autoPause7dThreshold.value =
-      typeof pauseExtra?.auto_pause_7d_threshold === 'number' &&
-      Number.isFinite(pauseExtra.auto_pause_7d_threshold) &&
-      pauseExtra.auto_pause_7d_threshold > 0
-        ? Math.round(pauseExtra.auto_pause_7d_threshold * 1000) / 10
-        : null
-    autoPause5hDisabled.value = pauseExtra?.auto_pause_5h_disabled === true
-    autoPause7dDisabled.value = pauseExtra?.auto_pause_7d_disabled === true
+    autoPause5hThreshold.value = quotaThresholdToPercent(
+      parseQuotaThresholdExtra(pauseExtra?.auto_pause_5h_threshold),
+      { positiveOnly: true }
+    )
+    autoPause7dThreshold.value = quotaThresholdToPercent(
+      parseQuotaThresholdExtra(pauseExtra?.auto_pause_7d_threshold),
+      { positiveOnly: true }
+    )
+    autoPause5hDisabled.value = parseQuotaDisabledExtra(pauseExtra?.auto_pause_5h_disabled)
+    autoPause7dDisabled.value = parseQuotaDisabledExtra(pauseExtra?.auto_pause_7d_disabled)
+    autoPause5hThresholdDirty.value = false
+    autoPause7dThresholdDirty.value = false
+    autoPause5hDisabledDirty.value = false
+    autoPause7dDisabledDirty.value = false
   }
   {
     const resetExtra = newAccount.extra as Record<string, unknown> | undefined
@@ -5259,11 +5271,14 @@ const handleSubmit = async () => {
   }
 
   if (props.account?.platform === 'openai') {
-    const rawThresholds = [autoPause5hThreshold.value, autoPause7dThreshold.value]
-    for (const raw of rawThresholds) {
-      if (raw === null || raw === undefined || raw === '') continue
-      const num = Number(raw)
-      if (!Number.isFinite(num) || num < 0 || num > 100) {
+    const thresholdEntries: Array<[boolean, number | string | null]> = [
+      [autoPause5hThresholdDirty.value, autoPause5hThreshold.value],
+      [autoPause7dThresholdDirty.value, autoPause7dThreshold.value]
+    ]
+    for (const [isDirty, raw] of thresholdEntries) {
+      if (!isDirty) continue
+      const parsed = percentToQuotaThreshold(raw)
+      if (parsed !== null && !Number.isFinite(parsed)) {
         appStore.showError(t('admin.accounts.autoPauseThresholdInvalid'))
         return
       }
@@ -5908,36 +5923,6 @@ const handleSubmit = async () => {
       }
       // 运行态只允许后端服务更新，账号编辑不得回写旧状态。
       delete newExtra.codex_auto_reset_credit_state
-      delete newExtra.auto_pause_5h_limit
-      delete newExtra.auto_pause_7d_limit
-
-      const normalizeAutoPauseThreshold = (raw: number | string | null): number | null => {
-        if (raw === null || raw === undefined || raw === '') return null
-        const num = Number(raw)
-        return Number.isFinite(num) && num > 0 ? num / 100 : null
-      }
-      const nextAutoPause5h = normalizeAutoPauseThreshold(autoPause5hThreshold.value)
-      if (nextAutoPause5h !== null) {
-        newExtra.auto_pause_5h_threshold = nextAutoPause5h
-      } else {
-        delete newExtra.auto_pause_5h_threshold
-      }
-      const nextAutoPause7d = normalizeAutoPauseThreshold(autoPause7dThreshold.value)
-      if (nextAutoPause7d !== null) {
-        newExtra.auto_pause_7d_threshold = nextAutoPause7d
-      } else {
-        delete newExtra.auto_pause_7d_threshold
-      }
-      if (autoPause5hDisabled.value) {
-        newExtra.auto_pause_5h_disabled = true
-      } else {
-        delete newExtra.auto_pause_5h_disabled
-      }
-      if (autoPause7dDisabled.value) {
-        newExtra.auto_pause_7d_disabled = true
-      } else {
-        delete newExtra.auto_pause_7d_disabled
-      }
 
       delete newExtra.codex_image_generation_bridge_enabled
       switch (codexImageToolMode.value) {
@@ -5967,6 +5952,60 @@ const handleSubmit = async () => {
       }
 
       updatePayload.extra = newExtra
+    }
+
+    // OpenAI 平台级（含 setup-token）自动暂停阈值与豁免开关持久化，未修改字段保持后端原值不变
+    if (props.account.platform === 'openai') {
+      const currentExtra = (props.account.extra as Record<string, unknown>) || {}
+      const newExtra: Record<string, unknown> = {
+        ...((updatePayload.extra as Record<string, unknown> | undefined) ?? currentExtra)
+      }
+      const hasLegacyLimits =
+        Object.prototype.hasOwnProperty.call(newExtra, 'auto_pause_5h_limit') ||
+        Object.prototype.hasOwnProperty.call(newExtra, 'auto_pause_7d_limit')
+      const hasAnyDirty =
+        autoPause5hThresholdDirty.value ||
+        autoPause7dThresholdDirty.value ||
+        autoPause5hDisabledDirty.value ||
+        autoPause7dDisabledDirty.value
+
+      delete newExtra.auto_pause_5h_limit
+      delete newExtra.auto_pause_7d_limit
+
+      if (autoPause5hThresholdDirty.value) {
+        const nextAutoPause5h = percentToQuotaThreshold(autoPause5hThreshold.value)
+        if (nextAutoPause5h !== null && Number.isFinite(nextAutoPause5h) && nextAutoPause5h > 0) {
+          newExtra.auto_pause_5h_threshold = nextAutoPause5h
+        } else {
+          delete newExtra.auto_pause_5h_threshold
+        }
+      }
+      if (autoPause7dThresholdDirty.value) {
+        const nextAutoPause7d = percentToQuotaThreshold(autoPause7dThreshold.value)
+        if (nextAutoPause7d !== null && Number.isFinite(nextAutoPause7d) && nextAutoPause7d > 0) {
+          newExtra.auto_pause_7d_threshold = nextAutoPause7d
+        } else {
+          delete newExtra.auto_pause_7d_threshold
+        }
+      }
+      if (autoPause5hDisabledDirty.value) {
+        if (autoPause5hDisabled.value) {
+          newExtra.auto_pause_5h_disabled = true
+        } else {
+          delete newExtra.auto_pause_5h_disabled
+        }
+      }
+      if (autoPause7dDisabledDirty.value) {
+        if (autoPause7dDisabled.value) {
+          newExtra.auto_pause_7d_disabled = true
+        } else {
+          delete newExtra.auto_pause_7d_disabled
+        }
+      }
+
+      if (updatePayload.extra || hasAnyDirty || hasLegacyLimits) {
+        updatePayload.extra = newExtra
+      }
     }
 
     // For apikey/bedrock/service_account accounts, handle quota_limit in extra

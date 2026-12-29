@@ -1718,7 +1718,7 @@ export default {
       "autoPauseThresholdHint": "Leer lassen oder 0 eingeben, um den globalen Standardschwellenwert (in den Ops-Einstellungen) zu verwenden; ein konkreter Wert überschreibt den Standard. Das Erreichen überspringt das Konto nur beim Scheduling und ändert schedulable nicht.",
       "autoPause5hDisabled": "5h-Autopausierung deaktivieren",
       "autoPause7dDisabled": "7d-Autopausierung deaktivieren",
-      "autoPauseDisabledHint": "Wenn aktiviert, wird dieses Konto für dieses Fenster nie automatisch pausiert (auch wenn ein globaler Standardschwellenwert konfiguriert ist).",
+      "autoPauseDisabledHint": "Wenn aktiviert, werden konto- und globale Autopausierungs-Schwellenwerte für dieses Fenster ignoriert; unabhängige Scheduling-Regeln wie automatische Reset-Credits gelten weiterhin.",
       "autoPauseThresholdInvalid": "Die Nutzungsschwellenwerte für die automatische Pausierung müssen zwischen 0% und 100% liegen.",
       "gemini": {
         "explicitCache": {

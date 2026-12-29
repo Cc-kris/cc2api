@@ -417,7 +417,7 @@ describe('OpsSettingsDialog', () => {
     expect(mockUpdateAdvancedSettings).not.toHaveBeenCalled()
   })
 
-  it('兼容缺少 openai_account_quota_auto_pause 的旧 payload', async () => {
+  it('R25-02: 兼容缺少 openai_account_quota_auto_pause 的旧 payload，保存时省略不伪造 0', async () => {
     const wrapper = mount(OpsSettingsDialog, {
       props: { show: false },
       global: {
@@ -434,8 +434,114 @@ describe('OpsSettingsDialog', () => {
 
     const input5h = wrapper.get<HTMLInputElement>('[data-testid="ops-quota-auto-pause-5h"]')
     const input7d = wrapper.get<HTMLInputElement>('[data-testid="ops-quota-auto-pause-7d"]')
-    expect(input5h.element.value).toBe('0')
-    expect(input7d.element.value).toBe('0')
+    expect(input5h.element.value).toBe('')
+    expect(input7d.element.value).toBe('')
+
+    await wrapper.find('input[type="email"]').setValue('ops@example.com')
+    await wrapper.findAll('.btn-primary').at(-1)!.trigger('click')
+    await flushPromises()
+
+    expect(mockUpdateAdvancedSettings).toHaveBeenCalledTimes(1)
+    const payload = mockUpdateAdvancedSettings.mock.calls[0]?.[0] as Record<string, unknown>
+    expect(payload).not.toHaveProperty('openai_account_quota_auto_pause')
+  })
+
+  it('R25-02: 仅含 5h 时省略 7d 且不阻塞保存', async () => {
+    mockGetAdvancedSettings.mockResolvedValueOnce({
+      ...advancedSettings(),
+      openai_account_quota_auto_pause: {
+        default_threshold_5h: 0.85,
+      },
+    })
+    const wrapper = mount(OpsSettingsDialog, {
+      props: { show: false },
+      global: {
+        stubs: { BaseDialog: BaseDialogStub, Select: SelectStub, Toggle: ToggleStub },
+      },
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    expect(wrapper.get<HTMLInputElement>('[data-testid="ops-quota-auto-pause-5h"]').element.value).toBe('85')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="ops-quota-auto-pause-7d"]').element.value).toBe('')
+
+    await wrapper.find('input[type="email"]').setValue('ops@example.com')
+    await wrapper.findAll('.btn-primary').at(-1)!.trigger('click')
+    await flushPromises()
+
+    expect(mockUpdateAdvancedSettings).toHaveBeenCalledTimes(1)
+    const quota = mockUpdateAdvancedSettings.mock.calls[0]?.[0]?.openai_account_quota_auto_pause
+    expect(quota).toEqual({ default_threshold_5h: 0.85 })
+    expect(quota).not.toHaveProperty('default_threshold_7d')
+  })
+
+  it('R25-02: 仅含 7d 时省略 5h 且显式改 0 时发送 0', async () => {
+    mockGetAdvancedSettings.mockResolvedValueOnce({
+      ...advancedSettings(),
+      openai_account_quota_auto_pause: {
+        default_threshold_7d: 0.9,
+      },
+    })
+    const wrapper = mount(OpsSettingsDialog, {
+      props: { show: false },
+      global: {
+        stubs: { BaseDialog: BaseDialogStub, Select: SelectStub, Toggle: ToggleStub },
+      },
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    expect(wrapper.get<HTMLInputElement>('[data-testid="ops-quota-auto-pause-5h"]').element.value).toBe('')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="ops-quota-auto-pause-7d"]').element.value).toBe('90')
+
+    await wrapper.find('input[type="email"]').setValue('ops@example.com')
+    await wrapper.findAll('.btn-primary').at(-1)!.trigger('click')
+    await flushPromises()
+
+    expect(mockUpdateAdvancedSettings).toHaveBeenCalledTimes(1)
+    const firstQuota = mockUpdateAdvancedSettings.mock.calls[0]?.[0]?.openai_account_quota_auto_pause
+    expect(firstQuota).toEqual({ default_threshold_7d: 0.9 })
+    expect(firstQuota).not.toHaveProperty('default_threshold_5h')
+
+    mockUpdateAdvancedSettings.mockClear()
+    await wrapper.get('[data-testid="ops-quota-auto-pause-5h"]').setValue('0')
+    await wrapper.findAll('.btn-primary').at(-1)!.trigger('click')
+    await flushPromises()
+
+    expect(mockUpdateAdvancedSettings).toHaveBeenCalledTimes(1)
+    expect(mockUpdateAdvancedSettings.mock.calls[0]?.[0]?.openai_account_quota_auto_pause).toEqual({
+      default_threshold_5h: 0,
+      default_threshold_7d: 0.9,
+    })
+  })
+
+  it('R25-01: OpsSettingsDialog 保存 56.7% / 81.4% 无浮点偏移', async () => {
+    mockGetAdvancedSettings.mockResolvedValueOnce({
+      ...advancedSettings(),
+      openai_account_quota_auto_pause: {
+        default_threshold_5h: 0.5,
+        default_threshold_7d: 0.5,
+      },
+    })
+    const wrapper = mount(OpsSettingsDialog, {
+      props: { show: false },
+      global: {
+        stubs: { BaseDialog: BaseDialogStub, Select: SelectStub, Toggle: ToggleStub },
+      },
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="ops-quota-auto-pause-5h"]').setValue('56.7')
+    await wrapper.get('[data-testid="ops-quota-auto-pause-7d"]').setValue('81.4')
+    await wrapper.find('input[type="email"]').setValue('ops@example.com')
+    await wrapper.findAll('.btn-primary').at(-1)!.trigger('click')
+    await flushPromises()
+
+    expect(mockUpdateAdvancedSettings.mock.calls[0]?.[0]?.openai_account_quota_auto_pause).toEqual({
+      default_threshold_5h: 0.567,
+      default_threshold_7d: 0.814,
+    })
   })
 
 })

@@ -94,12 +94,39 @@ const props = defineProps<{
 
 const { t } = useI18n()
 
+const MAX_TIMEOUT_MS = 2_147_483_647
+let resetBoundaryTimer: ReturnType<typeof setTimeout> | null = null
+
+const clearResetBoundaryTimer = () => {
+  if (resetBoundaryTimer !== null) {
+    clearTimeout(resetBoundaryTimer)
+    resetBoundaryTimer = null
+  }
+}
+
+const scheduleResetBoundaryTimer = () => {
+  clearResetBoundaryTimer()
+  if (!props.resetsAt || (typeof document !== 'undefined' && document.hidden)) return
+  const targetMs = new Date(props.resetsAt).getTime()
+  if (!Number.isFinite(targetMs)) return
+  const delayMs = targetMs - Date.now()
+  if (delayMs > 0 && delayMs <= MAX_TIMEOUT_MS) {
+    resetBoundaryTimer = setTimeout(() => {
+      resetBoundaryTimer = null
+      now.value = new Date()
+    }, delayMs)
+  }
+}
+
 // Reactive clock for countdown — only runs when a reset time is shown,
 // to avoid creating many idle timers across large account lists.
 const now = ref(new Date())
 const { pause: pauseClock, resume: resumeClock } = useIntervalFn(
   () => {
     now.value = new Date()
+    if (!resetBoundaryTimer) {
+      scheduleResetBoundaryTimer()
+    }
   },
   60_000,
   { immediate: false },
@@ -107,17 +134,22 @@ const { pause: pauseClock, resume: resumeClock } = useIntervalFn(
 const syncClock = () => {
   if (!props.resetsAt || (typeof document !== 'undefined' && document.hidden)) {
     pauseClock()
+    clearResetBoundaryTimer()
     return
   }
   now.value = new Date()
   resumeClock()
+  scheduleResetBoundaryTimer()
 }
-if (props.resetsAt && (typeof document === 'undefined' || !document.hidden)) resumeClock()
+syncClock()
 const onVisibilityChange = () => {
   syncClock()
 }
 onMounted(() => document.addEventListener('visibilitychange', onVisibilityChange))
-onUnmounted(() => document.removeEventListener('visibilitychange', onVisibilityChange))
+onUnmounted(() => {
+  clearResetBoundaryTimer()
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+})
 watch(
   () => props.resetsAt,
   () => {
@@ -181,12 +213,15 @@ const formatResetTime = computed(() => {
   const date = new Date(props.resetsAt)
   const diffMs = date.getTime() - now.value.getTime()
 
-  // resetsAt 已过期：非 remainingCapacity 模式下 utilization>0 说明后端窗口数据还没刷新，
-  // 显示「待刷新」以区别于真正可用的「现在」。
-  if (diffMs <= 0) {
+  // resetsAt 已过期 (< 0)：非 remainingCapacity 模式下 utilization>0 说明后端窗口数据还没刷新，
+  // 显示「待刷新」以区别于恰好到点 (=== 0) 或真正可用的「现在」。
+  if (diffMs < 0) {
     return !props.remainingCapacity && props.utilization > 0
       ? t('usage.resetPending')
       : t('usage.resetNow')
+  }
+  if (diffMs === 0) {
+    return t('usage.resetNow')
   }
 
   const diffHours = Math.floor(diffMs / (1000 * 60 * 60))

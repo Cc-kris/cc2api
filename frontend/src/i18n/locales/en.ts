@@ -5016,7 +5016,7 @@ export default {
       autoPauseThresholdHint: 'Leave empty or set 0 to use the global default threshold (configured in Ops settings); set a value to override the global default. Reaching the threshold only skips the account during scheduling and does not modify schedulable.',
       autoPause5hDisabled: 'Disable 5h auto-pause',
       autoPause7dDisabled: 'Disable 7d auto-pause',
-      autoPauseDisabledHint: 'When enabled, this account is never auto-paused for this window (even if a global default threshold is configured).',
+      autoPauseDisabledHint: 'When enabled, account-level and global auto-pause thresholds are ignored for this window; independent scheduling rules such as automatic reset credits still apply.',
       autoPauseThresholdInvalid: 'Auto-pause usage thresholds must be between 0% and 100%.',
       autoResetCredit: {
         title: 'Automatically use reset credits',

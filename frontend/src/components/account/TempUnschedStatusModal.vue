@@ -112,7 +112,7 @@
         <button
           type="button"
           class="btn btn-primary"
-          :disabled="!isActive || resetting"
+          :disabled="!isActive || loading || resetting"
           @click="handleReset"
         >
           <svg
@@ -143,7 +143,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
@@ -236,24 +236,35 @@ const handleClose = () => {
 }
 
 const handleReset = async () => {
-  if (!props.account) return
+  if (!props.show || !props.account || !isActive.value || loading.value || resetting.value) return
+  const version = requestVersion
+  const targetAccountId = props.account.id
+  const isCurrent = () => version === requestVersion && props.account?.id === targetAccountId
   resetting.value = true
   try {
-    const updated = await adminAPI.accounts.recoverState(props.account.id)
+    const updated = await adminAPI.accounts.recoverState(targetAccountId)
+    if (!isCurrent()) return
     appStore.showSuccess(t('admin.accounts.recoverStateSuccess'))
     emit('reset', updated)
     handleClose()
   } catch (error: any) {
+    if (!isCurrent()) return
     appStore.showError(error?.message || t('admin.accounts.recoverStateFailed'))
   } finally {
-    resetting.value = false
+    if (isCurrent()) {
+      resetting.value = false
+    }
   }
 }
 
 watch(
   () => [props.show, props.account?.id],
   ([visible], _, onCleanup) => {
-    onCleanup(() => { requestVersion++ })
+    onCleanup(() => {
+      requestVersion++
+      resetting.value = false
+    })
+    resetting.value = false
     if (visible && props.account) {
       loadStatus()
       return
@@ -262,4 +273,10 @@ watch(
     loading.value = false
   }
 )
+
+onUnmounted(() => {
+  requestVersion++
+  loading.value = false
+  resetting.value = false
+})
 </script>

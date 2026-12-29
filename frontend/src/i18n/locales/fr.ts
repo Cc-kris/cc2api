@@ -1718,7 +1718,7 @@ export default {
       "autoPauseThresholdHint": "Laisser vide ou saisir 0 pour utiliser le seuil global par défaut (configuré dans les paramètres Ops) ; saisir une valeur pour le remplacer. Atteindre le seuil ignore uniquement le compte lors de la planification sans modifier schedulable.",
       "autoPause5hDisabled": "Désactiver la pause automatique 5h",
       "autoPause7dDisabled": "Désactiver la pause automatique 7j",
-      "autoPauseDisabledHint": "Une fois activé, ce compte n'est jamais mis en pause automatiquement pour cette fenêtre (même si un seuil global par défaut est configuré).",
+      "autoPauseDisabledHint": "Une fois activé, les seuils de pause automatique au niveau du compte et globaux sont ignorés pour cette fenêtre ; les règles de planification indépendantes telles que les crédits de réinitialisation automatiques restent actives.",
       "autoPauseThresholdInvalid": "Les seuils d'utilisation de pause automatique doivent être compris entre 0% et 100%.",
       "gemini": {
         "explicitCache": {

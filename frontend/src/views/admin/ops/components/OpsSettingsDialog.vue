@@ -7,7 +7,14 @@ import { opsAPI, type AlertRule, type OpsAIAnalysisConfig } from '@/api/admin/op
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
 import Toggle from '@/components/common/Toggle.vue'
-import type { OpsAlertRuntimeSettings, EmailNotificationConfig, OpsAdvancedSettings, OpsMetricThresholds } from '../types'
+import { percentToQuotaThreshold, quotaThresholdToPercent } from '@/utils/quotaThreshold'
+import type {
+  OpsAlertRuntimeSettings,
+  EmailNotificationConfig,
+  OpsAdvancedSettings,
+  OpsMetricThresholds,
+  OpsOpenAIAccountQuotaAutoPauseSettings
+} from '../types'
 
 const { t } = useI18n()
 const appStore = useAppStore()
@@ -96,13 +103,13 @@ async function loadAllSettings() {
     runtimeSettings.value = runtime
     emailConfig.value = email
     advancedSettings.value = advanced
-    // 兼容旧 payload：后端未返回该字段时补默认值，保证表单可绑定
-    if (advancedSettings.value && !advancedSettings.value.openai_account_quota_auto_pause) {
-      advancedSettings.value.openai_account_quota_auto_pause = {
-        default_threshold_5h: 0,
-        default_threshold_7d: 0
-      }
+    const loadedQuota = advanced?.openai_account_quota_auto_pause
+    loadedQuotaAutoPause.value = {
+      has5h: loadedQuota?.default_threshold_5h !== undefined,
+      has7d: loadedQuota?.default_threshold_7d !== undefined
     }
+    quotaAutoPause5hDirty.value = false
+    quotaAutoPause7dDirty.value = false
     aiAnalysisConfig.value = aiConfig
     alertRules.value = Array.isArray(rules) ? rules : []
     syncHealthScoreAlertDraft()
@@ -277,56 +284,76 @@ async function saveHealthScoreAlertRule() {
   }
 }
 
-// OpenAI 账号配额自动暂停：后端按 0~1 分数存储，UI 按百分比(0~100)展示
-function formatQuotaAutoPausePercent(value: number | undefined): number | null {
-  return typeof value === 'number' && Number.isFinite(value)
-    ? Math.round(value * 1000) / 10
-    : null
-}
-
-function parseQuotaAutoPausePercent(value: number | string | null | undefined): number {
-  if (value === null || value === '' || value === undefined) return 0
-  const num = Number(value)
-  return Number.isFinite(num) ? num / 100 : Number.NaN
-}
+// OpenAI 账号配额自动暂停：后端按 0~1 分数存储，UI 按百分比(0~100)展示；省略字段表示保留后端既有值
+const quotaAutoPause5hDirty = ref(false)
+const quotaAutoPause7dDirty = ref(false)
+const loadedQuotaAutoPause = ref<{ has5h: boolean; has7d: boolean }>({
+  has5h: false,
+  has7d: false
+})
 
 const quotaAutoPause5hPercent = computed<number | string | null>({
   get() {
-    return formatQuotaAutoPausePercent(
+    return quotaThresholdToPercent(
       advancedSettings.value?.openai_account_quota_auto_pause?.default_threshold_5h
     )
   },
   set(val) {
     if (!advancedSettings.value) return
+    quotaAutoPause5hDirty.value = true
+    const parsed = percentToQuotaThreshold(val)
     if (!advancedSettings.value.openai_account_quota_auto_pause) {
-      advancedSettings.value.openai_account_quota_auto_pause = {
-        default_threshold_5h: 0,
-        default_threshold_7d: 0
-      }
+      advancedSettings.value.openai_account_quota_auto_pause = {}
     }
     advancedSettings.value.openai_account_quota_auto_pause.default_threshold_5h =
-      parseQuotaAutoPausePercent(val)
+      parsed === null ? 0 : parsed
   }
 })
 
 const quotaAutoPause7dPercent = computed<number | string | null>({
   get() {
-    return formatQuotaAutoPausePercent(
+    return quotaThresholdToPercent(
       advancedSettings.value?.openai_account_quota_auto_pause?.default_threshold_7d
     )
   },
   set(val) {
     if (!advancedSettings.value) return
+    quotaAutoPause7dDirty.value = true
+    const parsed = percentToQuotaThreshold(val)
     if (!advancedSettings.value.openai_account_quota_auto_pause) {
-      advancedSettings.value.openai_account_quota_auto_pause = {
-        default_threshold_5h: 0,
-        default_threshold_7d: 0
-      }
+      advancedSettings.value.openai_account_quota_auto_pause = {}
     }
     advancedSettings.value.openai_account_quota_auto_pause.default_threshold_7d =
-      parseQuotaAutoPausePercent(val)
+      parsed === null ? 0 : parsed
   }
 })
+
+function buildAdvancedSettingsPayload(): OpsAdvancedSettings | null {
+  if (!advancedSettings.value) return null
+  const payload: OpsAdvancedSettings = { ...advancedSettings.value }
+  const currentQuota = advancedSettings.value.openai_account_quota_auto_pause
+  const nextQuota: OpsOpenAIAccountQuotaAutoPauseSettings = {}
+
+  if (
+    (loadedQuotaAutoPause.value.has5h || quotaAutoPause5hDirty.value) &&
+    currentQuota?.default_threshold_5h !== undefined
+  ) {
+    nextQuota.default_threshold_5h = currentQuota.default_threshold_5h
+  }
+  if (
+    (loadedQuotaAutoPause.value.has7d || quotaAutoPause7dDirty.value) &&
+    currentQuota?.default_threshold_7d !== undefined
+  ) {
+    nextQuota.default_threshold_7d = currentQuota.default_threshold_7d
+  }
+
+  if (Object.keys(nextQuota).length > 0) {
+    payload.openai_account_quota_auto_pause = nextQuota
+  } else {
+    delete payload.openai_account_quota_auto_pause
+  }
+  return payload
+}
 
 // 验证
 const validation = computed(() => {
@@ -388,14 +415,13 @@ const validation = computed(() => {
     const quotaAutoPause = advancedSettings.value.openai_account_quota_auto_pause
     if (quotaAutoPause) {
       const { default_threshold_5h, default_threshold_7d } = quotaAutoPause
-      if (
-        !Number.isFinite(default_threshold_5h) ||
-        !Number.isFinite(default_threshold_7d) ||
-        default_threshold_5h < 0 ||
-        default_threshold_5h > 1 ||
-        default_threshold_7d < 0 ||
-        default_threshold_7d > 1
-      ) {
+      const invalid5h =
+        default_threshold_5h !== undefined &&
+        (!Number.isFinite(default_threshold_5h) || default_threshold_5h < 0 || default_threshold_5h > 1)
+      const invalid7d =
+        default_threshold_7d !== undefined &&
+        (!Number.isFinite(default_threshold_7d) || default_threshold_7d < 0 || default_threshold_7d > 1)
+      if (invalid5h || invalid7d) {
         errors.push(t('admin.ops.settings.validation.openaiQuotaAutoPauseRange'))
       }
     }
@@ -477,10 +503,11 @@ async function saveAllSettings() {
 
   saving.value = true
   try {
+    const advancedPayload = buildAdvancedSettingsPayload()
     await Promise.all([
       runtimeSettings.value ? opsAPI.updateAlertRuntimeSettings(runtimeSettings.value) : Promise.resolve(),
       emailConfig.value ? opsAPI.updateEmailNotificationConfig(emailConfig.value) : Promise.resolve(),
-      advancedSettings.value ? opsAPI.updateAdvancedSettings(advancedSettings.value) : Promise.resolve(),
+      advancedPayload ? opsAPI.updateAdvancedSettings(advancedPayload) : Promise.resolve(),
       opsAPI.updateMetricThresholds(metricThresholds.value),
       saveHealthScoreAlertRule()
     ])

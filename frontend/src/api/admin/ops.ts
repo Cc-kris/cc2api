@@ -1037,8 +1037,8 @@ export interface OpsAlertRuntimeSettings {
 }
 
 export interface OpsOpenAIAccountQuotaAutoPauseSettings {
-  default_threshold_5h: number // 0~1，0 表示不启用全局默认 5h 阈值
-  default_threshold_7d: number // 0~1，0 表示不启用全局默认 7d 阈值
+  default_threshold_5h?: number // 0~1，0 表示显式关闭全局默认 5h 阈值；省略表示保留后端既有值
+  default_threshold_7d?: number // 0~1，0 表示显式关闭全局默认 7d 阈值；省略表示保留后端既有值
 }
 
 export interface OpsAdvancedSettings {

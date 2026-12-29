@@ -5188,7 +5188,7 @@ export default {
       autoPauseThresholdHint: '留空或填 0 表示使用全局默认阈值（在运维设置中配置）；填具体值则覆盖全局默认。达到阈值后仅在调度时跳过账号，不修改 schedulable。',
       autoPause5hDisabled: '禁用 5h 自动暂停',
       autoPause7dDisabled: '禁用 7d 自动暂停',
-      autoPauseDisabledHint: '开启后该账号对应窗口永不进入自动暂停（即使全局默认阈值已配置）。',
+      autoPauseDisabledHint: '开启后忽略该窗口的账号级及全局自动暂停阈值；自动使用重置卡等独立调度规则仍然生效。',
       autoPauseThresholdInvalid: '自动暂停用量阈值必须在 0% 到 100% 之间。',
       autoResetCredit: {
         title: '自动使用重置卡',

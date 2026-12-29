@@ -186,4 +186,53 @@ describe('UsageProgressBar', () => {
     expect(wrapper.text()).toContain('usage.resetNow')
     expect(wrapper.text()).not.toContain('usage.resetPending')
   })
+
+  it('R10-01: distinguishes -1ms, 0ms, and +1ms across consumed and remainingCapacity modes', async () => {
+    const baseMs = new Date('2026-03-17T00:00:00.000Z').getTime()
+    const boundaryIso = new Date(baseMs).toISOString()
+
+    // -1ms (expired): consumed with utilization>0 -> resetPending; remainingCapacity -> resetNow
+    vi.setSystemTime(new Date(baseMs + 1))
+    const expiredConsumed = mount(UsageProgressBar, {
+      props: { label: '5h', utilization: 40, resetsAt: boundaryIso, color: 'indigo' }
+    })
+    const expiredRemaining = mount(UsageProgressBar, {
+      props: { label: 'Req', utilization: 40, resetsAt: boundaryIso, remainingCapacity: true, color: 'indigo' }
+    })
+    expect(expiredConsumed.text()).toContain('usage.resetPending')
+    expect(expiredRemaining.text()).toContain('usage.resetNow')
+    expiredConsumed.unmount()
+    expiredRemaining.unmount()
+
+    // 0ms (exact boundary): resetNow in both modes
+    vi.setSystemTime(new Date(baseMs))
+    const exactConsumed = mount(UsageProgressBar, {
+      props: { label: '5h', utilization: 40, resetsAt: boundaryIso, color: 'indigo' }
+    })
+    const exactRemaining = mount(UsageProgressBar, {
+      props: { label: 'Req', utilization: 40, resetsAt: boundaryIso, remainingCapacity: true, color: 'indigo' }
+    })
+    expect(exactConsumed.text()).toContain('usage.resetNow')
+    expect(exactConsumed.text()).not.toContain('usage.resetPending')
+    expect(exactRemaining.text()).toContain('usage.resetNow')
+    exactConsumed.unmount()
+    exactRemaining.unmount()
+
+    // +1ms (still before boundary): countdown 0m, then single-shot timer refreshes at 0ms
+    vi.setSystemTime(new Date(baseMs - 1))
+    const futureConsumed = mount(UsageProgressBar, {
+      props: { label: '5h', utilization: 40, resetsAt: boundaryIso, color: 'indigo' }
+    })
+    const futureRemaining = mount(UsageProgressBar, {
+      props: { label: 'Req', utilization: 40, resetsAt: boundaryIso, remainingCapacity: true, color: 'indigo' }
+    })
+    expect(futureConsumed.text()).toContain('0m')
+    expect(futureRemaining.text()).toContain('0m')
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(futureConsumed.text()).toContain('usage.resetNow')
+    expect(futureRemaining.text()).toContain('usage.resetNow')
+    futureConsumed.unmount()
+    futureRemaining.unmount()
+  })
 })

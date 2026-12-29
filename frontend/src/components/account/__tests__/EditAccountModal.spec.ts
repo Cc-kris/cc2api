@@ -1059,4 +1059,94 @@ describe('EditAccountModal upstream request id header', () => {
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
     expect(updateAccountMock).not.toHaveBeenCalled()
   })
+
+  it('R47-01: persists all four auto-pause fields and deletes legacy limits for OpenAI setup-token accounts', async () => {
+    const account = {
+      ...buildAccount(),
+      platform: 'openai',
+      type: 'setup-token',
+      extra: {
+        existing_key: 'keep-me',
+        auto_pause_5h_limit: 50,
+        auto_pause_7d_limit: 100
+      }
+    } as any
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    await wrapper.get('[data-testid="auto-pause-5h-threshold"]').setValue('56.7')
+    await wrapper.get('[data-testid="auto-pause-7d-threshold"]').setValue('81.4')
+    await wrapper.get('[data-testid="auto-pause-5h-disabled"]').trigger('click')
+    await wrapper.get('[data-testid="auto-pause-7d-disabled"]').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const extra = updateAccountMock.mock.calls[0]?.[1]?.extra
+    expect(extra).toMatchObject({
+      existing_key: 'keep-me',
+      auto_pause_5h_threshold: 0.567,
+      auto_pause_7d_threshold: 0.814,
+      auto_pause_5h_disabled: true,
+      auto_pause_7d_disabled: true
+    })
+    expect(extra).not.toHaveProperty('auto_pause_5h_limit')
+    expect(extra).not.toHaveProperty('auto_pause_7d_limit')
+  })
+
+  it('R47-02: preserves untouched high-precision and legacy-typed auto-pause extra values when only editing notes', async () => {
+    const firstAccount = {
+      ...buildAccount(),
+      extra: {
+        auto_pause_5h_threshold: 0.9234,
+        auto_pause_7d_threshold: 0.0004,
+        auto_pause_5h_disabled: 1,
+        auto_pause_7d_disabled: 'true'
+      }
+    } as any
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(firstAccount)
+
+    const wrapper = mountModal(firstAccount)
+    expect(wrapper.get<HTMLInputElement>('[data-testid="auto-pause-5h-threshold"]').element.value).toBe('92.3')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="auto-pause-7d-threshold"]').element.value).toBe('0')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="auto-pause-5h-threshold"]').element.disabled).toBe(true)
+    expect(wrapper.get<HTMLInputElement>('[data-testid="auto-pause-7d-threshold"]').element.disabled).toBe(true)
+
+    await wrapper.find('textarea').setValue('only notes updated')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const firstExtra = updateAccountMock.mock.calls[0]?.[1]?.extra
+    expect(firstExtra?.auto_pause_5h_threshold).toBe(0.9234)
+    expect(firstExtra?.auto_pause_7d_threshold).toBe(0.0004)
+    expect(firstExtra?.auto_pause_5h_disabled).toBe(1)
+    expect(firstExtra?.auto_pause_7d_disabled).toBe('true')
+    wrapper.unmount()
+
+    const stringAccount = {
+      ...buildAccount(),
+      extra: {
+        auto_pause_5h_threshold: '0.85',
+        auto_pause_7d_threshold: 0.9234
+      }
+    } as any
+    updateAccountMock.mockReset()
+    updateAccountMock.mockResolvedValue(stringAccount)
+
+    const wrapper2 = mountModal(stringAccount)
+    expect(wrapper2.get<HTMLInputElement>('[data-testid="auto-pause-5h-threshold"]').element.value).toBe('85')
+    await wrapper2.find('textarea').setValue('notes again')
+    await wrapper2.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const secondExtra = updateAccountMock.mock.calls[0]?.[1]?.extra
+    expect(secondExtra?.auto_pause_5h_threshold).toBe('0.85')
+    expect(secondExtra?.auto_pause_7d_threshold).toBe(0.9234)
+    wrapper2.unmount()
+  })
 })

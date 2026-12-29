@@ -19,20 +19,27 @@ export interface OpenAISchedulerSettings {
 }
 export const defaultOAuthSchedulingRateMultiplier = 1
 export const defaultSchedulerOverrides = () => Object.fromEntries(schedulerOverrideKeys.map(key => [key, ''])) as Record<string, string>
-export function oauthSchedulingRateMultiplierValid(raw: string | number | null | undefined): boolean {
-  if (raw === null || raw === undefined) return true
-  const text = String(raw).trim()
-  if (!text) return true
-  const n = Number(text)
-  return Number.isFinite(n) && n >= 0
-}
-export function parseOAuthSchedulingRateMultiplier(raw: string | number | null | undefined): number | null {
+const STRICT_NON_NEGATIVE_DECIMAL_RE = /^\d+(?:\.\d+)?$/
+function parseStrictNonNegativeDecimal(raw: string | number | null | undefined): number | null {
   if (raw === null || raw === undefined) return null
-  const text = String(raw).trim()
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0) return null
+    return raw === 0 ? 0 : raw
+  }
+  const text = raw.trim()
   if (!text) return null
+  if (!STRICT_NON_NEGATIVE_DECIMAL_RE.test(text)) return null
   const n = Number(text)
   if (!Number.isFinite(n) || n < 0) return null
   return n === 0 ? 0 : n
+}
+export function oauthSchedulingRateMultiplierValid(raw: string | number | null | undefined): boolean {
+  if (raw === null || raw === undefined) return true
+  if (typeof raw === 'string' && !raw.trim()) return true
+  return parseStrictNonNegativeDecimal(raw) !== null
+}
+export function parseOAuthSchedulingRateMultiplier(raw: string | number | null | undefined): number | null {
+  return parseStrictNonNegativeDecimal(raw)
 }
 export function formatOAuthSchedulingRateMultiplier(value: number | null | undefined): string {
   if (value === null) return ''
@@ -55,10 +62,11 @@ export function schedulerOverrideKeyValid(
   key: (typeof schedulerOverrideKeys)[number],
   value: string | number | null | undefined,
 ): boolean {
-  const raw = value === null || value === undefined ? '' : String(value).trim()
-  if (!raw) return true
-  const n = Number(raw)
-  return Number.isFinite(n) && n >= 0 && (key !== 'openai_advanced_scheduler_lb_top_k' || (Number.isInteger(n) && n >= 1 && n <= 100))
+  if (value === null || value === undefined) return true
+  if (typeof value === 'string' && !value.trim()) return true
+  const n = parseStrictNonNegativeDecimal(value)
+  if (n === null) return false
+  return key !== 'openai_advanced_scheduler_lb_top_k' || (Number.isInteger(n) && n >= 1 && n <= 100)
 }
 export function schedulerOverridesValid(
   values: Record<string, string | number | null | undefined>,

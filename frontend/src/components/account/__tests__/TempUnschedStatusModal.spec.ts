@@ -109,4 +109,71 @@ describe('temporary unschedulable status requests', () => {
     await flushPromises()
     expect(mocks.showError).not.toHaveBeenCalled()
   })
+
+  it('R35-01: late recover success from account A does not close, emit, toast, or unlock account B', async () => {
+    const recoverA = deferred()
+    const recoverB = deferred()
+    mocks.getTempUnschedulableStatus
+      .mockResolvedValueOnce(active('error-a'))
+      .mockResolvedValueOnce(active('error-b'))
+    mocks.recoverState
+      .mockReturnValueOnce(recoverA.promise)
+      .mockReturnValueOnce(recoverB.promise)
+
+    const w = await open()
+    await flushPromises()
+
+    await w.get('button.btn-primary').trigger('click')
+    expect(mocks.recoverState).toHaveBeenCalledWith(1)
+
+    await w.setProps({ account: { id: 2, name: 'second' } as Account })
+    await flushPromises()
+    expect(w.get('button.btn-primary').attributes('disabled')).toBeUndefined()
+
+    await w.get('button.btn-primary').trigger('click')
+    expect(mocks.recoverState).toHaveBeenCalledWith(2)
+    expect(w.get('button.btn-primary').attributes('disabled')).toBeDefined()
+
+    recoverA.resolve({ id: 1, name: 'first' })
+    await flushPromises()
+    expect(mocks.showSuccess).not.toHaveBeenCalled()
+    expect(w.emitted('reset')).toBeUndefined()
+    expect(w.emitted('close')).toBeUndefined()
+    expect(w.get('button.btn-primary').attributes('disabled')).toBeDefined()
+
+    recoverB.resolve({ id: 2, name: 'second' })
+    await flushPromises()
+    expect(mocks.showSuccess).toHaveBeenCalledTimes(1)
+    expect(w.emitted('reset')).toEqual([[{ id: 2, name: 'second' }]])
+    expect(w.emitted('close')).toHaveLength(1)
+  })
+
+  it('R35-02: late recover error after close, switch, or unmount does not toast or pollute resetting', async () => {
+    const recoverA = deferred()
+    const recoverB = deferred()
+    mocks.getTempUnschedulableStatus
+      .mockResolvedValueOnce(active('error-a'))
+      .mockResolvedValueOnce(active('error-b'))
+    mocks.recoverState
+      .mockReturnValueOnce(recoverA.promise)
+      .mockReturnValueOnce(recoverB.promise)
+
+    const w = await open()
+    await flushPromises()
+    await w.get('button.btn-primary').trigger('click')
+
+    await w.setProps({ account: { id: 2, name: 'second' } as Account })
+    await flushPromises()
+    await w.get('button.btn-primary').trigger('click')
+
+    recoverA.reject(new Error('late-a-error'))
+    await flushPromises()
+    expect(mocks.showError).not.toHaveBeenCalled()
+    expect(w.get('button.btn-primary').attributes('disabled')).toBeDefined()
+
+    w.unmount()
+    recoverB.reject(new Error('after-unmount-b'))
+    await flushPromises()
+    expect(mocks.showError).not.toHaveBeenCalled()
+  })
 })

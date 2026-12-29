@@ -140,7 +140,7 @@ describe('openaiSchedulerSettings upstream cost helpers', () => {
   it('parses and formats OAuth scheduling rate multiplier preserving explicit zero', () => {
     expect(parseOAuthSchedulingRateMultiplier(0)).toBe(0)
     expect(parseOAuthSchedulingRateMultiplier('0')).toBe(0)
-    expect(Object.is(parseOAuthSchedulingRateMultiplier('-0'), 0)).toBe(true)
+    expect(parseOAuthSchedulingRateMultiplier('-0')).toBeNull()
     expect(parseOAuthSchedulingRateMultiplier('0.05')).toBe(0.05)
     expect(parseOAuthSchedulingRateMultiplier('1.5')).toBe(1.5)
     expect(parseOAuthSchedulingRateMultiplier('-1')).toBeNull()
@@ -162,10 +162,23 @@ describe('openaiSchedulerSettings upstream cost helpers', () => {
     expect(oauthSchedulingRateMultiplierValid(null)).toBe(true)
     expect(oauthSchedulingRateMultiplierValid(undefined)).toBe(true)
     expect(oauthSchedulingRateMultiplierValid('-1')).toBe(false)
+    expect(oauthSchedulingRateMultiplierValid('-0')).toBe(false)
     expect(oauthSchedulingRateMultiplierValid(-0.01)).toBe(false)
     expect(oauthSchedulingRateMultiplierValid('NaN')).toBe(false)
     expect(oauthSchedulingRateMultiplierValid('Infinity')).toBe(false)
     expect(oauthSchedulingRateMultiplierValid('abc')).toBe(false)
+
+    // R36-01: strictly reject non-decimal syntax (hex, scientific notation, sign, incomplete decimals, overflow)
+    for (const bad of ['0x10', '-1e-999', '1e2', '1E2', '+1', '0.', '.5', '1.2abc', '9'.repeat(400)]) {
+      expect(parseOAuthSchedulingRateMultiplier(bad)).toBeNull()
+      expect(oauthSchedulingRateMultiplierValid(bad)).toBe(false)
+      expect(
+        schedulerOverridesValid({
+          ...defaultSchedulerOverrides(),
+          openai_advanced_scheduler_weight_load: bad,
+        }),
+      ).toBe(false)
+    }
 
     expect(formatOAuthSchedulingRateMultiplier(0)).toBe('0')
     expect(formatOAuthSchedulingRateMultiplier(0.05)).toBe('0.05')
