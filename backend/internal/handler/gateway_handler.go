@@ -389,6 +389,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					c.Request = c.Request.WithContext(ctx)
 					continue
 				case FailoverCanceled:
+					markGatewayClientCanceledStatus(c)
 					return
 				default: // FailoverExhausted
 					if fs.LastFailoverErr != nil {
@@ -509,8 +510,13 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, service.PlatformGemini, streamStarted)
 						return
 					case FailoverCanceled:
+						markGatewayClientCanceledStatus(c)
 						return
 					}
+				}
+				if isGatewayClientCanceled(c, err) {
+					markGatewayClientCanceledStatus(c)
+					return
 				}
 				wroteFallback := h.ensureForwardErrorResponse(c, streamStarted)
 				forwardFailedFields := []zap.Field{
@@ -614,6 +620,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		c.Request = c.Request.WithContext(ctx)
 	}
 
+	// 会话槽按账号维度跟踪待确认租约：仅对本次选号真实新获取/递增待确认租约的账号做失败释放，
+	// 复用已确认会话或 fail-open 时不登记释放；流式续写中已有观测用量并可能成为最终计费归属的账号
+	// 不得提前释放，直到其他账号接管最终计费或确认该账号非计费归属；成功/计费归属账号调用 ConfirmAccountSession。
+	sessionTracker := newSessionLeaseTracker(h.gatewayService, sessionKey)
+	defer sessionTracker.releaseUnserved(context.Background())
+
 	for {
 		c.Request = c.Request.WithContext(service.WithProfitVetoBudget(c.Request.Context()))
 		fs := NewFailoverState(h.maxAccountSwitches, hasBoundSession).WithAnyErrorFailover(c.Request.Context(), h.cfg)
@@ -680,6 +692,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if !streamStarted || fs.LastObservedResult == nil || lastObservedAccount == nil {
 				return
 			}
+			sessionTracker.markServed(c.Request.Context(), lastObservedAccount)
 			reqLog.Warn("gateway.stream_continuation_exhausted_bill_last_observed",
 				zap.Int64("account_id", lastObservedAccount.ID),
 				zap.Int("input_tokens", fs.LastObservedResult.Usage.InputTokens),
@@ -730,6 +743,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					c.Request = c.Request.WithContext(ctx)
 					continue
 				case FailoverCanceled:
+					markGatewayClientCanceledStatus(c)
 					return
 				default: // FailoverExhausted
 					billLastObservedAttempt()
@@ -742,6 +756,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			account := selection.Account
+			sessionTracker.track(selection)
 			setOpsSelectedAccount(c, account.ID, account.Platform)
 
 			// [DEBUG-STICKY] 打印账号选择结果
@@ -1007,6 +1022,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						currentSubscription = nil
 						fallbackUsed = true
 						retryWithFallback = true
+						// 原分组账号已确定性失败（prompt too long），先释放其待确认会话租约再走兜底分组
+						sessionTracker.releaseUnserved(c.Request.Context())
 						break
 					}
 					_ = h.antigravityGatewayService.WriteMappedClaudeError(c, account, promptTooLongErr.StatusCode, promptTooLongErr.RequestID, promptTooLongErr.Body)
@@ -1027,21 +1044,41 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					if wroteDuringForward || streamCont.Active() {
 						streamStarted = true
 					}
+					prevObservedID := fs.LastObservedAccountID
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, failoverErr, account)
-					if failoverErr.ObservedUsage != nil && fs.LastObservedAccountID == account.ID {
+					if failoverErr.ObservedUsage != nil && fs.LastObservedResult != nil && fs.LastObservedAccountID == account.ID {
 						lastObservedAccount = account
+						if prevObservedID != 0 && prevObservedID != account.ID {
+							sessionTracker.release(c.Request.Context(), prevObservedID)
+						}
 					}
 					switch action {
 					case FailoverContinue:
+						// 若当前账号已有观测用量并仍是最终计费候选归属，暂不提前释放其会话槽；
+						// 直到后续账号接管计费或最终确认非计费归属时再释放。
+						if fs.LastObservedResult == nil || fs.LastObservedAccountID != account.ID {
+							sessionTracker.release(c.Request.Context(), account.ID)
+						}
 						continue
 					case FailoverExhausted:
 						billLastObservedAttempt()
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, account.Platform, streamStarted)
 						return
 					case FailoverCanceled:
+						markGatewayClientCanceledStatus(c)
 						billLastObservedAttempt()
 						return
 					}
+				}
+				if isGatewayClientCanceled(c, err) {
+					markGatewayClientCanceledStatus(c)
+					if result != nil {
+						sessionTracker.markServed(c.Request.Context(), account)
+						submitUsage(result)
+					} else {
+						billLastObservedAttempt()
+					}
+					return
 				}
 				wroteFallback := h.ensureForwardErrorResponse(c, streamStarted)
 				forwardFailedFields := []zap.Field{
@@ -1065,6 +1102,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				// Forward 与错误一起返回的部分结果：流中断前上游已计量的 usage 照常入账。
 				// 失败转移错误（含续写中断）恒定 result=nil，已在上面的分支处理，不会走到这里重复计费。
 				if result != nil {
+					// 上游已接受并计量本次会话（流中断），确认并保留该账号会话槽
+					sessionTracker.markServed(c.Request.Context(), account)
 					submitUsage(result)
 				} else {
 					// 续写尝试以普通错误结束且自身没有观测用量：按最后一个有用量的续写中断尝试收费。
@@ -1093,6 +1132,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 
+			// 转发成功，确认并保留当前账号会话槽（同时由 defer 释放先前未计费候选账号的待确认租约）
+			sessionTracker.markServed(c.Request.Context(), account)
 			submitUsage(result)
 			return
 		}
@@ -1832,6 +1873,107 @@ func (h *GatewayHandler) ensureForwardErrorResponse(c *gin.Context, streamStarte
 	return true
 }
 
+func isGatewayClientCanceled(c *gin.Context, err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	return c != nil && c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled)
+}
+
+func markGatewayClientCanceledStatus(c *gin.Context) {
+	if c != nil && !c.Writer.Written() && !service.IsResponseCommitted(c) {
+		c.Status(statusClientClosedRequest)
+		c.Writer.WriteHeaderNow()
+	}
+}
+
+type sessionLeaseEntry struct {
+	account *service.Account
+	leases  int
+	served  bool
+}
+
+// sessionLeaseTracker 按账号维度跟踪本次请求通过 SelectAccountWithLoadAwareness 获取的
+// 待确认会话槽租约，确保：
+//   - 仅释放本次真实持有待确认租约的账号（复用已确认会话或 fail-open 时不释放）；
+//   - 确认并保留最终服务/计费归属账号的会话槽（包括流式续写耗尽后按最后观测尝试计费的账号）；
+//   - 其他未成为最终计费归属的候选账号在明确放弃或请求结束时对称释放。
+type sessionLeaseTracker struct {
+	gw        *service.GatewayService
+	sessionID string
+	entries   map[int64]*sessionLeaseEntry
+}
+
+func newSessionLeaseTracker(gw *service.GatewayService, sessionID string) *sessionLeaseTracker {
+	return &sessionLeaseTracker{
+		gw:        gw,
+		sessionID: sessionID,
+		entries:   make(map[int64]*sessionLeaseEntry),
+	}
+}
+
+func (t *sessionLeaseTracker) track(selection *service.AccountSelectionResult) {
+	if t == nil || selection == nil || selection.Account == nil || !selection.SessionLeaseAcquired {
+		return
+	}
+	entry, ok := t.entries[selection.Account.ID]
+	if !ok {
+		t.entries[selection.Account.ID] = &sessionLeaseEntry{
+			account: selection.Account,
+			leases:  1,
+		}
+		return
+	}
+	entry.account = selection.Account
+	if !entry.served {
+		entry.leases++
+	}
+}
+
+func (t *sessionLeaseTracker) release(ctx context.Context, accountID int64) {
+	if t == nil || t.gw == nil {
+		return
+	}
+	entry, ok := t.entries[accountID]
+	if !ok || entry.served {
+		return
+	}
+	for i := 0; i < entry.leases; i++ {
+		t.gw.ReleaseAccountSession(ctx, entry.account, t.sessionID)
+	}
+	delete(t.entries, accountID)
+}
+
+func (t *sessionLeaseTracker) markServed(ctx context.Context, account *service.Account) {
+	if t == nil || t.gw == nil || account == nil {
+		return
+	}
+	entry, ok := t.entries[account.ID]
+	if !ok {
+		return
+	}
+	if !entry.served {
+		entry.served = true
+		entry.leases = 0
+		t.gw.ConfirmAccountSession(ctx, entry.account, t.sessionID)
+	}
+}
+
+func (t *sessionLeaseTracker) releaseUnserved(ctx context.Context) {
+	if t == nil || t.gw == nil {
+		return
+	}
+	for accountID, entry := range t.entries {
+		if entry.served {
+			continue
+		}
+		for i := 0; i < entry.leases; i++ {
+			t.gw.ReleaseAccountSession(ctx, entry.account, t.sessionID)
+		}
+		delete(t.entries, accountID)
+	}
+}
+
 // checkClaudeCodeVersion 检查 Claude Code 客户端版本是否满足版本要求
 // 仅对已识别的 Claude Code 客户端执行，count_tokens 路径除外
 func (h *GatewayHandler) checkClaudeCodeVersion(c *gin.Context) bool {
@@ -1996,6 +2138,8 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	}
 
 	// 转发请求（不记录使用量）
+	// 注意：CountTokens 通过 SelectAccountForModel 选号，不注册会话数量限制槽位；
+	// 转发失败时绝不可调用 ReleaseAccountSession，以免误删同会话 Messages 已建立的有效会话。
 	if err := h.gatewayService.ForwardCountTokens(c.Request.Context(), c, account, parsedReq); err != nil {
 		reqLog.Error("gateway.count_tokens_forward_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		// 错误响应已在 ForwardCountTokens 中处理

@@ -29,9 +29,25 @@ type SessionLimitCache interface {
 	//   error: 操作错误
 	RegisterSession(ctx context.Context, accountID int64, sessionUUID string, maxSessions int, idleTimeout time.Duration) (allowed bool, err error)
 
+	// RegisterSessionLease 注册或续期会话活动，并区分本次调用是否持有可回滚的待确认会话租约。
+	// - 会话不存在且未达上限：写入活跃集合并登记待确认引用计数（1），返回 (allowed=true, leased=true, nil)
+	// - 会话已存在且仍处于待确认状态（并发请求尚未成功确认）：刷新时间戳并递增待确认引用计数，返回 (allowed=true, leased=true, nil)
+	// - 会话已存在且已确认（已被上游实际服务）：仅刷新时间戳，不增加待确认引用计数，返回 (allowed=true, leased=false, nil)
+	// - 会话不存在且已达上限：返回 (allowed=false, leased=false, nil)
+	// - 缓存错误（fail-open）：返回 (allowed=true, leased=false, err)，调用方不得据此释放会话
+	RegisterSessionLease(ctx context.Context, accountID int64, sessionUUID string, maxSessions int, idleTimeout time.Duration) (allowed bool, leased bool, err error)
+
+	// ConfirmSession 将会话标记为已确认（上游已实际服务/计量该会话），
+	// 清除待确认引用计数，防止后续或并发失败请求的 UnregisterSession 误删有效会话
+	ConfirmSession(ctx context.Context, accountID int64, sessionUUID string) error
+
 	// RefreshSession 刷新现有会话的时间戳
 	// 用于活跃会话保持活动状态
 	RefreshSession(ctx context.Context, accountID int64, sessionUUID string, idleTimeout time.Duration) error
+
+	// UnregisterSession 释放一次待确认会话租约；仅当待确认引用计数归零时才移除会话注册。
+	// 已确认的会话或仍有其他并发在途请求的会话不会被移除。
+	UnregisterSession(ctx context.Context, accountID int64, sessionUUID string) error
 
 	// GetActiveSessionCount 获取当前活跃会话数
 	// 返回未过期的会话数量
