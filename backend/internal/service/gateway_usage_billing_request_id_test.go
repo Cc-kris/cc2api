@@ -96,3 +96,94 @@ func TestResolveUsageBillingRequestID_BoundsOverlongIDsDeterministically(t *test
 	require.True(t, isForcedUsageBillingRequestID(audioID))
 	require.Equal(t, audioID, resolveUsageBillingRequestID(context.Background(), audioID))
 }
+
+func TestUsageBillingCommand_PreservesLegacyDedupRequestIDBounds(t *testing.T) {
+	t.Parallel()
+
+	t.Run("NormalizeUsageBillingRequestID rune boundaries", func(t *testing.T) {
+		normEmpty, legacyEmpty := NormalizeUsageBillingRequestID("   ")
+		require.Empty(t, normEmpty)
+		require.Empty(t, legacyEmpty)
+
+		exact64 := strings.Repeat("a", 64)
+		norm64, legacy64 := NormalizeUsageBillingRequestID("  " + exact64 + "  ")
+		require.Equal(t, exact64, norm64)
+		require.Empty(t, legacy64)
+
+		exact65 := strings.Repeat("b", 65)
+		norm65, legacy65 := NormalizeUsageBillingRequestID("  " + exact65 + "\n")
+		require.Equal(t, MaxUsageLogRequestIDRunes, utf8.RuneCountInString(norm65))
+		require.Equal(t, exact65, legacy65)
+
+		exact255UTF8 := strings.Repeat("请", 255)
+		norm255, legacy255 := NormalizeUsageBillingRequestID(exact255UTF8)
+		require.Equal(t, MaxUsageLogRequestIDRunes, utf8.RuneCountInString(norm255))
+		require.Equal(t, exact255UTF8, legacy255)
+
+		over255 := strings.Repeat("c", 256)
+		norm256, legacy256 := NormalizeUsageBillingRequestID(over255)
+		require.Equal(t, MaxUsageLogRequestIDRunes, utf8.RuneCountInString(norm256))
+		require.Empty(t, legacy256, "VARCHAR(255) legacy column could never store >255 runes")
+	})
+
+	t.Run("UsageBillingCommand.Normalize is idempotent and preserves legacy keys without altering fingerprint", func(t *testing.T) {
+		rawReq := "client:" + strings.Repeat("legacy-req-", 7)   // 84 runes (65..255)
+		rawSkip := "gcache:create:" + strings.Repeat("skip-", 14) // 84 runes (65..255)
+		wantReq, wantLegacyReq := NormalizeUsageBillingRequestID(rawReq)
+		wantSkip, wantLegacySkip := NormalizeUsageBillingRequestID(rawSkip)
+		require.Equal(t, rawReq, wantLegacyReq)
+		require.Equal(t, rawSkip, wantLegacySkip)
+
+		cmd := &UsageBillingCommand{
+			RequestID:              "  " + rawReq + "  ",
+			SkipIfAppliedRequestID: "  " + rawSkip + "  ",
+			APIKeyID:               7,
+			UserID:                 3,
+			AccountID:              9,
+			BalanceCost:            1.25,
+		}
+		preUpgradeFingerprint := buildUsageBillingFingerprint(cmd)
+
+		cmd.Normalize()
+		require.Equal(t, wantReq, cmd.RequestID)
+		require.Equal(t, rawReq, cmd.LegacyRequestID)
+		require.Equal(t, wantSkip, cmd.SkipIfAppliedRequestID)
+		require.Equal(t, rawSkip, cmd.LegacySkipIfAppliedRequestID)
+		require.Equal(t, preUpgradeFingerprint, cmd.RequestFingerprint)
+
+		// Second Normalize (e.g. inside UsageBillingRepository.Apply) must keep legacy keys intact.
+		cmd.Normalize()
+		require.Equal(t, wantReq, cmd.RequestID)
+		require.Equal(t, rawReq, cmd.LegacyRequestID)
+		require.Equal(t, wantSkip, cmd.SkipIfAppliedRequestID)
+		require.Equal(t, rawSkip, cmd.LegacySkipIfAppliedRequestID)
+		require.Equal(t, preUpgradeFingerprint, cmd.RequestFingerprint)
+
+		// Over-255-rune raw keys drop LegacyRequestID.
+		over := &UsageBillingCommand{RequestID: strings.Repeat("z", 260), SkipIfAppliedRequestID: strings.Repeat("y", 260)}
+		over.Normalize()
+		require.Equal(t, MaxUsageLogRequestIDRunes, utf8.RuneCountInString(over.RequestID))
+		require.Empty(t, over.LegacyRequestID)
+		require.Equal(t, MaxUsageLogRequestIDRunes, utf8.RuneCountInString(over.SkipIfAppliedRequestID))
+		require.Empty(t, over.LegacySkipIfAppliedRequestID)
+	})
+
+	t.Run("resolveUsageBillingRequestIDPair propagates legacy key through buildUsageBillingCommand", func(t *testing.T) {
+		rawClientID := strings.Repeat("client-trace-", 6) // 78 runes -> "client:..." = 85 runes
+		ctx := context.WithValue(context.Background(), ctxkey.ClientRequestID, rawClientID)
+		normID, legacyID := resolveUsageBillingRequestIDPair(ctx, "resp_ignored")
+		require.Equal(t, MaxUsageLogRequestIDRunes, utf8.RuneCountInString(normID))
+		require.Equal(t, "client:"+rawClientID, legacyID)
+
+		cmd := buildUsageBillingCommand(normID, nil, &postUsageBillingParams{
+			Cost:                   &CostBreakdown{TotalCost: 1.5, ActualCost: 1.5},
+			User:                   &User{ID: 1},
+			APIKey:                 &APIKey{ID: 2},
+			Account:                &Account{ID: 3, Type: AccountTypeAPIKey},
+			BillingLegacyRequestID: legacyID,
+		})
+		require.NotNil(t, cmd)
+		require.Equal(t, normID, cmd.RequestID)
+		require.Equal(t, "client:"+rawClientID, cmd.LegacyRequestID)
+	})
+}

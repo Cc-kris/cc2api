@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -410,6 +411,104 @@ func TestUsageLogPrepareAndInsert_BoundsOverlongRequestIDsAcrossPaths(t *testing
 		require.False(t, inserted)
 		require.Equal(t, int64(77), log.ID)
 		require.Equal(t, wantReqID, log.RequestID)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestUsageLogAuditFilters_NormalizesOverlongUpstreamRequestID(t *testing.T) {
+	t.Parallel()
+
+	rawOverlong := "  magpie-upstream-req-" + strings.Repeat("u", 160) + "  " // > 128 runes
+	wantStored := normalizeUsageLogRequestID(rawOverlong, usageLogUpstreamRequestIDMaxRunes)
+	require.Equal(t, usageLogUpstreamRequestIDMaxRunes, utf8.RuneCountInString(wantStored))
+
+	// Confirm the filter key equals the exact value persisted by prepareUsageLogInsert.
+	up := rawOverlong
+	prepared := prepareUsageLogInsert(&service.UsageLog{
+		UserID:    1,
+		APIKeyID:  2,
+		AccountID: 3,
+		RequestID: "req-1",
+		Model:     "gpt-5",
+		UsageAuditFields: service.UsageAuditFields{
+			UpstreamRequestID: &up,
+		},
+		CreatedAt: time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC),
+	})
+	upArg, ok := prepared.args[len(prepared.args)-3].(sql.NullString)
+	require.True(t, ok)
+	require.True(t, upArg.Valid)
+	require.Equal(t, wantStored, upArg.String)
+
+	t.Run("appendUsageLogAuditWhereConditions normalizes overlong upstream_request_id", func(t *testing.T) {
+		conditions, args := appendUsageLogAuditWhereConditions(nil, nil, UsageLogFilters{
+			UpstreamRequestID: rawOverlong,
+		})
+		require.Equal(t, []string{"upstream_request_id = $1"}, conditions)
+		require.Equal(t, []any{wantStored}, args)
+
+		// Short values pass through trimmed verbatim.
+		shortConds, shortArgs := appendUsageLogAuditWhereConditions(nil, nil, UsageLogFilters{
+			UpstreamRequestID: "  req_short_123  ",
+		})
+		require.Equal(t, []string{"upstream_request_id = $1"}, shortConds)
+		require.Equal(t, []any{"req_short_123"}, shortArgs)
+
+		// Blank values add no filter condition.
+		emptyConds, emptyArgs := appendUsageLogAuditWhereConditions(nil, nil, UsageLogFilters{
+			UpstreamRequestID: "   \t  ",
+		})
+		require.Empty(t, emptyConds)
+		require.Empty(t, emptyArgs)
+	})
+
+	t.Run("ListWithFilters and GetStatsWithFilters bind normalized 128-rune upstream_request_id", func(t *testing.T) {
+		var captured []string
+		db, mock := newUsageLogSQLCapturingMock(t, &captured)
+		repo := &usageLogRepository{sql: db}
+
+		mock.ExpectQuery("SELECT COUNT").
+			WithArgs(wantStored).
+			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(0)))
+		mock.ExpectQuery("SELECT").
+			WithArgs(wantStored, 20, 0).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}))
+
+		logs, page, err := repo.ListWithFilters(
+			context.Background(),
+			pagination.PaginationParams{Page: 1, PageSize: 20},
+			UsageLogFilters{UpstreamRequestID: rawOverlong},
+		)
+		require.NoError(t, err)
+		require.Empty(t, logs)
+		require.NotNil(t, page)
+		require.Equal(t, int64(0), page.Total)
+
+		mock.ExpectQuery("SELECT").
+			WithArgs(wantStored).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"total_requests", "total_input_tokens", "total_output_tokens",
+				"total_cache_tokens", "total_cache_creation_tokens", "total_cache_read_tokens",
+				"total_cost", "total_actual_cost", "total_account_cost", "avg_duration_ms",
+			}).AddRow(int64(1), int64(10), int64(5), int64(0), int64(0), int64(0), 0.1, 0.1, 0.1, 50.0))
+		// GetStatsWithFilters also runs 3 best-effort endpoint breakdown queries.
+		for range 3 {
+			mock.ExpectQuery("SELECT").
+				WillReturnRows(sqlmock.NewRows([]string{"endpoint", "requests", "total_tokens", "cost", "actual_cost"}))
+		}
+
+		stats, err := repo.GetStatsWithFilters(
+			context.Background(),
+			UsageLogFilters{UpstreamRequestID: rawOverlong},
+		)
+		require.NoError(t, err)
+		require.NotNil(t, stats)
+		require.Equal(t, int64(1), stats.TotalRequests)
+
+		require.GreaterOrEqual(t, len(captured), 3)
+		for _, q := range captured[:3] {
+			require.Contains(t, q, "upstream_request_id = $1")
+		}
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }

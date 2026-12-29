@@ -3603,7 +3603,7 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 // upstream_request_id 精确匹配（走迁移 231 的部分索引）；upstream_model_mismatch 为 true 时走迁移 232 的部分索引。
 // mismatch=false 只匹配明确比较过且一致的行，不含未观测（NULL）的行。
 func appendUsageLogAuditWhereConditions(conditions []string, args []any, filters UsageLogFilters) ([]string, []any) {
-	if upstreamRequestID := strings.TrimSpace(filters.UpstreamRequestID); upstreamRequestID != "" {
+	if upstreamRequestID := normalizeUsageLogRequestID(filters.UpstreamRequestID, usageLogUpstreamRequestIDMaxRunes); upstreamRequestID != "" {
 		conditions = append(conditions, fmt.Sprintf("upstream_request_id = $%d", len(args)+1))
 		args = append(args, upstreamRequestID)
 	}

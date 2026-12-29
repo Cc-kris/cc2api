@@ -10021,12 +10021,15 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	// Create usage log
 	durationMs := int(result.Duration.Milliseconds())
 	accountRateMultiplier := account.BillingRateMultiplier()
-	requestID := strings.TrimSpace(result.ForcedBillingRequestID)
-	if !isForcedUsageBillingRequestID(requestID) {
-		requestID = input.grokVideoSettlementID
+	rawRequestID := strings.TrimSpace(result.ForcedBillingRequestID)
+	if !isForcedUsageBillingRequestID(rawRequestID) {
+		rawRequestID = strings.TrimSpace(input.grokVideoSettlementID)
 	}
-	if requestID == "" {
-		requestID = resolveUsageBillingRequestID(ctx, result.RequestID)
+	var requestID, legacyRequestID string
+	if rawRequestID != "" {
+		requestID, legacyRequestID = NormalizeUsageBillingRequestID(rawRequestID)
+	} else {
+		requestID, legacyRequestID = resolveUsageBillingRequestIDPair(ctx, result.RequestID)
 	}
 
 	// 确定 RequestedModel（渠道映射前的原始模型）
@@ -10246,8 +10249,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		RequestFingerprint:    input.grokVideoSettlementID,
 		IsSubscriptionBill:    isSubscriptionBilling,
 		AccountRateMultiplier: accountRateMultiplier,
-		APIKeyService:         input.APIKeyService,
-		Platform:              PlatformFromAPIKey(apiKey),
+		APIKeyService:          input.APIKeyService,
+		Platform:               PlatformFromAPIKey(apiKey),
+		BillingLegacyRequestID: legacyRequestID,
 	}, s.billingDeps(), s.usageBillingRepo)
 
 	if input.grokVideoSettlementID != "" && (billingErr != nil || !applied) {
