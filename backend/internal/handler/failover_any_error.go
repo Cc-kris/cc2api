@@ -44,7 +44,7 @@ func anyErrorSameAccountRetryLimit(ctx context.Context, cfg *config.Config, fail
 
 // anyErrorSameAccountRetryLimitEnabled 在已确认开关生效时计算同账号重试次数。
 func anyErrorSameAccountRetryLimitEnabled(cfg *config.Config, failoverErr *service.UpstreamFailoverError) int {
-	if cfg == nil || failoverErr == nil || failoverErr.IsCredentialFailure() || failoverErr.SafeToFailoverAfterWrite || failoverErr.SameAccountRetryBudgetExhausted || failoverErr.Reason == service.GatewayFailureReasonPoolStatus || isDeterministicAccountError(failoverErr) {
+	if cfg == nil || failoverErr == nil || failoverErr.IsCredentialFailure() || failoverErr.SafeToFailoverAfterWrite || failoverErr.SameAccountRetryBudgetExhausted || failoverErr.Reason == service.GatewayFailureReasonPoolStatus || failoverErr.Reason == service.GatewayFailureReasonNonJSONResponse || isDeterministicAccountError(failoverErr) {
 		return 0
 	}
 	n := cfg.Gateway.FailoverSameAccountRetries
@@ -83,7 +83,9 @@ func sameAccountRetryLimit(ctx context.Context, cfg *config.Config, account *ser
 // explicitly classified stream/pre-output/auth failures.
 func isPoolHTTPStatusFailure(account *service.Account, failure *service.UpstreamFailoverError) bool {
 	return account != nil && account.IsPoolMode() && failure != nil && failure.StatusCode >= 400 &&
-		(failure.Reason == service.GatewayFailureReasonPoolStatus || (failure.Reason == "" && failure.Stage == "" && len(failure.ResponseBody) > 0))
+		(failure.Reason == service.GatewayFailureReasonPoolStatus ||
+			failure.Reason == service.GatewayFailureReasonNonJSONResponse ||
+			(failure.Reason == "" && failure.Stage == "" && len(failure.ResponseBody) > 0))
 }
 
 // shouldRespectOAuth429StormStop 在 FailoverOnAnyError 模式下关闭 429 风暴提前终止，

@@ -127,3 +127,129 @@ func TestSessionLimitCache_UnregisterSession_IdempotentAndIsolated(t *testing.T)
 	require.NoError(t, err)
 	require.True(t, active)
 }
+
+func TestSessionLimitCache_ConfirmedSessionNotRemovedBySubsequentFailedRequest(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	cache := NewSessionLimitCache(rdb, 5)
+	const accountID = int64(203)
+	idleTimeout := 5 * time.Minute
+
+	// 请求 A 首次登记并成功确认会话 S
+	allowed, leased, err := cache.RegisterSessionLease(ctx, accountID, "session-S", 1, idleTimeout)
+	require.NoError(t, err)
+	require.True(t, allowed)
+	require.True(t, leased)
+	require.NoError(t, cache.ConfirmSession(ctx, accountID, "session-S"))
+
+	// 后续请求 B 复用已确认会话 S：不获取待确认租约
+	allowed, leased, err = cache.RegisterSessionLease(ctx, accountID, "session-S", 1, idleTimeout)
+	require.NoError(t, err)
+	require.True(t, allowed)
+	require.False(t, leased, "复用已确认会话不得获取可删除租约")
+
+	// 即使误调用 UnregisterSession，已确认会话 S 仍必须保留
+	require.NoError(t, cache.UnregisterSession(ctx, accountID, "session-S"))
+	active, err := cache.IsSessionActive(ctx, accountID, "session-S")
+	require.NoError(t, err)
+	require.True(t, active, "已成功会话 S 再次请求失败后原有会话仍须存在")
+
+	count, err := cache.GetActiveSessionCount(ctx, accountID)
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+
+	// max_sessions=1 依然阻止新会话挤占
+	allowed, leased, err = cache.RegisterSessionLease(ctx, accountID, "session-other", 1, idleTimeout)
+	require.NoError(t, err)
+	require.False(t, allowed)
+	require.False(t, leased)
+}
+
+func TestSessionLimitCache_ConcurrentSessionOneFailsOneSucceedsPreservesSession(t *testing.T) {
+	ctx := context.Background()
+	idleTimeout := 5 * time.Minute
+
+	t.Run("second_fails_while_first_inflight_then_first_confirms", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		t.Cleanup(func() { _ = rdb.Close() })
+		cache := NewSessionLimitCache(rdb, 5)
+		const accountID = int64(204)
+
+		allowedA, leasedA, err := cache.RegisterSessionLease(ctx, accountID, "session-S", 1, idleTimeout)
+		require.NoError(t, err)
+		require.True(t, allowedA && leasedA)
+
+		allowedB, leasedB, err := cache.RegisterSessionLease(ctx, accountID, "session-S", 1, idleTimeout)
+		require.NoError(t, err)
+		require.True(t, allowedB && leasedB)
+
+		// B 失败释放一次计数（2 -> 1），A 仍在运行中，会话不得被删除
+		require.NoError(t, cache.UnregisterSession(ctx, accountID, "session-S"))
+		active, err := cache.IsSessionActive(ctx, accountID, "session-S")
+		require.NoError(t, err)
+		require.True(t, active)
+
+		// A 成功确认后会话永久保留直至空闲超时
+		require.NoError(t, cache.ConfirmSession(ctx, accountID, "session-S"))
+		active, err = cache.IsSessionActive(ctx, accountID, "session-S")
+		require.NoError(t, err)
+		require.True(t, active)
+	})
+
+	t.Run("first_confirms_then_second_fails", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		t.Cleanup(func() { _ = rdb.Close() })
+		cache := NewSessionLimitCache(rdb, 5)
+		const accountID = int64(205)
+
+		allowedA, leasedA, err := cache.RegisterSessionLease(ctx, accountID, "session-S", 1, idleTimeout)
+		require.NoError(t, err)
+		require.True(t, allowedA && leasedA)
+
+		allowedB, leasedB, err := cache.RegisterSessionLease(ctx, accountID, "session-S", 1, idleTimeout)
+		require.NoError(t, err)
+		require.True(t, allowedB && leasedB)
+
+		// A 先成功确认，随后 B 失败释放 -> 不得删除已确认会话
+		require.NoError(t, cache.ConfirmSession(ctx, accountID, "session-S"))
+		require.NoError(t, cache.UnregisterSession(ctx, accountID, "session-S"))
+
+		active, err := cache.IsSessionActive(ctx, accountID, "session-S")
+		require.NoError(t, err)
+		require.True(t, active)
+	})
+
+	t.Run("both_concurrent_requests_fail_frees_slot", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		t.Cleanup(func() { _ = rdb.Close() })
+		cache := NewSessionLimitCache(rdb, 5)
+		const accountID = int64(206)
+
+		_, _, err := cache.RegisterSessionLease(ctx, accountID, "session-S", 1, idleTimeout)
+		require.NoError(t, err)
+		_, _, err = cache.RegisterSessionLease(ctx, accountID, "session-S", 1, idleTimeout)
+		require.NoError(t, err)
+
+		// 第一次释放后仍在途
+		require.NoError(t, cache.UnregisterSession(ctx, accountID, "session-S"))
+		active, err := cache.IsSessionActive(ctx, accountID, "session-S")
+		require.NoError(t, err)
+		require.True(t, active)
+
+		// 第二次释放归零，会话释放，新会话可进入
+		require.NoError(t, cache.UnregisterSession(ctx, accountID, "session-S"))
+		active, err = cache.IsSessionActive(ctx, accountID, "session-S")
+		require.NoError(t, err)
+		require.False(t, active)
+
+		allowedNew, leasedNew, err := cache.RegisterSessionLease(ctx, accountID, "session-new", 1, idleTimeout)
+		require.NoError(t, err)
+		require.True(t, allowedNew && leasedNew)
+	})
+}

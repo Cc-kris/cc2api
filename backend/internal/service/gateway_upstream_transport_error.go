@@ -120,6 +120,16 @@ func tempUnscheduleAccountForTransportError(ctx context.Context, repo AccountRep
 	)
 }
 
+// isGatewayRequestCanceled reports whether the transport failure occurred on a
+// client-canceled request (either err wraps context.Canceled or the request
+// context itself has already been canceled).
+func isGatewayRequestCanceled(ctx context.Context, c *gin.Context, err error) bool {
+	return isClientCanceledTransportError(ctx, err) ||
+		errors.Is(err, context.Canceled) ||
+		(ctx != nil && errors.Is(ctx.Err(), context.Canceled)) ||
+		(c != nil && c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled))
+}
+
 // handleUpstreamTransportError handles a transport-level upstream failure on
 // the Anthropic/Bedrock/compat forward paths (Do/DoWithTLS returned a non-HTTP
 // error: proxy / DNS / TCP / TLS). It:
@@ -136,12 +146,12 @@ func tempUnscheduleAccountForTransportError(ctx context.Context, repo AccountRep
 //     DNS/routing) temporarily unschedules the account for 10 minutes via
 //     tempUnscheduleAccountForTransportError (independent of OpenAI's
 //     V12-R03 disable_openai_transport_error_cooldown toggle);
-//  5. returns *UpstreamFailoverError (502) without writing to the response so
-//     the handler owns failover or protocol-correct final error rendering.
+//  5. returns *UpstreamFailoverError (502) with SameAccountRetryBudgetExhausted
+//     so failover switches accounts immediately without same-account retry
+//     (even when failover_on_any_error is enabled), and without writing to the
+//     response so the handler owns failover or protocol-correct error rendering.
 func (s *GatewayService) handleUpstreamTransportError(ctx context.Context, c *gin.Context, account *Account, err error, event OpsUpstreamErrorEvent) error {
-	if isClientCanceledTransportError(ctx, err) || errors.Is(err, context.Canceled) ||
-		(ctx != nil && errors.Is(ctx.Err(), context.Canceled)) ||
-		(c != nil && c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled)) {
+	if isGatewayRequestCanceled(ctx, c, err) {
 		return err
 	}
 
@@ -173,7 +183,53 @@ func (s *GatewayService) handleUpstreamTransportError(ctx context.Context, c *gi
 	}
 
 	return &UpstreamFailoverError{
-		StatusCode:   http.StatusBadGateway,
-		ResponseBody: gatewayTransportFailoverBody,
+		StatusCode:                      http.StatusBadGateway,
+		ResponseBody:                    gatewayTransportFailoverBody,
+		SameAccountRetryBudgetExhausted: true,
 	}
+}
+
+// handleInternalRetryTransportError handles transport errors from Forward's
+// internal business-fallback retries (thinking signature downgrade, tool
+// signature downgrade, and budget rectifier).
+//
+// Returns canceled=true when the client canceled the request (no Ops event and
+// no account eviction; caller should stop and return err instead of rendering a
+// stale 400). Otherwise records the Ops error event and applies the shared
+// persistent transport classifier to evict broken proxies/endpoints, while
+// preserving the caller's fallback to the original 400 response.
+func (s *GatewayService) handleInternalRetryTransportError(ctx context.Context, c *gin.Context, account *Account, err error, event OpsUpstreamErrorEvent) (canceled bool) {
+	if isGatewayRequestCanceled(ctx, c, err) {
+		return true
+	}
+
+	safeErr := sanitizeUpstreamErrorMessage(err.Error())
+	if account != nil {
+		event.Platform = account.Platform
+		event.AccountID = account.ID
+		event.AccountName = account.Name
+		event.ProxyID, event.ProxyName = opsUpstreamProxyAttribution(account)
+	}
+	event.UpstreamStatusCode = 0
+	if event.Kind == "" {
+		event.Kind = "request_error"
+	}
+	event.Message = safeErr
+	appendOpsUpstreamError(c, event)
+
+	if errors.Is(err, context.DeadlineExceeded) &&
+		((ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) ||
+			(c != nil && c.Request != nil && errors.Is(c.Request.Context().Err(), context.DeadlineExceeded))) {
+		return false
+	}
+
+	if s != nil && ctx != nil {
+		s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
+	}
+
+	if classifyUpstreamTransportError(err).Persistent && s != nil {
+		tempUnscheduleAccountForTransportError(ctx, s.accountRepo, account, safeErr)
+	}
+
+	return false
 }

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -122,6 +123,7 @@ func TestHandleUpstreamTransportError_TransientFailsOverWithoutEviction(t *testi
 	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
 	require.Equal(t, string(gatewayTransportFailoverBody), string(failoverErr.ResponseBody))
 	require.True(t, failoverErr.ShouldRetryNextAccount())
+	require.True(t, failoverErr.SameAccountRetryBudgetExhausted, "transient transport failover must block same-account retry even under failover_on_any_error")
 	require.Zero(t, repo.calls, "transient error must not evict account")
 	require.False(t, c.Writer.Written(), "handler owns the response; service must not write on transport failover")
 	require.Empty(t, rec.Body.String())
@@ -427,10 +429,280 @@ func TestForwardAsChatCompletions_UpstreamTransportError_FailoverAndEviction(t *
 			var failoverErr *UpstreamFailoverError
 			require.ErrorAs(t, err, &failoverErr)
 			require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+			require.True(t, failoverErr.SameAccountRetryBudgetExhausted)
 			require.Equal(t, tc.wantEvicts, repo.calls)
 			require.False(t, c.Writer.Written())
 			require.Empty(t, rec.Body.String())
 			requireSingleOpsTransportEvent(t, c, account, "https://api.anthropic.com/v1/messages", false)
 		})
 	}
+}
+
+type rectifierSettingRepoStub struct {
+	SettingRepository
+}
+
+func (rectifierSettingRepoStub) GetValue(_ context.Context, _ string) (string, error) {
+	return "", ErrSettingNotFound
+}
+
+func (rectifierSettingRepoStub) GetMultiple(_ context.Context, _ []string) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+
+type scriptedSequenceHTTPUpstream struct {
+	responses []struct {
+		resp *http.Response
+		err  error
+	}
+	calls int
+}
+
+func (u *scriptedSequenceHTTPUpstream) Do(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return u.next()
+}
+
+func (u *scriptedSequenceHTTPUpstream) DoWithTLS(_ *http.Request, _ string, _ int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.next()
+}
+
+func (u *scriptedSequenceHTTPUpstream) next() (*http.Response, error) {
+	idx := u.calls
+	u.calls++
+	if idx >= len(u.responses) {
+		return nil, errors.New("unexpected extra upstream call")
+	}
+	return u.responses[idx].resp, u.responses[idx].err
+}
+
+func hasOpsEventKind(c *gin.Context, kind string) bool {
+	raw, ok := c.Get(OpsUpstreamErrorsKey)
+	if !ok {
+		return false
+	}
+	events, ok := raw.([]*OpsUpstreamErrorEvent)
+	if !ok {
+		return false
+	}
+	for _, ev := range events {
+		if ev != nil && ev.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func TestForward_InternalRectifierRetries_UpstreamTransportErrorClassificationAndCancel(t *testing.T) {
+	newServiceAndAccount := func(upstream HTTPUpstream, repo AccountRepository) (*GatewayService, *Account) {
+		settingSvc := &SettingService{settingRepo: rectifierSettingRepoStub{}}
+		svc := &GatewayService{
+			accountRepo:    repo,
+			httpUpstream:   upstream,
+			settingService: settingSvc,
+			cfg: &config.Config{
+				Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}},
+			},
+		}
+		acc := newTestAccountWithProxy(401, AccountTypeOAuth, map[string]any{
+			"access_token": "tok-rectifier-test",
+		})
+		return svc, acc
+	}
+
+	http400 := func(msg string) *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"invalid_request_error","message":"` + msg + `"}}`)),
+		}
+	}
+
+	t.Run("thinking_signature_retry_persistent_evicts_and_preserves_400", func(t *testing.T) {
+		repo := &transportTempUnschedRepoStub{}
+		upstream := &scriptedSequenceHTTPUpstream{
+			responses: []struct {
+				resp *http.Response
+				err  error
+			}{
+				{resp: http400("Invalid signature in thinking block")},
+				{err: errors.New(`dial tcp 10.0.0.1:443: connect: connection refused`)},
+			},
+		}
+		svc, acc := newServiceAndAccount(upstream, repo)
+		c, rec := newTransportErrorTestGin(t, "/v1/messages")
+		body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":1024,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`)
+
+		res, err := svc.Forward(context.Background(), c, acc, &ParsedRequest{Body: body, Model: "claude-sonnet-4-5"})
+		require.Nil(t, res)
+		var failoverErr *UpstreamFailoverError
+		require.ErrorAs(t, err, &failoverErr)
+		require.Equal(t, http.StatusBadRequest, failoverErr.StatusCode, "业务降级重试失败必须保留返回原 400 的语义")
+		require.Contains(t, string(failoverErr.ResponseBody), "Invalid signature in thinking block")
+		require.Equal(t, 2, upstream.calls)
+		require.Equal(t, 1, repo.calls, "持久传输故障必须摘号")
+		require.True(t, hasOpsEventKind(c, "signature_retry_request_error"))
+		require.False(t, c.Writer.Written())
+		_ = rec
+	})
+
+	t.Run("thinking_signature_retry_transient_keeps_schedulable_and_preserves_400", func(t *testing.T) {
+		repo := &transportTempUnschedRepoStub{}
+		upstream := &scriptedSequenceHTTPUpstream{
+			responses: []struct {
+				resp *http.Response
+				err  error
+			}{
+				{resp: http400("Invalid signature in thinking block")},
+				{err: errors.New(`Post "https://api.anthropic.com/v1/messages": EOF`)},
+			},
+		}
+		svc, acc := newServiceAndAccount(upstream, repo)
+		c, _ := newTransportErrorTestGin(t, "/v1/messages")
+		body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":1024,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`)
+
+		res, err := svc.Forward(context.Background(), c, acc, &ParsedRequest{Body: body, Model: "claude-sonnet-4-5"})
+		require.Nil(t, res)
+		var failoverErr *UpstreamFailoverError
+		require.ErrorAs(t, err, &failoverErr)
+		require.Equal(t, http.StatusBadRequest, failoverErr.StatusCode)
+		require.Equal(t, 2, upstream.calls)
+		require.Zero(t, repo.calls, "瞬时传输故障不得摘号")
+		require.True(t, hasOpsEventKind(c, "signature_retry_request_error"))
+	})
+
+	t.Run("thinking_signature_retry_canceled_skips_ops_and_eviction", func(t *testing.T) {
+		repo := &transportTempUnschedRepoStub{}
+		upstream := &scriptedSequenceHTTPUpstream{
+			responses: []struct {
+				resp *http.Response
+				err  error
+			}{
+				{resp: http400("Invalid signature in thinking block")},
+				{err: context.Canceled},
+			},
+		}
+		svc, acc := newServiceAndAccount(upstream, repo)
+		c, rec := newTransportErrorTestGin(t, "/v1/messages")
+		body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":1024,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`)
+
+		res, err := svc.Forward(context.Background(), c, acc, &ParsedRequest{Body: body, Model: "claude-sonnet-4-5"})
+		require.Nil(t, res)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 2, upstream.calls)
+		require.Zero(t, repo.calls, "客户端取消不得摘号")
+		require.False(t, hasOpsEventKind(c, "signature_retry_request_error"), "客户端取消不得记传输错误 Ops")
+		require.False(t, hasOpsEventKind(c, "http_error"), "客户端取消不得继续写入原 400 Ops")
+		require.False(t, c.Writer.Written())
+		require.Empty(t, rec.Body.String())
+	})
+
+	t.Run("tool_downgrade_retry_persistent_evicts_and_preserves_400", func(t *testing.T) {
+		repo := &transportTempUnschedRepoStub{}
+		upstream := &scriptedSequenceHTTPUpstream{
+			responses: []struct {
+				resp *http.Response
+				err  error
+			}{
+				{resp: http400("Invalid signature in thinking block")},
+				{resp: http400("Invalid signature in tool_use block")},
+				{err: errors.New(`dial tcp: lookup dead-proxy.invalid: no such host`)},
+			},
+		}
+		svc, acc := newServiceAndAccount(upstream, repo)
+		c, rec := newTransportErrorTestGin(t, "/v1/messages")
+		body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":1024,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`)
+
+		res, err := svc.Forward(context.Background(), c, acc, &ParsedRequest{Body: body, Model: "claude-sonnet-4-5"})
+		require.Nil(t, res)
+		var failoverErr *UpstreamFailoverError
+		require.ErrorAs(t, err, &failoverErr)
+		require.Equal(t, http.StatusBadRequest, failoverErr.StatusCode, "工具降级重试失败必须保留返回阶段一 400 的语义")
+		require.Contains(t, string(failoverErr.ResponseBody), "Invalid signature in tool_use block")
+		require.Equal(t, 3, upstream.calls)
+		require.Equal(t, 1, repo.calls, "工具降级重试遇持久故障必须摘号")
+		require.True(t, hasOpsEventKind(c, "signature_retry_tools_request_error"))
+		require.False(t, c.Writer.Written())
+		_ = rec
+	})
+
+	t.Run("tool_downgrade_retry_canceled_skips_ops_and_eviction", func(t *testing.T) {
+		repo := &transportTempUnschedRepoStub{}
+		upstream := &scriptedSequenceHTTPUpstream{
+			responses: []struct {
+				resp *http.Response
+				err  error
+			}{
+				{resp: http400("Invalid signature in thinking block")},
+				{resp: http400("Invalid signature in tool_use block")},
+				{err: &url.Error{Op: "Post", URL: "https://api.anthropic.com/v1/messages", Err: context.Canceled}},
+			},
+		}
+		svc, acc := newServiceAndAccount(upstream, repo)
+		c, rec := newTransportErrorTestGin(t, "/v1/messages")
+		body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":1024,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`)
+
+		res, err := svc.Forward(context.Background(), c, acc, &ParsedRequest{Body: body, Model: "claude-sonnet-4-5"})
+		require.Nil(t, res)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 3, upstream.calls)
+		require.Zero(t, repo.calls)
+		require.False(t, hasOpsEventKind(c, "signature_retry_tools_request_error"), "工具降级重试遇 context.Canceled 不得记 Ops")
+		require.False(t, hasOpsEventKind(c, "http_error"))
+		require.False(t, c.Writer.Written())
+		require.Empty(t, rec.Body.String())
+	})
+
+	t.Run("budget_rectifier_retry_persistent_evicts_and_preserves_400", func(t *testing.T) {
+		repo := &transportTempUnschedRepoStub{}
+		upstream := &scriptedSequenceHTTPUpstream{
+			responses: []struct {
+				resp *http.Response
+				err  error
+			}{
+				{resp: http400("thinking.budget_tokens: Input should be greater than or equal to 1024")},
+				{err: errors.New(`socks connect: username/password authentication failed`)},
+			},
+		}
+		svc, acc := newServiceAndAccount(upstream, repo)
+		c, rec := newTransportErrorTestGin(t, "/v1/messages")
+		body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":512,"thinking":{"type":"enabled","budget_tokens":256},"messages":[{"role":"user","content":"hi"}]}`)
+
+		res, err := svc.Forward(context.Background(), c, acc, &ParsedRequest{Body: body, Model: "claude-sonnet-4-5"})
+		require.Nil(t, res)
+		var failoverErr *UpstreamFailoverError
+		require.ErrorAs(t, err, &failoverErr)
+		require.Equal(t, http.StatusBadRequest, failoverErr.StatusCode, "预算修正重试失败必须保留返回原 400 的语义")
+		require.Contains(t, string(failoverErr.ResponseBody), "budget_tokens")
+		require.Equal(t, 2, upstream.calls)
+		require.Equal(t, 1, repo.calls, "预算修正重试遇持久故障必须摘号")
+		require.True(t, hasOpsEventKind(c, "budget_rectifier_retry_request_error"))
+		require.False(t, c.Writer.Written())
+		_ = rec
+	})
+
+	t.Run("budget_rectifier_retry_canceled_skips_ops_and_eviction", func(t *testing.T) {
+		repo := &transportTempUnschedRepoStub{}
+		upstream := &scriptedSequenceHTTPUpstream{
+			responses: []struct {
+				resp *http.Response
+				err  error
+			}{
+				{resp: http400("thinking.budget_tokens: Input should be greater than or equal to 1024")},
+				{err: context.Canceled},
+			},
+		}
+		svc, acc := newServiceAndAccount(upstream, repo)
+		c, rec := newTransportErrorTestGin(t, "/v1/messages")
+		body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":512,"thinking":{"type":"enabled","budget_tokens":256},"messages":[{"role":"user","content":"hi"}]}`)
+
+		res, err := svc.Forward(context.Background(), c, acc, &ParsedRequest{Body: body, Model: "claude-sonnet-4-5"})
+		require.Nil(t, res)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 2, upstream.calls)
+		require.Zero(t, repo.calls)
+		require.False(t, hasOpsEventKind(c, "budget_rectifier_retry_request_error"))
+		require.False(t, hasOpsEventKind(c, "http_error"))
+		require.False(t, c.Writer.Written())
+		require.Empty(t, rec.Body.String())
+	})
 }

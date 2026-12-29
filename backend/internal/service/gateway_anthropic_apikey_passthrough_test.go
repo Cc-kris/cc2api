@@ -1571,10 +1571,111 @@ func TestGatewayService_AnthropicPassthrough_NonStreamingNonJSON2xxFailover(t *t
 				require.Equal(t, "text/plain; charset=utf-8", failoverErr.ResponseHeaders.Get("Content-Type"))
 				require.Equal(t, "rid-pass-nonjson", failoverErr.ResponseHeaders.Get("X-Request-Id"))
 				require.Equal(t, "12", failoverErr.ResponseHeaders.Get("Retry-After"))
+				require.Equal(t, GatewayFailureReasonNonJSONResponse, failoverErr.Reason)
 				require.Equal(t, tc.wantRetry, failoverErr.RetryableOnSameAccount)
+				require.Equal(t, !tc.wantRetry, failoverErr.SameAccountRetryBudgetExhausted)
 				require.False(t, c.Writer.Written())
 				require.Empty(t, rec.Body.String())
 				require.Len(t, repo.tempUnschedIDs, tc.wantEvicts, "HandleUpstreamError must execute once")
+			})
+		}
+	})
+
+	t.Run("204_empty_body_sets_explicit_reason_and_pool_budget_flags", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			passthrough   bool
+			poolMode      bool
+			retryCodes    []any
+			wantRetry     bool
+			wantExhausted bool
+		}{
+			{
+				name:          "passthrough_non_pool_204",
+				passthrough:   true,
+				poolMode:      false,
+				wantRetry:     false,
+				wantExhausted: true,
+			},
+			{
+				name:          "passthrough_pool_502_disabled_204",
+				passthrough:   true,
+				poolMode:      true,
+				retryCodes:    []any{float64(http.StatusTooManyRequests), float64(http.StatusServiceUnavailable)},
+				wantRetry:     false,
+				wantExhausted: true,
+			},
+			{
+				name:          "passthrough_pool_502_enabled_204",
+				passthrough:   true,
+				poolMode:      true,
+				retryCodes:    []any{float64(http.StatusBadGateway)},
+				wantRetry:     true,
+				wantExhausted: false,
+			},
+			{
+				name:          "standard_non_pool_204",
+				passthrough:   false,
+				poolMode:      false,
+				wantRetry:     false,
+				wantExhausted: true,
+			},
+			{
+				name:          "standard_pool_502_enabled_204",
+				passthrough:   false,
+				poolMode:      true,
+				retryCodes:    []any{float64(http.StatusBadGateway)},
+				wantRetry:     true,
+				wantExhausted: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+				creds := map[string]any{"api_key": "sk-ant-test"}
+				if tc.poolMode {
+					creds["pool_mode"] = true
+					creds["pool_mode_retry_count"] = float64(3)
+					if tc.retryCodes != nil {
+						creds["pool_mode_retry_status_codes"] = tc.retryCodes
+					}
+				}
+				account := &Account{
+					ID:          5199,
+					Name:        "anth-204-nonjson",
+					Platform:    PlatformAnthropic,
+					Type:        AccountTypeAPIKey,
+					Status:      StatusActive,
+					Schedulable: true,
+					Credentials: creds,
+				}
+				svc := &GatewayService{
+					cfg:              &config.Config{},
+					rateLimitService: &RateLimitService{},
+				}
+				resp := &http.Response{
+					StatusCode: http.StatusNoContent,
+					Header:     http.Header{"X-Request-Id": []string{"rid-204"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+				}
+
+				var err error
+				if tc.passthrough {
+					_, _, _, err = svc.handleNonStreamingResponseAnthropicAPIKeyPassthrough(context.Background(), resp, c, account)
+				} else {
+					_, _, err = svc.handleNonStreamingResponse(context.Background(), resp, c, account, "claude-sonnet-4-5", "claude-sonnet-4-5")
+				}
+
+				var failoverErr *UpstreamFailoverError
+				require.ErrorAs(t, err, &failoverErr)
+				require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+				require.Empty(t, failoverErr.ResponseBody)
+				require.Equal(t, GatewayFailureReasonNonJSONResponse, failoverErr.Reason)
+				require.Equal(t, tc.wantRetry, failoverErr.RetryableOnSameAccount)
+				require.Equal(t, tc.wantExhausted, failoverErr.SameAccountRetryBudgetExhausted)
+				require.False(t, c.Writer.Written())
 			})
 		}
 	})

@@ -231,6 +231,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			}
 		})
 	}
+	sessionTracker := newSessionLeaseTracker(h.gatewayService, sessionHash)
+	defer sessionTracker.releaseUnserved(context.Background())
+
 	var lastObservedAccount *service.Account
 	var lastObservedEndpoint string
 	continuingResponse := false
@@ -245,20 +248,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 		// A successful continuation settles through the success path only.
 		if streamStarted && fs.LastObservedResult != nil && lastObservedAccount != nil {
+			sessionTracker.markServed(c.Request.Context(), lastObservedAccount)
 			submitUsageFor(lastObservedAccount, fs.LastObservedResult, lastObservedEndpoint, fs.LastObservedForceCacheBilling)
 		}
 	}
-
-	sessionSlotAccounts := make(map[int64]*service.Account)
-	upstreamServedSession := false
-	defer func() {
-		if upstreamServedSession {
-			return
-		}
-		for _, acc := range sessionSlotAccounts {
-			h.gatewayService.ReleaseAccountSession(context.Background(), acc, sessionHash)
-		}
-	}()
 
 	for {
 		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, sessionHash, selectionModel, fs.FailedAccountIDs, "", int64(0))
@@ -274,6 +267,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			case FailoverContinue:
 				continue
 			case FailoverCanceled:
+				markGatewayClientCanceledStatus(c)
 				return
 			default:
 				if fs.LastFailoverErr != nil {
@@ -285,7 +279,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			}
 		}
 		account := selection.Account
-		sessionSlotAccounts[account.ID] = account
+		sessionTracker.track(selection)
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		// 4. Acquire account concurrency slot
@@ -372,16 +366,21 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				if wroteDuringForward || streamCont.Active() {
 					streamStarted = true
 				}
+				prevObservedID := fs.LastObservedAccountID
 				action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, failoverErr, account)
-				if failoverErr.ObservedUsage != nil && fs.LastObservedAccountID == account.ID {
+				if failoverErr.ObservedUsage != nil && fs.LastObservedResult != nil && fs.LastObservedAccountID == account.ID {
 					lastObservedAccount = account
 					lastObservedEndpoint = GetUpstreamEndpoint(c, account.Platform)
 					stampForwardUsageAudit(c, fs.LastObservedResult)
+					if prevObservedID != 0 && prevObservedID != account.ID {
+						sessionTracker.release(c.Request.Context(), prevObservedID)
+					}
 				}
 				switch action {
 				case FailoverContinue:
-					h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
-					delete(sessionSlotAccounts, account.ID)
+					if fs.LastObservedResult == nil || fs.LastObservedAccountID != account.ID {
+						sessionTracker.release(c.Request.Context(), account.ID)
+					}
 					if failoverErr.Reason == service.GatewayFailureReasonStreamInterrupted && failoverErr.SafeToFailoverAfterWrite && streamCont.Active() {
 						continuingResponse = true
 					}
@@ -390,8 +389,13 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 					finishExhausted(fs.LastFailoverErr)
 					return
 				case FailoverCanceled:
+					markGatewayClientCanceledStatus(c)
 					return
 				}
+			}
+			if isGatewayClientCanceled(c, err) {
+				markGatewayClientCanceledStatus(c)
+				return
 			}
 			if !service.IsResponseCommitted(c) {
 				h.ensureForwardErrorResponse(c, streamStarted)
@@ -404,7 +408,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 
 		// 6. Record usage
-		upstreamServedSession = true
+		sessionTracker.markServed(c.Request.Context(), account)
 		stampForwardUsageAudit(c, result)
 		submitUsageFor(account, result, GetUpstreamEndpoint(c, account.Platform), false)
 		return
