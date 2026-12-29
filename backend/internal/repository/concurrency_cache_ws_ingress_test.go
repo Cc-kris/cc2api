@@ -275,3 +275,152 @@ func TestConcurrencyCache_WSIngressRealRedis_MultiReplicaAndAtomicIndex_V12R65(t
 		require.NoError(t, cache.ReleaseWSIngressSlot(ctx, raceKeyID, "survivor-lease"))
 	})
 }
+
+func TestConcurrencyCache_WSIngressMixedTTL_Release60sPreserves120s_V12R65(t *testing.T) {
+	ctx := context.Background()
+	cache, mr, rdb := newConcurrencyIndexTestCache(t, 15, 900)
+
+	const apiKeyID = int64(4299)
+	member := strconv.FormatInt(apiKeyID, 10)
+	slotKey := wsIngressAPIKeySlotKey(apiKeyID)
+
+	ok, err := cache.AcquireWSIngressSlot(ctx, apiKeyID, 2, "lease-120", 120)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	ok, err = cache.AcquireWSIngressSlot(ctx, apiKeyID, 2, "lease-60", 60)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	score120, err := rdb.ZScore(ctx, slotKey, "lease-120").Result()
+	require.NoError(t, err)
+	score60, err := rdb.ZScore(ctx, slotKey, "lease-60").Result()
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, score120-score60, float64(55), "slot ZSET must store absolute per-lease expiry scores")
+
+	idxScore, err := rdb.ZScore(ctx, wsIngressActiveIndexKey, member).Result()
+	require.NoError(t, err)
+	require.Equal(t, score120, idxScore, "active index score must derive from maximum remaining expiry")
+
+	// Advance 75s: lease-60 is expired (<= now), lease-120 still has ~45s remaining.
+	mr.FastForward(75 * time.Second)
+	mr.SetTime(time.Now().Add(75 * time.Second))
+
+	// Releasing the 60s lease MUST NOT evict the valid 120s lease.
+	require.NoError(t, cache.ReleaseWSIngressSlot(ctx, apiKeyID, "lease-60"))
+
+	remainingScore, err := rdb.ZScore(ctx, slotKey, "lease-120").Result()
+	require.NoError(t, err, "valid 120s lease must survive releasing a 60s lease after 75s")
+	require.Equal(t, score120, remainingScore)
+
+	idxScoreAfterRelease, err := rdb.ZScore(ctx, wsIngressActiveIndexKey, member).Result()
+	require.NoError(t, err)
+	require.Equal(t, score120, idxScoreAfterRelease)
+
+	// Reconcile also preserves the valid 120s lease and restores its expiry on active index.
+	require.NoError(t, rdb.ZAdd(ctx, wsIngressActiveIndexKey, redis.Z{Score: 1, Member: member}).Err())
+	require.NoError(t, cache.reconcileExpiredWSIngressIndex(ctx))
+	idxScoreAfterReconcile, err := rdb.ZScore(ctx, wsIngressActiveIndexKey, member).Result()
+	require.NoError(t, err)
+	require.Equal(t, score120, idxScoreAfterReconcile)
+
+	refreshed, err := cache.RefreshWSIngressSlot(ctx, apiKeyID, "lease-120", 120)
+	require.NoError(t, err)
+	require.True(t, refreshed, "surviving 120s lease must remain refreshable")
+}
+
+func TestConcurrencyCache_WSIngressRealRedis_MixedTTLRelease60sPreserves120s(t *testing.T) {
+	ctx := context.Background()
+	rdb := redis.NewClient(&redis.Options{
+		Addr: "127.0.0.1:6379",
+		DB:   15,
+	})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	pingCtx, pingCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	err := rdb.Ping(pingCtx).Err()
+	pingCancel()
+	if err != nil {
+		t.Skipf("local Redis 127.0.0.1:6379 unavailable: %v", err)
+	}
+
+	cache, ok := NewConcurrencyCache(rdb, 15, 900).(*concurrencyCache)
+	require.True(t, ok)
+
+	keyID := int64(920000000) + (time.Now().UnixNano() % 10000000)
+	slotKey := wsIngressAPIKeySlotKey(keyID)
+	member := strconv.FormatInt(keyID, 10)
+	cleanup := func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = rdb.Del(cleanCtx, slotKey).Err()
+		_ = rdb.ZRem(cleanCtx, wsIngressActiveIndexKey, member).Err()
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+
+	// Acquire a 120s lease and a 60s lease on the same API key (cap=2).
+	acq120, err := cache.AcquireWSIngressSlot(ctx, keyID, 2, "lease-120s", 120)
+	require.NoError(t, err)
+	require.True(t, acq120)
+
+	acq60, err := cache.AcquireWSIngressSlot(ctx, keyID, 2, "lease-60s", 60)
+	require.NoError(t, err)
+	require.True(t, acq60)
+
+	score120, err := rdb.ZScore(ctx, slotKey, "lease-120s").Result()
+	require.NoError(t, err)
+	score60, err := rdb.ZScore(ctx, slotKey, "lease-60s").Result()
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, score120-score60, float64(55), "live Redis ZSET must store per-lease absolute expiry scores")
+
+	// Acquiring the 60s lease MUST NOT shorten slotKey TTL below lease-120s's remaining TTL.
+	keyTTL, err := rdb.TTL(ctx, slotKey).Result()
+	require.NoError(t, err)
+	require.Greater(t, keyTTL, 90*time.Second, "acquiring a 60s lease must not shorten slotKey TTL for a live 120s lease")
+
+	idxScore, err := rdb.ZScore(ctx, wsIngressActiveIndexKey, member).Result()
+	require.NoError(t, err)
+	require.Equal(t, score120, idxScore)
+
+	// Simulate lease-120s being acquired 75s ago with 45s remaining (now+45),
+	// which under the old relative-score (now-60) script would have been evicted
+	// when releasing a 60s lease!
+	nowUnix, err := cache.redisUnixSeconds(ctx)
+	require.NoError(t, err)
+	remaining120Expiry := float64(nowUnix + 45)
+	require.NoError(t, rdb.ZAdd(ctx, slotKey, redis.Z{Score: remaining120Expiry, Member: "lease-120s"}).Err())
+	require.NoError(t, rdb.ZAdd(ctx, slotKey, redis.Z{Score: float64(nowUnix - 5), Member: "lease-60s-expired"}).Err())
+
+	require.NoError(t, cache.ReleaseWSIngressSlot(ctx, keyID, "lease-60s"))
+
+	// lease-60s and lease-60s-expired are gone; lease-120s survives with exact expiry.
+	_, err = rdb.ZScore(ctx, slotKey, "lease-60s").Result()
+	require.ErrorIs(t, err, redis.Nil)
+	_, err = rdb.ZScore(ctx, slotKey, "lease-60s-expired").Result()
+	require.ErrorIs(t, err, redis.Nil)
+
+	got120, err := rdb.ZScore(ctx, slotKey, "lease-120s").Result()
+	require.NoError(t, err, "releasing 60s lease on live Redis must never evict valid 120s lease")
+	require.Equal(t, remaining120Expiry, got120)
+
+	idxScore, err = rdb.ZScore(ctx, wsIngressActiveIndexKey, member).Result()
+	require.NoError(t, err)
+	require.Equal(t, remaining120Expiry, idxScore)
+
+	// Reconcile also preserves lease-120s and restores its expiry on active index.
+	require.NoError(t, rdb.ZAdd(ctx, wsIngressActiveIndexKey, redis.Z{Score: 1, Member: member}).Err())
+	require.NoError(t, cache.reconcileExpiredWSIngressIndex(ctx))
+	idxScore, err = rdb.ZScore(ctx, wsIngressActiveIndexKey, member).Result()
+	require.NoError(t, err)
+	require.Equal(t, remaining120Expiry, idxScore)
+
+	refreshed, err := cache.RefreshWSIngressSlot(ctx, keyID, "lease-120s", 120)
+	require.NoError(t, err)
+	require.True(t, refreshed)
+
+	require.NoError(t, cache.ReleaseWSIngressSlot(ctx, keyID, "lease-120s"))
+	exists, err := rdb.Exists(ctx, slotKey).Result()
+	require.NoError(t, err)
+	require.Equal(t, int64(0), exists)
+}

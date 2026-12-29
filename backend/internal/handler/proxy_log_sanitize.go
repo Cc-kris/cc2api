@@ -15,7 +15,7 @@ const (
 	maxSanitizedProxyLogFieldLen = 256
 )
 
-var proxyLogEmbeddedURLPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?|socks[45]h?)://[^\s,"'<>\]\)]+`)
+var proxyLogEmbeddedURLPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?|socks[45]h?)://(?:\[[^\s,"'<>\]\)]+\]|[^\s,"'<>\]\)])+`)
 
 // appendSanitizedProxyLogFields appends credential-free proxy location fields
 // to structured failover/error logs. It extracts and validates only a clean
@@ -153,9 +153,14 @@ func sanitizeProxySensitiveTextForLog(raw string, account *service.Account, maxL
 		return ""
 	}
 	if account != nil && account.Proxy != nil {
-		if proxyURL := strings.TrimSpace(account.Proxy.URL()); proxyURL != "" {
+		proxyURL := strings.TrimSpace(account.Proxy.URL())
+		if rawName := strings.TrimSpace(account.Proxy.Name); rawName != "" && service.SanitizeProxyNameForLog(rawName) != rawName && rawName != proxyURL {
+			cleaned = strings.ReplaceAll(cleaned, rawName, redactedProxyNameValue)
+		}
+		if proxyURL != "" {
 			cleaned = strings.ReplaceAll(cleaned, proxyURL, "[REDACTED_URL]")
 		}
+		cleaned = proxyLogEmbeddedURLPattern.ReplaceAllString(cleaned, "[REDACTED_URL]")
 		if pw := strings.TrimSpace(account.Proxy.Password); pw != "" {
 			cleaned = strings.ReplaceAll(cleaned, pw, "[REDACTED]")
 		}

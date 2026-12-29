@@ -1616,6 +1616,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 			}
 			imageCount = len(emitted)
 			imageOutputSizes = openAIResponsesImageResultSizes(finalResults)
+			upstreamTerminalEvent = eventName
 			processDataDone = true
 		case "error", "response.failed":
 			if upstreamErr := openAIImagesUpstreamErrorFromSSEPayload(dataBytes); upstreamErr != nil {
@@ -1672,7 +1673,6 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 			}
 			imageCount = len(emitted)
 			imageOutputSizes = openAIResponsesImageResultSizes(finalResults)
-			upstreamTerminalEvent = eventName
 			return nil
 		}
 
@@ -2086,9 +2086,6 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	if parsed.Stream {
 		streamClientDisconnect = openAIImagesStreamClientDisconnected(c)
 		streamTerminalEvent = openAIImagesStreamTerminalEvent(c)
-		if streamTerminalEvent == "" && imageCount > 0 {
-			streamTerminalEvent = openAIImagesStreamPrefix(parsed) + ".completed"
-		}
 	}
 	return &OpenAIForwardResult{
 		RequestID:                     resp.Header.Get("x-request-id"),

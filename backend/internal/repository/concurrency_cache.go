@@ -180,8 +180,9 @@ var (
 	`)
 
 	// acquireWSIngressSlotScript atomically enforces the per-API-key concurrent
-	// WS ingress connection cap, updates the slot ZSET, and maintains the
-	// active index ZSET in a single Lua execution using Redis server TIME.
+	// WS ingress connection cap, stores absolute per-lease expiry scores
+	// (now + ttlSeconds) in the slot ZSET, and maintains the active index ZSET
+	// from the maximum remaining expiry in a single Lua execution using Redis TIME.
 	// KEYS[1] = concurrency:{ws_ingress}:apikey:{apiKeyID}
 	// KEYS[2] = concurrency:{ws_ingress}:apikey:active_index
 	// ARGV[1] = maxConns, ARGV[2] = ttlSeconds, ARGV[3] = leaseID, ARGV[4] = indexMember
@@ -195,18 +196,16 @@ var (
 		local leaseID = ARGV[3]
 		local indexMember = ARGV[4]
 		local now = tonumber(redis.call('TIME')[1])
-		local expireBefore = now - ttl
-		redis.call('ZREMRANGEBYSCORE', slotKey, '-inf', expireBefore)
+		local expiresAt = now + ttl
+		redis.call('ZREMRANGEBYSCORE', slotKey, '-inf', now)
 		local acquired = 0
 		if redis.call('ZSCORE', slotKey, leaseID) ~= false then
-			redis.call('ZADD', slotKey, now, leaseID)
-			redis.call('EXPIRE', slotKey, ttl)
+			redis.call('ZADD', slotKey, expiresAt, leaseID)
 			acquired = 1
 		else
 			local count = redis.call('ZCARD', slotKey)
 			if count < maxConns then
-				redis.call('ZADD', slotKey, now, leaseID)
-				redis.call('EXPIRE', slotKey, ttl)
+				redis.call('ZADD', slotKey, expiresAt, leaseID)
 				acquired = 1
 			end
 		end
@@ -215,18 +214,21 @@ var (
 			redis.call('DEL', slotKey)
 			redis.call('ZREM', indexKey, indexMember)
 		else
-			local newest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
-			local newestScore = now
-			if #newest >= 2 then
-				newestScore = tonumber(newest[2])
+			local latest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
+			local maxExpiry = expiresAt
+			if #latest >= 2 then
+				maxExpiry = tonumber(latest[2])
 			end
-			redis.call('ZADD', indexKey, newestScore + ttl, indexMember)
+			local keyTTL = math.max(1, maxExpiry - now)
+			redis.call('EXPIRE', slotKey, keyTTL)
+			redis.call('ZADD', indexKey, maxExpiry, indexMember)
 		end
 		return {acquired, now}
 	`)
 
 	// refreshWSIngressSlotScript atomically renews an existing unexpired WS
-	// ingress lease and updates (or cleans up) the active index ZSET.
+	// ingress lease with an absolute expiry score (now + ttlSeconds) and updates
+	// (or cleans up) the active index ZSET from the maximum remaining expiry.
 	// KEYS[1] = concurrency:{ws_ingress}:apikey:{apiKeyID}
 	// KEYS[2] = concurrency:{ws_ingress}:apikey:active_index
 	// ARGV[1] = ttlSeconds, ARGV[2] = leaseID, ARGV[3] = indexMember
@@ -239,12 +241,11 @@ var (
 		local leaseID = ARGV[2]
 		local indexMember = ARGV[3]
 		local now = tonumber(redis.call('TIME')[1])
-		local expireBefore = now - ttl
-		redis.call('ZREMRANGEBYSCORE', slotKey, '-inf', expireBefore)
+		local expiresAt = now + ttl
+		redis.call('ZREMRANGEBYSCORE', slotKey, '-inf', now)
 		local refreshed = 0
 		if redis.call('ZSCORE', slotKey, leaseID) ~= false then
-			redis.call('ZADD', slotKey, now, leaseID)
-			redis.call('EXPIRE', slotKey, ttl)
+			redis.call('ZADD', slotKey, expiresAt, leaseID)
 			refreshed = 1
 		end
 		local remaining = redis.call('ZCARD', slotKey)
@@ -252,77 +253,81 @@ var (
 			redis.call('DEL', slotKey)
 			redis.call('ZREM', indexKey, indexMember)
 		else
-			local newest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
-			local newestScore = now
-			if #newest >= 2 then
-				newestScore = tonumber(newest[2])
+			local latest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
+			local maxExpiry = expiresAt
+			if #latest >= 2 then
+				maxExpiry = tonumber(latest[2])
 			end
-			redis.call('ZADD', indexKey, newestScore + ttl, indexMember)
+			local keyTTL = math.max(1, maxExpiry - now)
+			redis.call('EXPIRE', slotKey, keyTTL)
+			redis.call('ZADD', indexKey, maxExpiry, indexMember)
 		end
 		return {refreshed, now}
 	`)
 
 	// releaseWSIngressSlotScript atomically removes a lease, prunes expired
-	// members, and either deletes an empty slot key + active-index member or
-	// preserves the active-index entry for remaining live leases.
+	// members by absolute expiry score (<= now), and either deletes an empty
+	// slot key + active-index member or preserves the active-index entry and key
+	// TTL from the maximum remaining lease expiry (mixed-TTL safe).
 	// KEYS[1] = concurrency:{ws_ingress}:apikey:{apiKeyID}
 	// KEYS[2] = concurrency:{ws_ingress}:apikey:active_index
-	// ARGV[1] = ttlSeconds, ARGV[2] = leaseID, ARGV[3] = indexMember
+	// ARGV[1] = leaseID, ARGV[2] = indexMember
 	// Returns remaining live lease count.
 	releaseWSIngressSlotScript = redis.NewScript(`
 		redis.replicate_commands()
 		local slotKey = KEYS[1]
 		local indexKey = KEYS[2]
-		local ttl = tonumber(ARGV[1])
-		local leaseID = ARGV[2]
-		local indexMember = ARGV[3]
+		local leaseID = ARGV[1]
+		local indexMember = ARGV[2]
 		local now = tonumber(redis.call('TIME')[1])
-		local expireBefore = now - ttl
 		redis.call('ZREM', slotKey, leaseID)
-		redis.call('ZREMRANGEBYSCORE', slotKey, '-inf', expireBefore)
+		redis.call('ZREMRANGEBYSCORE', slotKey, '-inf', now)
 		local remaining = redis.call('ZCARD', slotKey)
 		if remaining == 0 then
 			redis.call('DEL', slotKey)
 			redis.call('ZREM', indexKey, indexMember)
 		else
-			local newest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
-			local newestScore = now
-			if #newest >= 2 then
-				newestScore = tonumber(newest[2])
+			local latest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
+			local maxExpiry = now
+			if #latest >= 2 then
+				maxExpiry = tonumber(latest[2])
 			end
-			redis.call('ZADD', indexKey, newestScore + ttl, indexMember)
+			local keyTTL = math.max(1, maxExpiry - now)
+			redis.call('EXPIRE', slotKey, keyTTL)
+			redis.call('ZADD', indexKey, maxExpiry, indexMember)
 		end
 		return remaining
 	`)
 
-	// reconcileWSIngressSlotScript atomically prunes expired leases and
-	// conditionally deletes the empty slot key + active-index member so a
-	// concurrent Acquire can never lose its index entry.
+	// reconcileWSIngressSlotScript atomically prunes expired leases by absolute
+	// expiry score (<= now) and conditionally deletes the empty slot key +
+	// active-index member so a concurrent Acquire can never lose its index entry
+	// and a shorter default TTL can never evict a longer valid lease.
 	// KEYS[1] = concurrency:{ws_ingress}:apikey:{apiKeyID}
 	// KEYS[2] = concurrency:{ws_ingress}:apikey:active_index
-	// ARGV[1] = ttlSeconds, ARGV[2] = indexMember
+	// ARGV[1] = indexMember
 	// Returns remaining live lease count.
 	reconcileWSIngressSlotScript = redis.NewScript(`
 		redis.replicate_commands()
 		local slotKey = KEYS[1]
 		local indexKey = KEYS[2]
-		local ttl = tonumber(ARGV[1])
-		local indexMember = ARGV[2]
+		local indexMember = ARGV[1]
 		local now = tonumber(redis.call('TIME')[1])
-		local expireBefore = now - ttl
-		redis.call('ZREMRANGEBYSCORE', slotKey, '-inf', expireBefore)
+		redis.call('ZREMRANGEBYSCORE', slotKey, '-inf', now)
 		local remaining = redis.call('ZCARD', slotKey)
 		if remaining == 0 then
 			redis.call('DEL', slotKey)
 			redis.call('ZREM', indexKey, indexMember)
 			return 0
 		end
-		local newest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
-		local newestScore = now
-		if #newest >= 2 then
-			newestScore = tonumber(newest[2])
+		local latest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
+		local maxExpiry = now
+		if #latest >= 2 then
+			maxExpiry = tonumber(latest[2])
 		end
-		redis.call('ZADD', indexKey, newestScore + ttl, indexMember)
+		local keyTTL = math.max(1, maxExpiry - now)
+		redis.call('EXPIRE', slotKey, keyTTL)
+		redis.call('ZADD', indexKey, maxExpiry, indexMember)
 		return remaining
 	`)
 
@@ -976,7 +981,6 @@ func (c *concurrencyCache) ReleaseWSIngressSlot(ctx context.Context, apiKeyID in
 		ctx,
 		c.rdb,
 		[]string{slotKey, wsIngressActiveIndexKey},
-		wsIngressLeaseTTLSeconds,
 		leaseID,
 		member,
 	).Int64()
@@ -1011,7 +1015,6 @@ func (c *concurrencyCache) reconcileExpiredWSIngressIndex(ctx context.Context) e
 			ctx,
 			c.rdb,
 			[]string{slotKey, wsIngressActiveIndexKey},
-			wsIngressLeaseTTLSeconds,
 			member,
 		).Int64(); err != nil {
 			return fmt.Errorf("reconcile ws ingress slot %s: %w", slotKey, err)

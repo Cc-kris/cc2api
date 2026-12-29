@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/websearch"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -1558,4 +1560,449 @@ func TestV12Fix_P2_8_PreserveOriginalDisconnectCloseStatusThroughDrain(t *testin
 			t.Fatal("proxy did not exit after client 1001 close")
 		}
 	})
+}
+
+// ---------------------------------------------------------------------------
+// Polish #3: Synthetic / unvalidated streaming scheduling neutrality
+// ---------------------------------------------------------------------------
+
+type polish3StubWebSearchSearcher struct {
+	result websearch.SearchResult
+}
+
+func (s *polish3StubWebSearchSearcher) SearchWithBestProvider(_ context.Context, req websearch.SearchRequest) (*websearch.SearchResponse, string, error) {
+	return &websearch.SearchResponse{
+		Query:   req.Query,
+		Results: []websearch.SearchResult{s.result},
+	}, "stub-search", nil
+}
+
+type polish3FailOnSubstringWriter struct {
+	gin.ResponseWriter
+	failOn string
+	failed bool
+}
+
+func (w *polish3FailOnSubstringWriter) Write(p []byte) (int, error) {
+	if w.failOn != "" && strings.Contains(string(p), w.failOn) {
+		w.failed = true
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *polish3FailOnSubstringWriter) WriteString(s string) (int, error) {
+	if w.failOn != "" && strings.Contains(s, w.failOn) {
+		w.failed = true
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseWriter.WriteString(s)
+}
+
+func TestV12Fix_Polish3_StreamingSchedulingNeutrality(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("images_responses_pending_image_eof_bills_without_scheduling_success_while_completed_records_terminal", func(t *testing.T) {
+		svc := &OpenAIGatewayService{cfg: &config.Config{}}
+		const b64Img = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+		// Case 1: pending image emitted via response.output_item.done then EOF (no response.completed).
+		pendingOnlySSE := "event: response.output_item.done\n" +
+			fmt.Sprintf(`data: {"type":"response.output_item.done","item":{"id":"img_1","type":"image_generation_call","status":"completed","result":%q}}`, b64Img) + "\n\n"
+		recEOF := httptest.NewRecorder()
+		cEOF, _ := gin.CreateTestContext(recEOF)
+		cEOF.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+		respEOF := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(pendingOnlySSE)),
+		}
+		_, imgCount, _, _, err := svc.handleOpenAIImagesOAuthStreamingResponse(respEOF, cEOF, time.Now(), "b64_json", "image_generation", "gpt-image-1")
+		require.NoError(t, err)
+		require.Equal(t, 1, imgCount, "pending image delivery and billable image count must stay untouched")
+		require.Contains(t, recEOF.Body.String(), "image_generation.completed")
+		require.Empty(t, openAIImagesStreamTerminalEvent(cEOF), "synthetic EOF pending-image flush must NOT record UpstreamTerminalEvent")
+		eofRes := &OpenAIForwardResult{
+			Stream:                true,
+			ImageEndpoint:         true,
+			ImageCount:            imgCount,
+			UpstreamTerminalEvent: openAIImagesStreamTerminalEvent(cEOF),
+		}
+		require.False(t, eofRes.SucceededForScheduling(), "EOF pending-image recovery must be scheduling-neutral")
+
+		// Case 2: validated upstream response.completed with image output.
+		completedSSE := "event: response.completed\n" +
+			fmt.Sprintf(`data: {"type":"response.completed","response":{"id":"resp_img_ok","status":"completed","output":[{"id":"img_2","type":"image_generation_call","status":"completed","result":%q}]}}`, b64Img) + "\n\n"
+		recOK := httptest.NewRecorder()
+		cOK, _ := gin.CreateTestContext(recOK)
+		cOK.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+		respOK := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(completedSSE)),
+		}
+		_, imgCountOK, _, _, err := svc.handleOpenAIImagesOAuthStreamingResponse(respOK, cOK, time.Now(), "b64_json", "image_generation", "gpt-image-1")
+		require.NoError(t, err)
+		require.Equal(t, 1, imgCountOK)
+		require.Equal(t, "image_generation.completed", openAIImagesStreamTerminalEvent(cOK))
+		okRes := &OpenAIForwardResult{
+			Stream:                true,
+			ImageEndpoint:         true,
+			ImageCount:            imgCountOK,
+			UpstreamTerminalEvent: openAIImagesStreamTerminalEvent(cOK),
+		}
+		require.True(t, okRes.SucceededForScheduling())
+	})
+
+	t.Run("messages_web_search_emulation_never_marks_upstream_success_and_propagates_disconnect", func(t *testing.T) {
+		previous, _ := webSearchEmulationCache.Load().(*cachedWebSearchEmulationConfig)
+		t.Cleanup(func() { webSearchEmulationCache.Store(previous) })
+		setGlobalWebSearchConfig(&WebSearchEmulationConfig{
+			Enabled:   true,
+			Providers: []WebSearchProviderConfig{{Type: "brave", APIKey: "k"}},
+		})
+
+		svc := &OpenAIGatewayService{
+			cfg:            &config.Config{},
+			settingService: &SettingService{},
+			webSearchSearcher: &polish3StubWebSearchSearcher{
+				result: websearch.SearchResult{URL: "https://example.com", Title: "Example", Snippet: "Snippet"},
+			},
+		}
+		acc := &Account{
+			ID:       93101,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeAPIKey,
+			Extra:    map[string]any{featureKeyWebSearchEmulation: WebSearchModeEnabled},
+		}
+		reqBody := []byte(`{"model":"gpt-5.4","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"search golang"}],"tools":[{"type":"web_search_20250305","name":"web_search"}]}`)
+
+		// Normal streaming emulation: UpstreamTerminalEvent stays empty (never synthetic message_stop).
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(reqBody))
+		res, err := svc.ForwardAsAnthropic(context.Background(), c, acc, reqBody, "", "")
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.Empty(t, res.UpstreamTerminalEvent, "emulated web search must NOT assign message_stop as upstream scheduling success")
+		require.False(t, res.ClientDisconnect)
+		require.False(t, res.SucceededForScheduling())
+
+		// Failing writer mid-SSE: propagates ClientDisconnect=true with empty UpstreamTerminalEvent.
+		recDisc := httptest.NewRecorder()
+		cDisc, _ := gin.CreateTestContext(recDisc)
+		cDisc.Writer = &polish3FailOnSubstringWriter{ResponseWriter: cDisc.Writer, failOn: "message_stop"}
+		cDisc.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(reqBody))
+		resDisc, err := svc.ForwardAsAnthropic(context.Background(), cDisc, acc, reqBody, "", "")
+		require.NoError(t, err)
+		require.NotNil(t, resDisc)
+		require.Empty(t, resDisc.UpstreamTerminalEvent)
+		require.True(t, resDisc.ClientDisconnect, "emulated web search must propagate SSE write failure as ClientDisconnect")
+		require.False(t, resDisc.SucceededForScheduling())
+	})
+
+	t.Run("native_anthropic_to_chat_bridge_done_write_error_sets_disconnect_and_retains_usage", func(t *testing.T) {
+		const validAnthropicSSE = "" +
+			"event: message_start\n" +
+			`data: {"type":"message_start","message":{"id":"msg_p3","type":"message","role":"assistant","model":"kimi-k2","content":[],"usage":{"input_tokens":25,"output_tokens":0}}}` + "\n\n" +
+			"event: content_block_start\n" +
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+			"event: content_block_delta\n" +
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}` + "\n\n" +
+			"event: content_block_stop\n" +
+			`data: {"type":"content_block_stop","index":0}` + "\n\n" +
+			"event: message_delta\n" +
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":35}}` + "\n\n" +
+			"event: message_stop\n" +
+			`data: {"type":"message_stop"}` + "\n\n"
+
+		svc := &OpenAIGatewayService{cfg: &config.Config{}}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		failWriter := &polish3FailOnSubstringWriter{ResponseWriter: c.Writer, failOn: "[DONE]"}
+		c.Writer = failWriter
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"req-done-err"}},
+			Body:       io.NopCloser(strings.NewReader(validAnthropicSSE)),
+		}
+		res, err := svc.streamNativeAnthropicToChat(context.Background(), c, resp, "kimi-k2", "kimi-k2", "kimi-k2", time.Now())
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.True(t, failWriter.failed)
+		require.True(t, res.ClientDisconnect, "[DONE] write error must set ClientDisconnect=true")
+		require.False(t, res.SucceededForScheduling())
+		require.Equal(t, 25, res.Usage.InputTokens, "accumulated input usage must be retained for billing")
+		require.Equal(t, 35, res.Usage.OutputTokens, "accumulated output usage must be retained for billing")
+	})
+
+	t.Run("raw_chat_messages_chat_and_responses_chat_error_or_invalid_finish_before_done_stay_neutral", func(t *testing.T) {
+		// 1. openAIRawStreamTerminalState
+		for _, tc := range []struct {
+			name  string
+			lines []string
+			want  string
+		}{
+			{
+				name:  "error_payload_before_done",
+				lines: []string{`data: {"error":{"type":"server_error","message":"overloaded"}}`, `data: [DONE]`},
+				want:  "",
+			},
+			{
+				name:  "event_error_before_done",
+				lines: []string{`event: error`, `data: {"message":"boom"}`, `data: [DONE]`},
+				want:  "",
+			},
+			{
+				name:  "invalid_finish_reason_error_before_done",
+				lines: []string{`data: {"id":"c1","choices":[{"delta":{},"finish_reason":"error"}]}`, `data: [DONE]`},
+				want:  "",
+			},
+			{
+				name:  "invalid_finish_reason_cancelled_before_done",
+				lines: []string{`data: {"id":"c1","choices":[{"delta":{},"finish_reason":"cancelled"}]}`, `data: [DONE]`},
+				want:  "",
+			},
+			{
+				name:  "valid_stop_without_done",
+				lines: []string{`data: {"id":"c1","choices":[{"delta":{},"finish_reason":"stop"}]}`},
+				want:  "stop",
+			},
+			{
+				name:  "valid_tool_calls_with_done",
+				lines: []string{`data: {"id":"c1","choices":[{"delta":{},"finish_reason":"tool_calls"}]}`, `data: [DONE]`},
+				want:  "[DONE]",
+			},
+		} {
+			t.Run("raw_"+tc.name, func(t *testing.T) {
+				var st openAIRawStreamTerminalState
+				for _, line := range tc.lines {
+					if payload, ok := extractOpenAISSEDataLine(line); ok {
+						st.ObserveDataLine(strings.TrimSpace(payload))
+					} else {
+						st.ObserveNonDataLine(line)
+					}
+				}
+				require.Equal(t, tc.want, st.TerminalEvent())
+				require.Equal(t, tc.want != "", (&OpenAIForwardResult{Stream: true, UpstreamTerminalEvent: st.TerminalEvent()}).SucceededForScheduling())
+			})
+		}
+
+		// 2. handleAnthropicFromRawChatCompletionsStream & handleResponsesFromChatCompletionsStream
+		svc := &OpenAIGatewayService{cfg: &config.Config{}}
+		for _, tc := range []struct {
+			name     string
+			sse      string
+			wantTerm string
+		}{
+			{
+				name: "error_json_before_done",
+				sse: "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n" +
+					"data: {\"error\":{\"type\":\"server_error\",\"message\":\"upstream failed\"}}\n\n" +
+					"data: [DONE]\n\n",
+				wantTerm: "",
+			},
+			{
+				name: "invalid_finish_reason_before_done",
+				sse: "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n" +
+					"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n" +
+					"data: [DONE]\n\n",
+				wantTerm: "",
+			},
+			{
+				name: "valid_length_finish_with_done",
+				sse: "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n" +
+					"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n" +
+					"data: [DONE]\n\n",
+				wantTerm: "[DONE]",
+			},
+		} {
+			t.Run("messages_chat_"+tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(tc.sse)),
+				}
+				res, err := svc.handleAnthropicFromRawChatCompletionsStream(resp, c, "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now())
+				require.NoError(t, err)
+				require.NotNil(t, res)
+				require.Equal(t, tc.wantTerm, res.UpstreamTerminalEvent)
+				require.Equal(t, tc.wantTerm != "", res.SucceededForScheduling())
+			})
+
+			t.Run("responses_chat_fallback_"+tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(tc.sse)),
+				}
+				res, err := svc.streamChatCompletionsAsResponses(c, resp, "gpt-5.4", "gpt-5.4", "gpt-5.4", nil, nil, time.Now(), openAIResponsesChatToolMapping{})
+				require.NoError(t, err)
+				require.NotNil(t, res)
+				require.Equal(t, tc.wantTerm, res.UpstreamTerminalEvent)
+				require.Equal(t, tc.wantTerm != "", res.SucceededForScheduling())
+			})
+		}
+		_ = apicompat.ChatCompletionsChunk{}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Polish #6: HTTP bridge joins fired drain-timer callback before returning
+// ---------------------------------------------------------------------------
+
+type polish6SlowCloseBody struct {
+	firstFrame   []byte
+	sentFirst    bool
+	unblockRead  chan struct{}
+	closeOnce    sync.Once
+	onCloseDone  func()
+	closeDelay   time.Duration
+}
+
+func (b *polish6SlowCloseBody) Read(p []byte) (int, error) {
+	if !b.sentFirst {
+		b.sentFirst = true
+		n := copy(p, b.firstFrame)
+		return n, nil
+	}
+	<-b.unblockRead
+	return 0, io.ErrClosedPipe
+}
+
+func (b *polish6SlowCloseBody) Close() error {
+	b.closeOnce.Do(func() {
+		// Unblock Read() immediately so the main SSE loop exits and enters
+		// defer stopDrainTimer() while this drain-timer callback is STILL running.
+		close(b.unblockRead)
+		time.Sleep(b.closeDelay)
+		if b.onCloseDone != nil {
+			b.onCloseDone()
+		}
+	})
+	return nil
+}
+
+func TestV12Fix_Polish6_HTTPBridgeDrainTimerCallbackJoinedBeforeReturn(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	origDrain := openAIWSCancelDrainTimeout
+	openAIWSCancelDrainTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { openAIWSCancelDrainTimeout = origDrain })
+
+	// Intentionally non-atomic boolean written by the drain timer's Close()
+	// callback and read immediately after ProxyResponsesWebSocketFromClient
+	// returns: under -race, returning before the timer callback completes would
+	// both fail the assertion AND trigger a data race!
+	callbackFinished := false
+	slowBody := &polish6SlowCloseBody{
+		firstFrame:  []byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_p6\",\"model\":\"gpt-5.4\"}}\n\n"),
+		unblockRead: make(chan struct{}),
+		closeDelay:  60 * time.Millisecond,
+		onCloseDone: func() {
+			callbackFinished = true
+		},
+	}
+
+	upstream := &p19StreamingHTTPUpstream{
+		doFn: func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       slowBody,
+			}, nil
+		},
+	}
+
+	cfg := &config.Config{}
+	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	cfg.Gateway.OpenAIWS.Enabled = true
+	cfg.Gateway.OpenAIWS.APIKeyEnabled = true
+	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+	cfg.Gateway.OpenAIWS.IngressModeDefault = OpenAIWSIngressModeHTTPBridge
+	cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = true
+	cfg.Gateway.OpenAIWS.HTTPBridgeThresholdBytes = 1
+	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 5
+	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 5
+
+	svc := &OpenAIGatewayService{
+		cfg:                cfg,
+		httpUpstream:       upstream,
+		openaiWSResolver:   NewOpenAIWSProtocolResolver(cfg),
+		openaiWSStateStore: NewOpenAIWSStateStore(nil),
+	}
+	account := &Account{
+		ID:          96096,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "sk-test", "base_url": "http://bridge.invalid"},
+		Extra:       map[string]any{"openai_apikey_responses_websockets_v2_mode": OpenAIWSIngressModeHTTPBridge},
+		Concurrency: 2,
+		Status:      StatusActive,
+		Schedulable: true,
+	}
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	serverErr := make(chan error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		_, firstMsg, err := ReadOpenAIWSClientMessage(r.Context(), conn, 3*time.Second, coderws.StatusPolicyViolation, "missing")
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		clientReader := NewOpenAIWSClientReader(conn)
+		clientReader.start()
+		defer func() {
+			_ = conn.CloseNow()
+			clientReader.Wait()
+		}()
+		turnCtx := WithOpenAIWSClientReader(reqCtx, clientReader)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = r.WithContext(turnCtx)
+		hooks := &OpenAIWSIngressHooks{
+			InitialRequestModel:    "gpt-5.4",
+			ClientLifecycleContext: turnCtx,
+		}
+		serverErr <- svc.ProxyResponsesWebSocketFromClient(turnCtx, c, conn, account, "sk-test", firstMsg, hooks)
+	}))
+	defer srv.Close()
+
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDial()
+	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	require.NoError(t, err)
+	defer func() { _ = clientConn.CloseNow() }()
+
+	require.NoError(t, clientConn.Write(dialCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.4","input":"join drain timer","stream":true}`)))
+	_, created, err := clientConn.Read(dialCtx)
+	require.NoError(t, err)
+	require.Equal(t, "response.created", gjson.GetBytes(created, "type").String())
+
+	// Trigger plain cancellation -> arms 20ms drain timer -> fires slowBody.Close()
+	// which unblocks Read() immediately and sleeps 60ms before setting callbackFinished=true.
+	cancelReq()
+
+	select {
+	case err := <-serverErr:
+		require.Error(t, err)
+		require.True(t, callbackFinished, "HTTP bridge must join fired drain-timer callback before returning")
+	case <-time.After(3 * time.Second):
+		t.Fatal("HTTP bridge did not exit after drain timer fired")
+	}
 }

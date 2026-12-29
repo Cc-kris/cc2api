@@ -801,8 +801,16 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 		}
 	}
 	ensureSSEHeaders()
-	_, _ = fmt.Fprint(c.Writer, "data: [DONE]\n\n")
-	c.Writer.Flush()
+	var doneWriteErr error
+	if _, err := fmt.Fprint(c.Writer, "data: [DONE]\n\n"); err != nil {
+		doneWriteErr = err
+	} else {
+		c.Writer.Flush()
+	}
+	var reqCtxErr error
+	if c != nil && c.Request != nil {
+		reqCtxErr = c.Request.Context().Err()
+	}
 	return &OpenAIForwardResult{
 		RequestID:             resp.Header.Get("x-request-id"),
 		ResponseID:            responseID,
@@ -811,7 +819,7 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 		BillingModel:          billingModel,
 		UpstreamModel:         upstreamModel,
 		Stream:                true,
-		ClientDisconnect:      ctx != nil && ctx.Err() != nil,
+		ClientDisconnect:      doneWriteErr != nil || (ctx != nil && ctx.Err() != nil) || reqCtxErr != nil,
 		UpstreamTerminalEvent: "message_stop",
 		Duration:              time.Since(startTime),
 		FirstTokenMs:          firstTokenMs,

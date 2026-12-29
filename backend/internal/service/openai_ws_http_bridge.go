@@ -671,6 +671,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFailover(
 		disconnectCause    error
 		controlAbortCause  error
 		drainTimer         *time.Timer
+		drainDone          chan struct{}
 	)
 	setControlAbort := func(cause error) {
 		drainMu.Lock()
@@ -678,7 +679,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFailover(
 			controlAbortCause = cause
 		}
 		if drainTimer != nil {
-			drainTimer.Stop()
+			if drainTimer.Stop() {
+				drainDone = nil
+			}
 			drainTimer = nil
 		}
 		drainMu.Unlock()
@@ -699,7 +702,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFailover(
 		if disconnectCause == nil && cause != nil {
 			disconnectCause = cause
 		}
-		if drainTimer == nil {
+		if drainTimer == nil && drainDone == nil {
 			drainTimeout := openAIWSCancelDrainTimeout
 			if drainTimeout <= 0 {
 				drainMu.Unlock()
@@ -707,7 +710,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFailover(
 				closeRespBody()
 				return
 			}
+			done := make(chan struct{})
+			drainDone = done
 			drainTimer = time.AfterFunc(drainTimeout, func() {
+				defer close(done)
 				cancelRead(context.Canceled)
 				closeRespBody()
 			})
@@ -716,11 +722,17 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFailover(
 	}
 	stopDrainTimer := func() {
 		drainMu.Lock()
-		if drainTimer != nil {
-			drainTimer.Stop()
-			drainTimer = nil
-		}
+		timer := drainTimer
+		done := drainDone
+		drainTimer = nil
+		drainDone = nil
 		drainMu.Unlock()
+		if timer != nil && timer.Stop() {
+			return
+		}
+		if done != nil {
+			<-done
+		}
 	}
 	getDisconnectErr := func() error {
 		drainMu.Lock()

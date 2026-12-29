@@ -571,6 +571,7 @@ type OpenAIGatewayService struct {
 	resolver              *ModelPricingResolver
 	channelService        *ChannelService
 	balanceNotifyService  *BalanceNotifyService
+	webSearchSearcher     webSearchSearcher
 	settingService        *SettingService
 	userPlatformQuotaRepo UserPlatformQuotaRepository
 	idempotencyRepo       IdempotencyRepository
@@ -4313,6 +4314,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if err != nil {
+			if IsOpenAIWSIngressLeaseLost(ctx, err) || IsOpenAIWSSessionPreempted(ctx, err) {
+				return nil, err
+			}
 			// Ensure the client receives an error response (handlers assume Forward writes on non-failover errors).
 			safeErr := sanitizeUpstreamErrorMessage(err.Error())
 			setOpsUpstreamError(c, 0, safeErr, "")
@@ -4795,6 +4799,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if err != nil {
+			if IsOpenAIWSIngressLeaseLost(ctx, err) || IsOpenAIWSSessionPreempted(ctx, err) {
+				return nil, err
+			}
 			if requestRecoveryRetried && !compactRetried {
 				return nil, err
 			}

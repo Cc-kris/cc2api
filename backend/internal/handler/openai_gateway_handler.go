@@ -2331,7 +2331,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 	// Centralized ingress control-plane abort classification (V12-R38 / R65 / R102):
 	// checks BOTH err and context.Cause(ctx) for preemption and lease loss BEFORE
 	// ordinary error handling, retries, scheduler failure reporting, or closes.
-	handleIngressControlAbort := func(stage string, accountID int64, activeModel string, err error) bool {
+	handleIngressControlAbort := func(stage string, accountID int64, activeModel string, err error, terminalAlreadyWritten ...bool) bool {
+		terminalWritten := service.OpenAIWSTerminalEventWritten(err)
+		if len(terminalAlreadyWritten) > 0 && terminalAlreadyWritten[0] {
+			terminalWritten = true
+		}
 		if service.IsOpenAIWSSessionPreempted(ctx, err) {
 			if releaseAccountSlotFn != nil {
 				releaseAccountSlotFn()
@@ -2353,7 +2357,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 				zap.String("stage", stage),
 			)
 			if !service.OpenAIWSClientAlreadyClosed(err) {
-				if stage != "read_first_message" && !service.OpenAIWSTerminalEventWritten(err) && !clientWSClosed.Load() {
+				if stage != "read_first_message" && !terminalWritten && !clientWSClosed.Load() {
 					writeOpenAIWSIngressLeaseLostFailedEvent(clientLifecycleCtx, wsConn, activeModel)
 				}
 				closeClientWSOnce(coderws.StatusTryAgainLater, "websocket ingress capacity lease lost; please reconnect")
@@ -2630,7 +2634,20 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 			return false
 		}
 		if !userAcquired {
+			if userReleaseFunc != nil {
+				userReleaseFunc()
+			}
+			if handleIngressControlAbort("acquire_user_slot", 0, activeModel, nil) {
+				return false
+			}
 			closeClientWSOnce(coderws.StatusTryAgainLater, "too many concurrent requests, please retry later")
+			return false
+		}
+		if service.IsOpenAIWSIngressLeaseLost(ctx, nil) || service.IsOpenAIWSSessionPreempted(ctx, nil) {
+			if userReleaseFunc != nil {
+				userReleaseFunc()
+			}
+			handleIngressControlAbort("acquire_user_slot", 0, activeModel, nil)
 			return false
 		}
 		slotMu.Lock()
@@ -2867,6 +2884,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 			attemptDesc.useTokenCost,
 			requestPlatform,
 		)
+		if err != nil && handleIngressControlAbort("select_account", 0, attemptDesc.publicModel, err) {
+			return
+		}
 		if err != nil && attemptDesc.previousResponseID == "" && requestPlatform == service.PlatformOpenAI && attemptDesc.selectionTransport == service.OpenAIUpstreamTransportResponsesWebsocketV2 {
 			// Prefer a reusable upstream WebSocket. If the group only has an
 			// OpenAI-compatible Chat Completions account, allow the first turn to
@@ -2928,6 +2948,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 			preemptCtx, cleanup, armed := h.gatewayService.BeginOpenAIWSIngressSessionPreemptionWithClient(ctx, c, account, firstMessage, wsConn)
 			if armed {
 				ctx = preemptCtx
+				c.Request = c.Request.WithContext(ctx)
 				preemptionArmed = true
 				defer cleanup()
 			}
@@ -2957,6 +2978,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 		accountReleaseFunc := selection.ReleaseFunc
 		if !selection.Acquired {
 			if selection.WaitPlan == nil {
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				if handleIngressControlAbort("acquire_account_slot", account.ID, attemptDesc.publicModel, nil) {
+					return
+				}
 				closeClientWSOnce(coderws.StatusTryAgainLater, "account is busy, please retry later")
 				return
 			}
@@ -2966,6 +2993,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 				selection.WaitPlan.MaxConcurrency,
 			)
 			if err != nil {
+				if fastReleaseFunc != nil {
+					fastReleaseFunc()
+				}
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
 				if handleIngressControlAbort("acquire_account_slot", account.ID, attemptDesc.publicModel, err) {
 					return
 				}
@@ -2974,10 +3007,26 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 				return
 			}
 			if !fastAcquired {
+				if fastReleaseFunc != nil {
+					fastReleaseFunc()
+				}
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				if handleIngressControlAbort("acquire_account_slot", account.ID, attemptDesc.publicModel, nil) {
+					return
+				}
 				closeClientWSOnce(coderws.StatusTryAgainLater, "account is busy, please retry later")
 				return
 			}
 			accountReleaseFunc = fastReleaseFunc
+		}
+		if service.IsOpenAIWSIngressLeaseLost(ctx, nil) || service.IsOpenAIWSSessionPreempted(ctx, nil) {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			handleIngressControlAbort("acquire_account_slot", account.ID, attemptDesc.publicModel, nil)
+			return
 		}
 		slotMu.Lock()
 		currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
@@ -3027,11 +3076,16 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 				zap.Int64("account_id", account.ID),
 				zap.String("reason", wsProtocolDecision.Reason),
 			)
-			handled, missingTerminal, bridgeFailoverErr := h.tryFallbackOpenAIWebSocketIngressToHTTP(c, wsConn, reqLog, apiKey, account, attemptDesc.publicModel, wsFirstMessage, attemptDesc.usageChannelMapping)
+			fb := h.tryFallbackOpenAIWebSocketIngressToHTTP(ctx, c, wsConn, reqLog, apiKey, account, attemptDesc.publicModel, wsFirstMessage, attemptDesc.usageChannelMapping)
 			releaseAccountSlot()
-			if handleIngressControlAbort("http_transport_fallback", account.ID, attemptDesc.publicModel, bridgeFailoverErr) {
+			if fb.handled {
+				clientWSClosed.Store(true)
 				return
 			}
+			if handleIngressControlAbort("http_transport_fallback", account.ID, attemptDesc.publicModel, fb.abortErr, fb.terminalWritten) {
+				return
+			}
+			handled, missingTerminal, bridgeFailoverErr := fb.handled, fb.missingTerminal, fb.failoverErr
 			if missingTerminal && !oauth429FailoverState.GrokOAuth429FollowupPending() &&
 				attemptDesc.canSwitchAccountSilently && ctx.Err() == nil && attempt < maxOpenAIWSSilentSwitchAttempts {
 				h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, attemptDesc.selectionModel, nil), false, nil)
@@ -3114,7 +3168,15 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 			BeforeRequest: func(turn int, payload []byte, originalModel string) ([]byte, error) {
 				c.Set(securityAuditWSTurnContextKey, turn)
 				setCyberTurnBody(turn, payload)
-				setActiveTurnModel(originalModel)
+				if turn == 1 {
+					if attemptDesc.publicModel != "" {
+						setActiveTurnModel(attemptDesc.publicModel)
+					} else {
+						setActiveTurnModel(originalModel)
+					}
+				} else {
+					setActiveTurnModel(originalModel)
+				}
 				// Connection-level cyber gate runs before any upstream write so
 				// native and passthrough ingress both reject without side effects.
 				if cyberBlockedThisConn && !h.cyberPolicyLogOnly(c, apiKey) {
@@ -3204,6 +3266,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 					return service.NewOpenAIWSClientCloseError(coderws.StatusInternalError, "failed to acquire user concurrency slot", err)
 				}
 				if !userAcquired {
+					if userReleaseFunc != nil {
+						userReleaseFunc()
+					}
+					if service.IsOpenAIWSIngressLeaseLost(ctx, nil) || service.IsOpenAIWSSessionPreempted(ctx, nil) {
+						return context.Cause(ctx)
+					}
 					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "too many concurrent requests, please retry later", nil)
 				}
 				accountReleaseFunc, accountAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(ctx, account.ID, accountMaxConcurrency)
@@ -3214,10 +3282,25 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 					return service.NewOpenAIWSClientCloseError(coderws.StatusInternalError, "failed to acquire account concurrency slot", err)
 				}
 				if !accountAcquired {
+					if accountReleaseFunc != nil {
+						accountReleaseFunc()
+					}
 					if userReleaseFunc != nil {
 						userReleaseFunc()
 					}
+					if service.IsOpenAIWSIngressLeaseLost(ctx, nil) || service.IsOpenAIWSSessionPreempted(ctx, nil) {
+						return context.Cause(ctx)
+					}
 					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is busy, please retry later", nil)
+				}
+				if service.IsOpenAIWSIngressLeaseLost(ctx, nil) || service.IsOpenAIWSSessionPreempted(ctx, nil) {
+					if accountReleaseFunc != nil {
+						accountReleaseFunc()
+					}
+					if userReleaseFunc != nil {
+						userReleaseFunc()
+					}
+					return context.Cause(ctx)
 				}
 				slotMu.Lock()
 				currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
@@ -3254,13 +3337,22 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 				} else {
 					releaseTurnSlots()
 				}
-				turnRequestedModel := attemptDesc.publicModel
+				turnRequestedModel := ""
 				turnUpstreamModel := ""
 				if result != nil {
-					if model := strings.TrimSpace(result.Model); model != "" && (turn > 1 || turnRequestedModel == "") {
+					if model := strings.TrimSpace(result.Model); model != "" && (turn > 1 || attemptDesc.publicModel == "") {
 						turnRequestedModel = model
 					}
 					turnUpstreamModel = strings.TrimSpace(result.UpstreamModel)
+				}
+				if turnRequestedModel == "" {
+					if turn == 1 && attemptDesc.publicModel != "" {
+						turnRequestedModel = attemptDesc.publicModel
+					} else if captured := getActiveTurnModel(); captured != "" {
+						turnRequestedModel = captured
+					} else {
+						turnRequestedModel = attemptDesc.publicModel
+					}
 				}
 				if turnRequestedModel != "" {
 					setActiveTurnModel(turnRequestedModel)
@@ -3322,14 +3414,14 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 						reqLog.Warn("openai.websocket_partial_error_with_image_result",
 							zap.Int64("account_id", account.ID),
 							zap.Int("image_count", result.ImageCount),
-							zap.Error(turnErr),
+							zap.String("error", sanitizeProxyErrorForLog(turnErr, account)),
 						)
 					} else {
 						reqLog.Warn("openai.websocket_partial_error_with_usage_result",
 							zap.Int64("account_id", account.ID),
 							zap.Int("input_tokens", result.Usage.InputTokens),
 							zap.Int("output_tokens", result.Usage.OutputTokens),
-							zap.Error(turnErr),
+							zap.String("error", sanitizeProxyErrorForLog(turnErr, account)),
 						)
 					}
 				}
@@ -3394,18 +3486,21 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 		// restoration, and hosted image turns are not portable across WS providers.
 		if (useCodexImageExtensionWS || attemptDesc.codexDecision.Execution == service.CodexImageExecutionHostedImage || attemptDesc.ordinaryNativeImage) && attemptDesc.previousResponseID == "" {
 			// Image families stay terminal: retrying another account could duplicate
-			// a successful-but-undelivered image, so the third return value is ignored.
-			handled, _, _ := h.tryFallbackOpenAIWebSocketIngressToHTTP(c, wsConn, reqLog, apiKey, account, attemptDesc.publicModel, wsFirstMessage, attemptDesc.usageChannelMapping)
+			// a successful-but-undelivered image, so failover errors are ignored,
+			// while control-plane aborts and terminal-write state propagate cleanly.
+			fb := h.tryFallbackOpenAIWebSocketIngressToHTTP(ctx, c, wsConn, reqLog, apiKey, account, attemptDesc.publicModel, wsFirstMessage, attemptDesc.usageChannelMapping)
 			releaseAccountSlot()
-			if handleIngressControlAbort("image_http_fallback", account.ID, attemptDesc.publicModel, nil) {
+			if fb.handled {
+				clientWSClosed.Store(true)
 				return
 			}
-			if !handled {
-				// These request families deliberately use an HTTP upstream. Falling
-				// through to the WebSocket proxy would call the same image account a
-				// second time and could duplicate a successful-but-undelivered image.
-				closeClientWSOnce(coderws.StatusInternalError, "image http upstream failed")
+			if handleIngressControlAbort("image_http_fallback", account.ID, attemptDesc.publicModel, fb.abortErr, fb.terminalWritten) {
+				return
 			}
+			// These request families deliberately use an HTTP upstream. Falling
+			// through to the WebSocket proxy would call the same image account a
+			// second time and could duplicate a successful-but-undelivered image.
+			closeClientWSOnce(coderws.StatusInternalError, "image http upstream failed")
 			return
 		}
 
@@ -3528,10 +3623,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 				return
 			}
 			if service.IsOpenAIWSHTTPFallbackSafe(err) {
-				if handled, _, _ := h.tryFallbackOpenAIWebSocketIngressToHTTP(c, wsConn, reqLog, apiKey, account, attemptDesc.publicModel, wsFirstMessage, attemptDesc.usageChannelMapping); handled {
+				fb := h.tryFallbackOpenAIWebSocketIngressToHTTP(ctx, c, wsConn, reqLog, apiKey, account, attemptDesc.publicModel, wsFirstMessage, attemptDesc.usageChannelMapping)
+				if fb.handled {
+					clientWSClosed.Store(true)
 					return
 				}
-				if handleIngressControlAbort("http_fallback_after_ws_error", account.ID, attemptDesc.publicModel, nil) {
+				if handleIngressControlAbort("http_fallback_after_ws_error", account.ID, attemptDesc.publicModel, fb.abortErr, fb.terminalWritten) {
 					return
 				}
 			}
@@ -3546,7 +3643,16 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 	closeClientWSOnce(coderws.StatusTryAgainLater, "upstream websocket unavailable")
 }
 
+type openAIWSHTTPFallbackResult struct {
+	handled         bool
+	missingTerminal bool
+	failoverErr     *service.UpstreamFailoverError
+	abortErr        error
+	terminalWritten bool
+}
+
 func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
+	ctx context.Context,
 	c *gin.Context,
 	wsConn *coderws.Conn,
 	reqLog *zap.Logger,
@@ -3555,16 +3661,19 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 	requestedModel string,
 	body []byte,
 	channelMappingWS service.ChannelMappingResult,
-) (handled, missingTerminal bool, failoverErr *service.UpstreamFailoverError) {
+) openAIWSHTTPFallbackResult {
 	if h == nil || h.gatewayService == nil || c == nil || wsConn == nil || account == nil {
-		return false, false, nil
+		return openAIWSHTTPFallbackResult{}
+	}
+	if ctx == nil && c.Request != nil {
+		ctx = c.Request.Context()
 	}
 	body = bytes.TrimSpace(body)
 	if len(body) == 0 || !gjson.ValidBytes(body) {
-		return false, false, nil
+		return openAIWSHTTPFallbackResult{}
 	}
 	if strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != "" {
-		return false, false, nil
+		return openAIWSHTTPFallbackResult{}
 	}
 	forwardBody := body
 	if strings.TrimSpace(gjson.GetBytes(body, "type").String()) == "response.create" {
@@ -3574,12 +3683,12 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 			if reqLog != nil {
 				reqLog.Warn("openai.websocket_http_fallback_request_normalize_failed", zap.Error(normalizeErr))
 			}
-			return false, false, nil
+			return openAIWSHTTPFallbackResult{}
 		}
 	}
 	fallbackRecorder := newOpenAIHTTPFallbackRecorder()
 	fallbackCtx, _ := gin.CreateTestContext(fallbackRecorder)
-	fallbackCtx.Request = c.Request.Clone(c.Request.Context())
+	fallbackCtx.Request = c.Request.Clone(ctx)
 	fallbackCtx.Request.Body = nil
 	for key, value := range c.Keys {
 		if key == service.OpenAIParsedRequestBodyKey {
@@ -3605,14 +3714,24 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 	}
 	h.recordCyberPolicyIfMarked(c, apiKey, account, bridgeSubscription, requestedModel, err != nil, bridgeCyberBlockBody, channelMappingWS.ToUsageFields(requestedModel, ""), service.HashUsageRequestPayload(body))
 	if err != nil {
-		if isOpenAITeamWorkspaceFailover(err, h.gatewayService.IsOpenAITeamLinkedResolverEnabled(c.Request.Context())) {
+		// Check BOTH original err AND context.Cause(ctx) BEFORE relaying any
+		// error body or mutating failover state so the handler remains the
+		// single owner of the bounded failure event and 1013 close.
+		if service.IsOpenAIWSIngressLeaseLost(ctx, err) || service.IsOpenAIWSSessionPreempted(ctx, err) {
+			return openAIWSHTTPFallbackResult{
+				abortErr:        err,
+				terminalWritten: service.OpenAIWSTerminalEventWritten(err),
+			}
+		}
+		if isOpenAITeamWorkspaceFailover(err, h.gatewayService.IsOpenAITeamLinkedResolverEnabled(ctx)) {
 			c.Set(openAITeamWorkspaceBlockedContextKey, true)
 		}
 		// Forward normally writes the upstream error before returning it. Relay
 		// that structured failure to Codex when available; the caller still treats
 		// the HTTP attempt as terminal for image request families.
+		terminalWritten := false
 		if len(fallbackRecorder.BodyBytes()) > 0 {
-			_ = writeOpenAIHTTPFallbackBodyToWS(c.Request.Context(), wsConn, fallbackRecorder)
+			_, terminalWritten = writeOpenAIHTTPFallbackBodyToWSWithTerminal(ctx, wsConn, fallbackRecorder)
 		}
 		if reqLog != nil {
 			fallbackFailFields := appendSanitizedProxyLogFields([]zap.Field{
@@ -3621,29 +3740,53 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 			}, account)
 			reqLog.Warn("openai.websocket_http_fallback_failed", fallbackFailFields...)
 		}
+		if service.IsOpenAIWSIngressLeaseLost(ctx, nil) || service.IsOpenAIWSSessionPreempted(ctx, nil) {
+			return openAIWSHTTPFallbackResult{
+				abortErr:        context.Cause(ctx),
+				terminalWritten: terminalWritten,
+			}
+		}
 		var failure *service.UpstreamFailoverError
 		if len(fallbackRecorder.BodyBytes()) == 0 && errors.As(err, &failure) && failure.Reason == service.GrokWSHTTPMissingTerminalReason {
 			// The upstream stream ended before any terminal frame. The caller
 			// retries the first turn on the backup account.
-			return false, true, nil
+			return openAIWSHTTPFallbackResult{missingTerminal: true}
 		}
 		if len(fallbackRecorder.BodyBytes()) == 0 && failure != nil && account.IsGrokOAuth() {
 			// Nothing reached the client yet. A protocol-compliant failover error
 			// from a Grok OAuth account can be handed back to the bounded account
 			// selection loop; the caller decides, and no second write happens here.
-			return false, false, failure
+			return openAIWSHTTPFallbackResult{failoverErr: failure}
 		}
-		return false, false, nil
+		return openAIWSHTTPFallbackResult{terminalWritten: terminalWritten}
+	}
+	if service.IsOpenAIWSIngressLeaseLost(ctx, nil) || service.IsOpenAIWSSessionPreempted(ctx, nil) {
+		return openAIWSHTTPFallbackResult{
+			abortErr: context.Cause(ctx),
+		}
 	}
 	if result == nil {
-		return false, false, nil
+		return openAIWSHTTPFallbackResult{}
 	}
 	codexImageToolCalled := service.CodexImageGenerationToolCalled(fallbackCtx)
 	if codexImageToolCalled {
 		c.Set(service.OpenAICodexImageGenerationToolCalledContextKey, true)
 	}
-	if !writeOpenAIHTTPFallbackBodyToWS(c.Request.Context(), wsConn, fallbackRecorder) {
-		return false, false, nil
+	wroteBody, terminalWritten := writeOpenAIHTTPFallbackBodyToWSWithTerminal(ctx, wsConn, fallbackRecorder)
+	if !wroteBody {
+		if service.IsOpenAIWSIngressLeaseLost(ctx, nil) || service.IsOpenAIWSSessionPreempted(ctx, nil) {
+			return openAIWSHTTPFallbackResult{
+				abortErr:        context.Cause(ctx),
+				terminalWritten: terminalWritten,
+			}
+		}
+		return openAIWSHTTPFallbackResult{terminalWritten: terminalWritten}
+	}
+	if service.IsOpenAIWSIngressLeaseLost(ctx, nil) || service.IsOpenAIWSSessionPreempted(ctx, nil) {
+		return openAIWSHTTPFallbackResult{
+			abortErr:        context.Cause(ctx),
+			terminalWritten: terminalWritten,
+		}
 	}
 	if reqLog != nil {
 		reqLog.Info("openai.websocket_http_fallback_succeeded",
@@ -3703,7 +3846,7 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 		})
 	}
 	closeOpenAIClientWS(wsConn, coderws.StatusNormalClosure, "fallback to http completed")
-	return true, false, nil
+	return openAIWSHTTPFallbackResult{handled: true, terminalWritten: terminalWritten}
 }
 
 // continueOpenAIWebSocketHTTPBridgeFailover applies the HTTP Responses failover
@@ -3890,8 +4033,22 @@ func writeOpenAITeamWorkspaceWSError(ctx context.Context, conn *coderws.Conn) {
 }
 
 func writeOpenAIHTTPFallbackBodyToWS(ctx context.Context, wsConn *coderws.Conn, recorder *openAIHTTPFallbackRecorder) bool {
-	if wsConn == nil || recorder == nil {
+	wrote, _ := writeOpenAIHTTPFallbackBodyToWSWithTerminal(ctx, wsConn, recorder)
+	return wrote
+}
+
+func isOpenAIWSTerminalPayloadType(eventType string) bool {
+	switch strings.ToLower(strings.TrimSpace(eventType)) {
+	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "error":
+		return true
+	default:
 		return false
+	}
+}
+
+func writeOpenAIHTTPFallbackBodyToWSWithTerminal(ctx context.Context, wsConn *coderws.Conn, recorder *openAIHTTPFallbackRecorder) (wrote bool, terminalWritten bool) {
+	if wsConn == nil || recorder == nil {
+		return false, false
 	}
 	body := recorder.BodyBytes()
 	if recorder.Code() >= 400 {
@@ -3900,14 +4057,16 @@ func writeOpenAIHTTPFallbackBodyToWS(ctx context.Context, wsConn *coderws.Conn, 
 			msg = http.StatusText(recorder.Code())
 		}
 		payload := fmt.Sprintf(`{"type":"response.failed","error":{"type":"upstream_error","message":%q}}`, msg)
-		return wsConn.Write(ctx, coderws.MessageText, []byte(payload)) == nil
+		if wsConn.Write(ctx, coderws.MessageText, []byte(payload)) == nil {
+			return true, true
+		}
+		return false, false
 	}
 	contentType := strings.ToLower(recorder.Header().Get("Content-Type"))
 	if strings.Contains(contentType, "text/event-stream") || bytes.Contains(body, []byte("data:")) {
 		scanner := bufio.NewScanner(bytes.NewReader(body))
 		buf := make([]byte, 0, 64*1024)
 		scanner.Buffer(buf, 16*1024*1024)
-		wrote := false
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
 			if !strings.HasPrefix(line, "data:") {
@@ -3918,21 +4077,30 @@ func writeOpenAIHTTPFallbackBodyToWS(ctx context.Context, wsConn *coderws.Conn, 
 				continue
 			}
 			if err := wsConn.Write(ctx, coderws.MessageText, []byte(payload)); err != nil {
-				return false
+				return false, terminalWritten
 			}
 			wrote = true
+			if isOpenAIWSTerminalPayloadType(gjson.Get(payload, "type").String()) {
+				terminalWritten = true
+			}
 		}
-		return wrote && scanner.Err() == nil
+		return wrote && scanner.Err() == nil, terminalWritten
 	}
 	trimmedBody := bytes.TrimSpace(body)
 	if len(trimmedBody) == 0 || !gjson.ValidBytes(trimmedBody) {
-		return false
+		return false, false
 	}
 	if eventType := strings.TrimSpace(gjson.GetBytes(trimmedBody, "type").String()); strings.HasPrefix(eventType, "response.") {
-		return wsConn.Write(ctx, coderws.MessageText, trimmedBody) == nil
+		if wsConn.Write(ctx, coderws.MessageText, trimmedBody) == nil {
+			return true, isOpenAIWSTerminalPayloadType(eventType)
+		}
+		return false, false
 	}
 	payload := []byte(`{"type":"response.completed","response":` + string(trimmedBody) + `}`)
-	return wsConn.Write(ctx, coderws.MessageText, payload) == nil
+	if wsConn.Write(ctx, coderws.MessageText, payload) == nil {
+		return true, true
+	}
+	return false, false
 }
 
 func (h *OpenAIGatewayHandler) recoverResponsesPanic(c *gin.Context, streamStarted *bool) {

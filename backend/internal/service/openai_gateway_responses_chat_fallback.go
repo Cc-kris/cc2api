@@ -478,10 +478,14 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 
 	finishReason := ""
+	sawInvalidOrError := false
 	for scanner.Scan() {
 		line := scanner.Text()
 		payload, ok := extractOpenAISSEDataLine(line)
 		if !ok {
+			if isOpenAIChatSSEErrorEventLine(line) {
+				sawInvalidOrError = true
+			}
 			continue
 		}
 		payload = strings.TrimSpace(payload)
@@ -491,6 +495,9 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		if payload == "[DONE]" {
 			sawDone = true
 			break
+		}
+		if isOpenAIChatSSEErrorPayload(payload) {
+			sawInvalidOrError = true
 		}
 
 		if u := extractCCStreamUsage(payload); u != nil {
@@ -522,7 +529,11 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		}
 		for _, choice := range chunk.Choices {
 			if choice.FinishReason != nil && strings.TrimSpace(*choice.FinishReason) != "" {
-				finishReason = strings.TrimSpace(*choice.FinishReason)
+				if valid, ok := isValidOpenAIChatCompletionFinishReason(*choice.FinishReason); ok {
+					finishReason = valid
+				} else {
+					sawInvalidOrError = true
+				}
 			}
 		}
 		if firstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) && chatChunkStartsResponsesOutput(&chunk) {
@@ -578,10 +589,12 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	}
 
 	terminalEvent := ""
-	if sawDone {
-		terminalEvent = "[DONE]"
-	} else if finishReason != "" {
-		terminalEvent = finishReason
+	if !sawInvalidOrError {
+		if sawDone {
+			terminalEvent = "[DONE]"
+		} else if finishReason != "" {
+			terminalEvent = finishReason
+		}
 	}
 	var reqCtxErr error
 	if c != nil && c.Request != nil {

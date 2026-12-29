@@ -62,17 +62,19 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// OpenAI API Key Chat upstreams do not understand Anthropic web_search; use
 	// the shared emulation only for an explicitly enabled, search-only request.
 	if account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey &&
-		shouldEmulateWebSearchFor(ctx, s.settingService, s.channelService, account, openAIMessagesGroupID(c), body) {
+		shouldEmulateWebSearchFor(ctx, s.settingService, s.channelService, account, openAIMessagesGroupID(c), body, s.messagesWebSearchSearcher()) {
 		stream := gjson.GetBytes(body, "stream").Bool()
-		res, err := writeEmulatedWebSearch(ctx, c, account, body, gjson.GetBytes(body, "model").String(), stream)
+		res, err := writeEmulatedWebSearch(ctx, c, account, body, gjson.GetBytes(body, "model").String(), stream, s.messagesWebSearchSearcher())
 		if err != nil {
 			return nil, err
 		}
-		terminalEvent := ""
-		if stream {
-			terminalEvent = "message_stop"
-		}
-		return &OpenAIForwardResult{Model: res.Model, Stream: stream, UpstreamTerminalEvent: terminalEvent, Duration: res.Duration}, nil
+		clientDisconnect := res.ClientDisconnect || (ctx != nil && ctx.Err() != nil) || (c != nil && c.Request != nil && c.Request.Context().Err() != nil)
+		return &OpenAIForwardResult{
+			Model:            res.Model,
+			Stream:           stream,
+			ClientDisconnect: clientDisconnect,
+			Duration:         res.Duration,
+		}, nil
 	}
 	// 上游协议统一由 resolveUpstreamProtocolFor 判定：显式 api_protocol / 账号
 	// credentials.protocol_rules / 模型协议目录 / 国产受控桥接与 OpenAI 探针在此收口。
@@ -1065,13 +1067,16 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 	var usage OpenAIUsage
 	var firstTokenMs *int
 	finishReason := ""
+	sawInvalidOrError := false
 	startSize := c.Writer.Size()
 	resultWithUsage := func() *OpenAIForwardResult {
 		terminalEvent := ""
-		if stream.sawTerminal {
-			terminalEvent = "[DONE]"
-		} else if finishReason != "" {
-			terminalEvent = finishReason
+		if !sawInvalidOrError {
+			if stream.sawTerminal {
+				terminalEvent = "[DONE]"
+			} else if finishReason != "" {
+				terminalEvent = finishReason
+			}
 		}
 		return &OpenAIForwardResult{
 			RequestID:             requestID,
@@ -1155,13 +1160,23 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 		if !ok {
 			break
 		}
-		payload, ok := extractOpenAISSEDataLine(strings.TrimSpace(line))
-		if !ok || payload == "" {
+		trimmedLine := strings.TrimSpace(line)
+		payload, ok := extractOpenAISSEDataLine(trimmedLine)
+		if !ok {
+			if isOpenAIChatSSEErrorEventLine(trimmedLine) {
+				sawInvalidOrError = true
+			}
+			continue
+		}
+		if payload == "" {
 			continue
 		}
 		if payload == "[DONE]" {
 			stream.sawTerminal = true
 			break
+		}
+		if isOpenAIChatSSEErrorPayload(payload) {
+			sawInvalidOrError = true
 		}
 		var chunk apicompat.ChatCompletionsChunk
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
@@ -1173,7 +1188,11 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 		}
 		for _, choice := range chunk.Choices {
 			if choice.FinishReason != nil && strings.TrimSpace(*choice.FinishReason) != "" {
-				finishReason = strings.TrimSpace(*choice.FinishReason)
+				if valid, ok := isValidOpenAIChatCompletionFinishReason(*choice.FinishReason); ok {
+					finishReason = valid
+				} else {
+					sawInvalidOrError = true
+				}
 			}
 		}
 		if chunk.Usage != nil {
