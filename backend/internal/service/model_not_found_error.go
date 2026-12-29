@@ -1,21 +1,86 @@
 package service
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 )
 
-var upstreamModelNotFoundKeywords = []string{"model not found", "unknown model", "not found"}
+var upstreamModelNotFoundPhrases = []string{
+	"model not found",
+	"model does not exist",
+	"unknown model",
+	"no such model",
+	"model is not supported",
+	"unsupported model",
+	"model was not found",
+	"model is not found",
+}
 
 func isUpstreamModelNotFoundError(statusCode int, body []byte) bool {
 	if statusCode != http.StatusNotFound {
 		return false
 	}
-	normalized := normalizeModelNotFoundBody(body)
-	if normalized == "" || !strings.Contains(normalized, "model") {
+	code := normalizeUpstreamErrorCode(extractUpstreamErrorCode(body))
+	if code != "" && !isNumericStatusCode(code) {
+		if isExplicitAuthErrorCode(code) {
+			return false
+		}
+		if isExplicitModelNotFoundCode(code) {
+			return true
+		}
+		if code == "endpoint_not_found" || code == "route_not_found" {
+			return false
+		}
+	}
+
+	rawMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
+	if rawMsg == "" && !json.Valid(body) {
+		rawMsg = strings.TrimSpace(string(body))
+	}
+	if rawMsg == "" {
 		return false
 	}
-	return containsModelNotFoundKeyword(normalized)
+	return matchesUpstreamModelNotFoundMessage(rawMsg)
+}
+
+func matchesUpstreamModelNotFoundMessage(rawMsg string) bool {
+	lowerRaw := strings.ToLower(strings.TrimSpace(rawMsg))
+	normalized := normalizeModelNotFoundBody([]byte(rawMsg))
+	if normalized == "" {
+		return false
+	}
+	for _, phrase := range upstreamModelNotFoundPhrases {
+		if strings.Contains(normalized, phrase) {
+			return true
+		}
+	}
+	// 匹配带具体模型名的标准句式，如：
+	// - "The model 'gpt-5.4' does not exist"
+	// - "The requested model was not found"
+	// - "models/gemini-x is not found for API version v1beta"
+	if strings.Contains(normalized, "the model ") &&
+		(strings.Contains(normalized, "does not exist") ||
+			strings.Contains(normalized, "was not found") ||
+			strings.Contains(normalized, "is not found") ||
+			strings.Contains(normalized, "not found")) {
+		return true
+	}
+	if strings.Contains(normalized, "requested model") &&
+		(strings.Contains(normalized, "not found") || strings.Contains(normalized, "does not exist")) {
+		return true
+	}
+	if strings.Contains(normalized, "model ") && strings.Contains(normalized, "does not exist") {
+		return true
+	}
+	if strings.Contains(lowerRaw, "models/") &&
+		!strings.Contains(normalized, "endpoint") &&
+		(strings.Contains(normalized, "is not found") ||
+			strings.Contains(normalized, "was not found") ||
+			strings.Contains(normalized, "does not exist")) {
+		return true
+	}
+	return false
 }
 
 func isModelNotFoundError(statusCode int, body []byte) bool {
@@ -46,23 +111,11 @@ func isOpenAICodexPlanGatedModelError(statusCode int, body []byte) bool {
 	return strings.Contains(normalized, openAICodexPlanGatedModelPhrase)
 }
 
-func containsModelNotFoundKeyword(normalizedBody string) bool {
-	if normalizedBody == "" {
-		return false
-	}
-	for _, keyword := range upstreamModelNotFoundKeywords {
-		if strings.Contains(normalizedBody, keyword) {
-			return true
-		}
-	}
-	return false
-}
-
 func normalizeModelNotFoundBody(body []byte) string {
 	if len(body) == 0 {
 		return ""
 	}
 	normalized := strings.ToLower(string(body))
-	normalized = strings.NewReplacer("_", " ", "-", " ", "\n", " ", "\r", " ", "\t", " ").Replace(normalized)
+	normalized = strings.NewReplacer("_", " ", "-", " ", "'", " ", "\"", " ", "`", " ", "\n", " ", "\r", " ", "\t", " ").Replace(normalized)
 	return strings.Join(strings.Fields(normalized), " ")
 }

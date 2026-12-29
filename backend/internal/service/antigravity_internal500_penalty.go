@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -32,6 +33,7 @@ const (
 	internal500Tier2Env             = "GATEWAY_ANTIGRAVITY_INTERNAL500_TIER2_SECONDS"
 	internal500DisableEnv           = "GATEWAY_ANTIGRAVITY_INTERNAL500_DISABLE_ACCOUNT"
 	defaultInternal500ImageCooldown = 2 * time.Minute
+	antigravityInternal500ImageReason = "antigravity_internal500_image"
 )
 
 func positiveSecondsFromEnv(name string, fallback time.Duration) time.Duration {
@@ -39,8 +41,8 @@ func positiveSecondsFromEnv(name string, fallback time.Duration) time.Duration {
 	if raw == "" {
 		return fallback
 	}
-	seconds, err := strconv.Atoi(raw)
-	if err != nil || seconds <= 0 {
+	seconds, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || seconds <= 0 || seconds > math.MaxInt64/int64(time.Second) {
 		return fallback
 	}
 	return time.Duration(seconds) * time.Second
@@ -72,12 +74,12 @@ func (s *AntigravityGatewayService) handleInternal500ForModel(
 ) {
 	if account != nil && isAntigravityGeminiImageModel(modelKey) {
 		until := time.Now().Add(internal500ImageCooldown())
-		if setModelRateLimitByModelName(ctx, s.accountRepo, account.ID, modelKey, prefix, http.StatusInternalServerError, until, false) {
-			s.updateAccountModelRateLimitInCache(ctx, account, modelKey, until)
+		if setModelRateLimitByModelNameWithReason(ctx, s.accountRepo, account.ID, modelKey, prefix, http.StatusInternalServerError, until, false, antigravityInternal500ImageReason) {
+			setAccountModelRateLimitSnapshot(account, modelKey, until, antigravityInternal500ImageReason, time.Now())
+			slog.Info("internal500_image_model_cooldown",
+				"account_id", account.ID, "account_name", account.Name, "model", modelKey,
+				"duration", time.Until(until).Truncate(time.Second))
 		}
-		slog.Info("internal500_image_model_cooldown",
-			"account_id", account.ID, "account_name", account.Name, "model", modelKey,
-			"duration", time.Until(until).Truncate(time.Second))
 		return
 	}
 	s.handleInternal500RetryExhausted(ctx, prefix, account)

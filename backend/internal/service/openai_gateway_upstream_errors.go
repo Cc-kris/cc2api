@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/tidwall/gjson"
 )
 
 const openAIUpstreamErrorBodyReadLimit int64 = 512 << 10
@@ -61,21 +62,93 @@ func mapUpstreamStatus(status int) int {
 	}
 }
 
+func normalizeUpstreamErrorCode(raw string) string {
+	code := strings.ToLower(strings.TrimSpace(raw))
+	if code == "" {
+		return ""
+	}
+	return strings.ReplaceAll(code, "-", "_")
+}
+
+func isNumericStatusCode(code string) bool {
+	if len(code) != 3 {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		if code[i] < '0' || code[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isExplicitAuthErrorCode(normalizedCode string) bool {
+	switch normalizedCode {
+	case "invalid_api_key",
+		"authentication_error",
+		"invalid_auth",
+		"unauthorized",
+		"invalid_token",
+		"expired_token",
+		"expired_api_key",
+		"token_invalidated",
+		"token_revoked",
+		"invalid_credentials",
+		"account_deactivated",
+		"permission_denied",
+		"access_denied",
+		"insufficient_quota",
+		"billing_hard_limit_reached":
+		return true
+	default:
+		return false
+	}
+}
+
+func isExplicitModelNotFoundCode(normalizedCode string) bool {
+	switch normalizedCode {
+	case "model_not_found",
+		"unknown_model",
+		"model_not_supported",
+		"unsupported_model",
+		"invalid_model",
+		"model_does_not_exist",
+		"no_such_model":
+		return true
+	default:
+		return false
+	}
+}
+
 func isOpenAICompatibleModelNotFound400(respBody []byte) bool {
 	return isOpenAICompatibleModelNotFoundBody(respBody)
 }
 
 func isOpenAICompatibleModelNotFoundBody(respBody []byte) bool {
-	code := strings.TrimSpace(extractUpstreamErrorCode(respBody))
-	if code != "" {
-		return strings.EqualFold(code, "model_not_found")
+	code := normalizeUpstreamErrorCode(extractUpstreamErrorCode(respBody))
+	errType := normalizeUpstreamErrorCode(gjson.GetBytes(respBody, "error.type").String())
+	// 真正的认证错误码保持最高优先级，避免把认证失败误判为模型不存在。
+	if isExplicitAuthErrorCode(code) {
+		return false
 	}
-	msg := strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
-	if msg == "" {
-		msg = strings.ToLower(strings.TrimSpace(string(respBody)))
+	if isExplicitModelNotFoundCode(code) {
+		return true
 	}
+	if code != "" && !isNumericStatusCode(code) {
+		return false
+	}
+	if isExplicitAuthErrorCode(errType) {
+		return false
+	}
+
+	rawMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
+	if rawMsg == "" && !json.Valid(respBody) {
+		rawMsg = strings.TrimSpace(string(respBody))
+	}
+	if rawMsg == "" {
+		return false
+	}
+	msg := strings.ToLower(rawMsg)
 	return strings.Contains(msg, "unknown provider for model") ||
-		strings.Contains(msg, "unknown model") ||
-		strings.Contains(msg, "model not found") ||
-		strings.Contains(msg, "model is not supported")
+		matchesUpstreamModelNotFoundMessage(rawMsg)
 }

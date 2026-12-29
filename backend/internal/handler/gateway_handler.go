@@ -924,7 +924,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					// Antigravity 转发路径不支持流拼接，换下一个账号
 					err = service.NewStreamContinuationUnsupportedFailover()
 				} else {
-					result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, body, hasBoundSession)
+					result, err = h.antigravityGatewayService.Forward(
+						requestCtx, c, account, body, hasBoundSession,
+						service.WithForwardGeminiSession(derefGroupID(currentAPIKey.GroupID), sessionKey),
+					)
 				}
 			} else {
 				result, err = h.gatewayService.Forward(requestCtx, c, account, parsedReq)

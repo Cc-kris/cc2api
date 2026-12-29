@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 	"time"
 )
@@ -10,9 +11,19 @@ type upstreamErrorModelKey struct{}
 type upstreamErrorOutcomeKey struct{}
 type upstreamErrorOutcome struct{ modelOnly bool }
 
+func withUpstreamErrorRequestedModel(ctx context.Context, requestedModel string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if model := strings.TrimSpace(requestedModel); model != "" {
+		return context.WithValue(ctx, upstreamErrorModelKey{}, model)
+	}
+	return ctx
+}
+
 func upstreamErrorModelContext(ctx context.Context, models []string) context.Context {
 	if len(models) > 0 && strings.TrimSpace(models[0]) != "" {
-		return context.WithValue(ctx, upstreamErrorModelKey{}, strings.TrimSpace(models[0]))
+		return withUpstreamErrorRequestedModel(ctx, models[0])
 	}
 	return ctx
 }
@@ -42,15 +53,25 @@ func (s *RateLimitService) handleModelScopedUpstreamError(ctx context.Context, a
 	if model == "" {
 		return false
 	}
-	code := strings.ToLower(extractUpstreamErrorCode(body))
-	message := strings.ToLower(extractUpstreamErrorMessage(body))
-	unsupported := (status == 400 || status == 404) && (code == "model_not_found" || strings.Contains(message, "model does not exist") || strings.Contains(message, "model is not supported"))
+	code := normalizeUpstreamErrorCode(extractUpstreamErrorCode(body))
+	if isExplicitAuthErrorCode(code) {
+		return false
+	}
+	rawMessage := strings.TrimSpace(extractUpstreamErrorMessage(body))
+	message := strings.ToLower(rawMessage)
+	unsupported := (status == 400 || status == 404) && (isExplicitModelNotFoundCode(code) ||
+		matchesUpstreamModelNotFoundMessage(rawMessage))
 	policy := status == 403 && (code == "model_access_denied" || code == "model_not_allowed" || strings.Contains(message, "not allowed to access this model"))
 	if !unsupported && !policy {
 		return false
 	}
 	until := time.Now().Add(15 * time.Minute)
 	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, model, until); err != nil {
+		slog.Warn("model_scoped_upstream_error_set_model_rate_limit_failed",
+			"account_id", account.ID,
+			"model", model,
+			"status_code", status,
+			"error", err)
 		return false
 	}
 	s.notifyModelCooldownPersisted(ctx, account.ID)

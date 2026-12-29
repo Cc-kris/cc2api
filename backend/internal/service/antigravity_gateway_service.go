@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"math"
 	mathrand "math/rand"
 	"net"
 	"net/http"
@@ -566,10 +567,10 @@ func (s *AntigravityGatewayService) handleSingleAccountRetryInPlace(
 
 // antigravityRetryLoop 执行带 URL fallback 的重试循环
 func (s *AntigravityGatewayService) antigravityRetryLoop(p antigravityRetryLoopParams) (*antigravityRetryLoopResult, error) {
-	// 预检查：模型限流 + overages 启用 + 积分未耗尽 → 直接注入 AI Credits
+	// 预检查：模型限流 + overages 启用 + 积分未耗尽 → 直接注入 AI Credits（故障冷却不得绕过）
 	overagesInjected := false
-	if p.requestedModel != "" && p.account.Platform == PlatformAntigravity &&
-		p.account.IsOveragesEnabled() && !p.account.isCreditsExhausted() &&
+	if p.requestedModel != "" &&
+		p.account.canBypassModelRateLimitWithOverages(p.ctx, p.requestedModel) &&
 		p.account.isModelRateLimitedWithContext(p.ctx, p.requestedModel) {
 		if creditsBody := injectEnabledCreditTypes(p.body); creditsBody != nil {
 			p.body = creditsBody
@@ -960,16 +961,47 @@ func (s *AntigravityGatewayService) checkErrorPolicy(ctx context.Context, accoun
 // applyErrorPolicy 应用错误策略结果，返回是否应终止当前循环及应返回的状态码。
 // ErrorPolicySkipped 时 outStatus 为 500（前端约定：未命中的错误返回 500）。
 func (s *AntigravityGatewayService) applyErrorPolicy(p antigravityRetryLoopParams, statusCode int, headers http.Header, respBody []byte) (handled bool, outStatus int, retErr error) {
+	if p.account != nil && p.account.Platform == PlatformAntigravity {
+		// P1-01: 在调用带停调写入副作用的 checkErrorPolicy 之前识别确定性模型配额错误，
+		// 避免账号启用 429/503 临时停调规则时先写整号停调而跳过模型/族冷却与清粘性；
+		// 同时保留 MODEL_CAPACITY_EXHAUSTED、短等待智能重试、单账号 503 原地重试及 overages 语义。
+		if statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
+			shouldSmartRetry, shouldRateLimitModel, _, _, isModelCapacityExhausted := shouldTriggerAntigravitySmartRetry(p.account, respBody)
+			if isModelCapacityExhausted || (shouldSmartRetry && !shouldRateLimitModel) {
+				return false, statusCode, nil
+			}
+			if statusCode == http.StatusServiceUnavailable && isSingleAccountRetry(p.ctx) && shouldRateLimitModel {
+				return false, statusCode, nil
+			}
+			if statusCode == http.StatusTooManyRequests &&
+				classifyAntigravity429(respBody) == antigravity429QuotaExhausted &&
+				p.account.IsOveragesEnabled() &&
+				!p.account.isCreditsExhausted() {
+				return false, statusCode, nil
+			}
+			if handledModel, rateLimitedModel := s.handleAntigravityModelRateLimitBeforePolicy(p, statusCode, headers, respBody); handledModel {
+				return true, statusCode, &AntigravityAccountSwitchError{
+					OriginalAccountID: p.account.ID,
+					RateLimitedModel:  rateLimitedModel,
+					IsStickySession:   p.isStickySession,
+				}
+			}
+		}
+
+		// P1-02: Antigravity OAuth 401 必须走 HandleUpstreamError 中的 OAuth 401 恢复/禁用路径，
+		// 置于普通临时停调规则之前，避免命中本地 401 规则时被截断。
+		if statusCode == http.StatusUnauthorized &&
+			p.account.Type == AccountTypeOAuth &&
+			!p.account.IsCustomErrorCodesEnabled() &&
+			!p.account.IsPoolMode() {
+			return false, statusCode, nil
+		}
+	}
+
 	switch s.checkErrorPolicy(p.ctx, p.account, statusCode, respBody) {
 	case ErrorPolicySkipped:
-		if s.handleAntigravityModelRateLimitBeforePolicy(p, statusCode, headers, respBody) {
-			return true, statusCode, nil
-		}
 		return true, http.StatusInternalServerError, nil
 	case ErrorPolicyMatched:
-		if s.handleAntigravityModelRateLimitBeforePolicy(p, statusCode, headers, respBody) {
-			return true, statusCode, nil
-		}
 		_ = p.handleError(p.ctx, p.prefix, p.account, statusCode, headers, respBody,
 			p.requestedModel, p.groupID, p.sessionHash, p.isStickySession)
 		return true, statusCode, nil
@@ -981,29 +1013,44 @@ func (s *AntigravityGatewayService) applyErrorPolicy(p antigravityRetryLoopParam
 	return false, statusCode, nil
 }
 
-func (s *AntigravityGatewayService) handleAntigravityModelRateLimitBeforePolicy(p antigravityRetryLoopParams, statusCode int, headers http.Header, respBody []byte) bool {
+func (s *AntigravityGatewayService) handleAntigravityModelRateLimitBeforePolicy(p antigravityRetryLoopParams, statusCode int, headers http.Header, respBody []byte) (bool, string) {
 	if statusCode != http.StatusTooManyRequests && statusCode != http.StatusServiceUnavailable {
-		return false
+		return false, ""
 	}
 	if p.account == nil || p.account.Platform != PlatformAntigravity {
-		return false
+		return false, ""
+	}
+	repo := p.accountRepo
+	if repo == nil {
+		repo = s.accountRepo
 	}
 	_, shouldRateLimitModel, waitDuration, modelName, isModelCapacityExhausted := shouldTriggerAntigravitySmartRetry(p.account, respBody)
-	if isModelCapacityExhausted || !shouldRateLimitModel || strings.TrimSpace(modelName) == "" {
-		return false
+	var resetAt time.Time
+	if !isModelCapacityExhausted && shouldRateLimitModel && strings.TrimSpace(modelName) != "" {
+		rateLimitDuration := waitDuration
+		if rateLimitDuration <= 0 {
+			rateLimitDuration = antigravityDefaultRateLimitDuration
+		}
+		resetAt = time.Now().Add(rateLimitDuration)
+	} else if statusCode == http.StatusTooManyRequests && classifyAntigravity429(respBody) == antigravity429QuotaExhausted {
+		modelName = resolveFinalAntigravityModelKey(p.ctx, p.account, p.requestedModel)
+		if strings.TrimSpace(modelName) == "" {
+			modelName = resolveAntigravityModelKey(p.requestedModel)
+		}
+		if strings.TrimSpace(modelName) == "" {
+			return false, ""
+		}
+		resetAt = s.resolveResetTime(ParseGeminiRateLimitResetTime(respBody), s.getDefaultRateLimitDuration())
+	} else {
+		return false, ""
 	}
-	rateLimitDuration := waitDuration
-	if rateLimitDuration <= 0 {
-		rateLimitDuration = antigravityDefaultRateLimitDuration
-	}
-	resetAt := time.Now().Add(rateLimitDuration)
-	if !s.setAntigravityModelRateLimits(p.ctx, p.accountRepo, p.account, modelName, p.prefix, statusCode, resetAt, false) {
-		return false
+	if !s.setAntigravityModelRateLimits(p.ctx, repo, p.account, modelName, p.prefix, statusCode, resetAt, false) {
+		return false, ""
 	}
 	s.clearStickySession(p.ctx, p.groupID, p.sessionHash)
 	logger.LegacyPrintf("service.antigravity_gateway", "%s status=%d model_rate_limited_before_error_policy model=%s account=%d reset_in=%v",
-		p.prefix, statusCode, modelName, p.account.ID, rateLimitDuration)
-	return true
+		p.prefix, statusCode, modelName, p.account.ID, time.Until(resetAt).Truncate(time.Second))
+	return true, modelName
 }
 
 // mapAntigravityModel 获取映射后的模型名
@@ -1447,7 +1494,7 @@ func (s *AntigravityGatewayService) unwrapV1InternalResponse(body []byte) ([]byt
 //	      └─ retryDelay <  7s → 等待后重试 1 次
 //	          ├─ 成功 → 正常返回
 //	          └─ 失败 → 设置模型限流 + 清除粘性绑定 → 切换账号
-func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte, isStickySession bool) (*ForwardResult, error) {
+func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte, isStickySession bool, options ...ForwardGeminiOption) (*ForwardResult, error) {
 	beginUpstreamResponseModelObservation(c) // V03-R11：每次转发尝试重置上游响应模型观测（本路径未接观测时保持为空，避免沿用上次尝试的值）
 	// 上游透传账号直接转发，不走 OAuth token 刷新
 	if account.Type == AccountTypeUpstream {
@@ -1455,6 +1502,12 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 	}
 
 	startTime := time.Now()
+	forwardOpts := forwardGeminiOptions{}
+	for _, apply := range options {
+		if apply != nil {
+			apply(&forwardOpts)
+		}
+	}
 
 	sessionID := getSessionID(c)
 	prefix := logPrefix(sessionID, account.Name)
@@ -1542,8 +1595,8 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 		handleError:     s.handleUpstreamError,
 		requestedModel:  originalModel,
 		isStickySession: isStickySession, // Forward 由上层判断粘性会话
-		groupID:         0,               // Forward 方法没有 groupID，由上层处理粘性会话清除
-		sessionHash:     "",              // Forward 方法没有 sessionHash，由上层处理粘性会话清除
+		groupID:         forwardOpts.groupID,
+		sessionHash:     forwardOpts.sessionHash,
 	})
 	if err != nil {
 		// 检查是否是账号切换信号，转换为 UpstreamFailoverError 让 Handler 切换账号
@@ -1628,8 +1681,8 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 					handleError:     s.handleUpstreamError,
 					requestedModel:  originalModel,
 					isStickySession: isStickySession,
-					groupID:         0,  // Forward 方法没有 groupID，由上层处理粘性会话清除
-					sessionHash:     "", // Forward 方法没有 sessionHash，由上层处理粘性会话清除
+					groupID:         forwardOpts.groupID,
+					sessionHash:     forwardOpts.sessionHash,
 				})
 				if retryErr != nil {
 					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -1756,8 +1809,8 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 							handleError:     s.handleUpstreamError,
 							requestedModel:  originalModel,
 							isStickySession: isStickySession,
-							groupID:         0,
-							sessionHash:     "",
+							groupID:         forwardOpts.groupID,
+							sessionHash:     forwardOpts.sessionHash,
 						})
 						if retryErr == nil {
 							retryResp := retryResult.resp
@@ -1813,7 +1866,11 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 				}
 			}
 
-			s.handleUpstreamError(ctx, prefix, account, resp.StatusCode, resp.Header, respBody, originalModel, 0, "", isStickySession)
+			errCtx := withUpstreamErrorRequestedModel(ctx, originalModel)
+			if _, hasThinking := ThinkingEnabledFromContext(errCtx); !hasThinking {
+				errCtx = WithThinkingEnabled(errCtx, thinkingEnabled, false)
+			}
+			s.handleUpstreamError(errCtx, prefix, account, resp.StatusCode, resp.Header, respBody, originalModel, forwardOpts.groupID, forwardOpts.sessionHash, isStickySession)
 
 			// 精确匹配服务端配置类 400 错误，触发同账号重试 + failover
 			if resp.StatusCode == http.StatusBadRequest {
@@ -2383,8 +2440,20 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
 		// 模型兜底：模型不存在且开启 fallback 时，自动用 fallback 模型重试一次
+		modelNotFoundHandledBeforeFallback := false
 		if s.settingService != nil && s.settingService.IsModelFallbackEnabled(ctx) &&
 			isModelNotFoundError(resp.StatusCode, respBody) {
+			// 原生 Gemini fallback 前，若是严格 404 model-not-found，先对原模型记录 30 分钟冷却，
+			// 避免 fallback 成功后直接 goto handleSuccess 而丢失原模型冷却。
+			if s.rateLimitService != nil && isUpstreamModelNotFoundError(resp.StatusCode, respBody) {
+				modelNotFoundHandledBeforeFallback = s.rateLimitService.HandleUpstreamModelNotFound(
+					withUpstreamErrorRequestedModel(ctx, originalModel),
+					account,
+					originalModel,
+					resp.StatusCode,
+					respBody,
+				)
+			}
 			fallbackModel := s.settingService.GetFallbackModel(ctx, PlatformAntigravity)
 			if fallbackModel != "" && fallbackModel != mappedModel {
 				logger.LegacyPrintf("service.antigravity_gateway", "[Antigravity] Model not found (%s), retrying with fallback model %s (account: %s)", mappedModel, fallbackModel, account.Name)
@@ -2533,7 +2602,9 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 		if unwrapErr != nil || len(unwrappedForOps) == 0 {
 			unwrappedForOps = respBody
 		}
-		s.handleUpstreamError(ctx, prefix, account, resp.StatusCode, resp.Header, respBody, originalModel, forwardOpts.groupID, forwardOpts.sessionHash, isStickySession)
+		if !modelNotFoundHandledBeforeFallback {
+			s.handleUpstreamError(withUpstreamErrorRequestedModel(ctx, originalModel), prefix, account, resp.StatusCode, resp.Header, respBody, originalModel, forwardOpts.groupID, forwardOpts.sessionHash, isStickySession)
+		}
 		upstreamMsg := strings.TrimSpace(extractAntigravityErrorMessage(unwrappedForOps))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 		upstreamDetail := s.getUpstreamErrorDetail(unwrappedForOps)
@@ -2753,10 +2824,17 @@ func (s *AntigravityGatewayService) setAntigravityModelRateLimits(ctx context.Co
 }
 
 func (s *AntigravityGatewayService) clearStickySession(ctx context.Context, groupID int64, sessionHash string) {
-	if s == nil || s.cache == nil || strings.TrimSpace(sessionHash) == "" {
+	if s == nil {
 		return
 	}
-	if err := s.cache.DeleteSessionAccountID(ctx, groupID, sessionHash); err != nil {
+	clearStickySessionWithCache(ctx, s.cache, groupID, sessionHash)
+}
+
+func clearStickySessionWithCache(ctx context.Context, cache GatewayCache, groupID int64, sessionHash string) {
+	if cache == nil || strings.TrimSpace(sessionHash) == "" {
+		return
+	}
+	if err := cache.DeleteSessionAccountID(ctx, groupID, sessionHash); err != nil {
 		logger.LegacyPrintf("service.antigravity_gateway", "[antigravity-Forward] sticky_session_clear_failed group_id=%d session=%s err=%v", groupID, shortSessionHash(sessionHash), err)
 	}
 }
@@ -2765,11 +2843,15 @@ func (s *AntigravityGatewayService) clearStickySession(ctx context.Context, grou
 // 直接使用上游返回的模型 ID（如 claude-sonnet-4-5）作为限流 key
 // 返回是否已成功设置（若模型名为空或 repo 为 nil 将返回 false）
 func setModelRateLimitByModelName(ctx context.Context, repo AccountRepository, accountID int64, modelName, prefix string, statusCode int, resetAt time.Time, afterSmartRetry bool) bool {
+	return setModelRateLimitByModelNameWithReason(ctx, repo, accountID, modelName, prefix, statusCode, resetAt, afterSmartRetry, "")
+}
+
+func setModelRateLimitByModelNameWithReason(ctx context.Context, repo AccountRepository, accountID int64, modelName, prefix string, statusCode int, resetAt time.Time, afterSmartRetry bool, reason string) bool {
 	if repo == nil || modelName == "" {
 		return false
 	}
 	// 直接使用官方模型 ID 作为 key，不再转换为 scope
-	if err := repo.SetModelRateLimit(ctx, accountID, modelName, resetAt); err != nil {
+	if err := persistAccountModelRateLimit(ctx, repo, accountID, modelName, resetAt, reason); err != nil {
 		logger.LegacyPrintf("service.antigravity_gateway", "%s status=%d model_rate_limit_failed model=%s error=%v", prefix, statusCode, modelName, err)
 		return false
 	}
@@ -2786,8 +2868,8 @@ func antigravityFallbackCooldownSeconds() (time.Duration, bool) {
 	if raw == "" {
 		return 0, false
 	}
-	seconds, err := strconv.Atoi(raw)
-	if err != nil || seconds <= 0 {
+	seconds, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || seconds <= 0 || seconds > math.MaxInt64/int64(time.Second) {
 		return 0, false
 	}
 	return time.Duration(seconds) * time.Second, true
@@ -3037,23 +3119,22 @@ func (s *AntigravityGatewayService) setModelRateLimitAndClearSession(p *handleMo
 	s.setAntigravityModelRateLimits(p.ctx, s.accountRepo, p.account, info.ModelName, p.prefix, p.statusCode, resetAt, false)
 
 	// 清除粘性会话绑定
-	if p.cache != nil && p.sessionHash != "" {
-		_ = p.cache.DeleteSessionAccountID(p.ctx, p.groupID, p.sessionHash)
+	cache := p.cache
+	if cache == nil {
+		cache = s.cache
 	}
+	clearStickySessionWithCache(p.ctx, cache, p.groupID, p.sessionHash)
 }
 
-// updateAccountModelRateLimitInCache 立即更新 Redis 中账号的模型限流状态
-func (s *AntigravityGatewayService) updateAccountModelRateLimitInCache(ctx context.Context, account *Account, modelKey string, resetAt time.Time) {
-	if s.schedulerSnapshot == nil || account == nil || modelKey == "" {
+// updateAccountModelRateLimitInCache 仅在当前请求的本地 *Account 拷贝上做 COW 更新供本请求读取。
+// 全局 Redis 账号快照由 repository.SetModelRateLimit 回读最新 DB 后权威写入，
+// 禁止在此处用可能陈旧的请求快照全量覆写 Redis，防止并发写不同模型键互相抹除。
+func (s *AntigravityGatewayService) updateAccountModelRateLimitInCache(_ context.Context, account *Account, modelKey string, resetAt time.Time) {
+	if account == nil || modelKey == "" {
 		return
 	}
 
 	setAccountModelRateLimitSnapshot(account, modelKey, resetAt, "", time.Now())
-
-	// 更新 Redis 快照
-	if err := s.schedulerSnapshot.UpdateAccountInCache(ctx, account); err != nil {
-		logger.LegacyPrintf("service.antigravity_gateway", "[antigravity-Forward] cache_update_failed account=%d model=%s err=%v", account.ID, modelKey, err)
-	}
 }
 
 func (s *AntigravityGatewayService) handleUpstreamError(
@@ -3062,6 +3143,7 @@ func (s *AntigravityGatewayService) handleUpstreamError(
 	requestedModel string,
 	groupID int64, sessionHash string, isStickySession bool,
 ) *handleModelRateLimitResult {
+	ctx = withUpstreamErrorRequestedModel(ctx, requestedModel)
 	// 遵守自定义错误码策略：未命中则跳过所有限流处理
 	if !account.ShouldHandleErrorCode(statusCode) {
 		return nil
@@ -3116,6 +3198,7 @@ func (s *AntigravityGatewayService) handleUpstreamError(
 				logger.LegacyPrintf("service.antigravity_gateway", "%s status=429 model_rate_limited model=%s account=%d reset_at=%v reset_in=%v",
 					prefix, modelKey, account.ID, ra.Format("15:04:05"), time.Until(ra).Truncate(time.Second))
 			}
+			s.clearStickySession(ctx, groupID, sessionHash)
 			return nil
 		}
 
@@ -3126,13 +3209,14 @@ func (s *AntigravityGatewayService) handleUpstreamError(
 		if err := s.accountRepo.SetRateLimited(ctx, account.ID, ra); err != nil {
 			logger.LegacyPrintf("service.antigravity_gateway", "%s status=429 rate_limit_set_failed account=%d error=%v", prefix, account.ID, err)
 		}
+		s.clearStickySession(ctx, groupID, sessionHash)
 		return nil
 	}
 	// 其他错误码继续使用 rateLimitService
 	if s.rateLimitService == nil {
 		return nil
 	}
-	shouldDisable := s.rateLimitService.HandleUpstreamError(ctx, account, statusCode, headers, body)
+	shouldDisable := s.rateLimitService.HandleUpstreamError(ctx, account, statusCode, headers, body, requestedModel)
 	if shouldDisable {
 		logger.LegacyPrintf("service.antigravity_gateway", "%s status=%d marked_error", prefix, statusCode)
 	}

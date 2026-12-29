@@ -31,6 +31,30 @@ func TestIsUpstreamModelNotFoundError(t *testing.T) {
 			want:       true,
 		},
 		{
+			name:       "404 model does not exist without code",
+			statusCode: http.StatusNotFound,
+			body:       []byte(`{"error":{"message":"The model 'gpt-5.4' does not exist"}}`),
+			want:       true,
+		},
+		{
+			name:       "404 gemini numeric code with models path message",
+			statusCode: http.StatusNotFound,
+			body:       []byte(`{"error":{"code":404,"message":"models/gemini-3-missing is not found for API version v1beta","status":"NOT_FOUND"}}`),
+			want:       true,
+		},
+		{
+			name:       "404 unknown_model structured code",
+			statusCode: http.StatusNotFound,
+			body:       []byte(`{"error":{"code":"unknown_model","message":"requested target unavailable"}}`),
+			want:       true,
+		},
+		{
+			name:       "404 endpoint not found with sibling model field is not model specific",
+			statusCode: http.StatusNotFound,
+			body:       []byte(`{"error":{"message":"endpoint not found"},"model":"gpt-x"}`),
+			want:       false,
+		},
+		{
 			name:       "404 endpoint not found is not model specific",
 			statusCode: http.StatusNotFound,
 			body:       []byte(`{"error":{"message":"endpoint not found"}}`),
@@ -120,6 +144,10 @@ func TestIsOpenAICompatibleModelNotFound400(t *testing.T) {
 		want bool
 	}{
 		{name: "structured code", body: `{"error":{"code":"model_not_found","message":"No such deployment"}}`, want: true},
+		{name: "unknown_model code", body: `{"error":{"code":"unknown_model","message":"model gpt-x is unknown"}}`, want: true},
+		{name: "model_not_supported code", body: `{"error":{"code":"model_not_supported","message":"unsupported"}}`, want: true},
+		{name: "auth code takes priority over model message", body: `{"error":{"code":"invalid_api_key","message":"unknown model gpt-x"}}`, want: false},
+		{name: "authentication_error type takes priority", body: `{"error":{"type":"authentication_error","message":"unknown model gpt-x"}}`, want: false},
 		{name: "unknown provider", body: `{"error":{"message":"Unknown provider for model claude-x"}}`, want: true},
 		{name: "model not found", body: `{"error":{"message":"Model not found: claude-x"}}`, want: true},
 		{name: "unknown model", body: `{"error":{"message":"unknown model: claude-x"}}`, want: true},

@@ -217,6 +217,12 @@ func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Accoun
 	if account.IsPoolMode() {
 		return ErrorPolicySkipped
 	}
+	// Antigravity OAuth 401 必须进入 HandleUpstreamError 的 OAuth 401 恢复/禁用路径
+	// （有 refresh_token 失效缓存+强制刷新+临时停调；无 refresh_token 走 SetError），
+	// 不得被普通本地 401 临时停调规则截断。
+	if statusCode == http.StatusUnauthorized && account != nil && account.Platform == PlatformAntigravity && account.Type == AccountTypeOAuth {
+		return ErrorPolicyNone
+	}
 	if s.tryTempUnschedulable(ctx, account, statusCode, responseBody) {
 		return ErrorPolicyTempUnscheduled
 	}
@@ -431,9 +437,9 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 					slog.Info("antigravity_401_force_refresh_marked", "account_id", account.ID)
 				}
 			}
-			cooldownMinutes := s.cfg.RateLimit.OAuth401CooldownMinutes
-			if cooldownMinutes <= 0 {
-				cooldownMinutes = 10
+			cooldownMinutes := 10
+			if s.cfg != nil && s.cfg.RateLimit.OAuth401CooldownMinutes > 0 {
+				cooldownMinutes = s.cfg.RateLimit.OAuth401CooldownMinutes
 			}
 			until := time.Now().Add(time.Duration(cooldownMinutes) * time.Minute)
 			s.notifyAccountSchedulingBlocked(account, until, "oauth_401")
@@ -1259,7 +1265,7 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 	// 2b. Anthropic 平台：尝试解析 per-window 头（5h / 7d），选择实际触发的窗口
 	if result := calculateAnthropic429ResetTime(headers); result != nil {
 		s.notifyAccountSchedulingBlocked(account, result.resetAt, "429")
-		if err := s.accountRepo.SetRateLimited(ctx, account.ID, result.resetAt); err != nil {
+		if err := s.setRateLimitedIfLater(ctx, account, result.resetAt); err != nil {
 			slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
 			return
 		}
@@ -1340,7 +1346,7 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 
 	// 标记限流状态
 	s.notifyAccountSchedulingBlocked(account, resetAt, "429")
-	if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetAt); err != nil {
+	if err := s.setRateLimitedIfLater(ctx, account, resetAt); err != nil {
 		slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
 		return
 	}
@@ -1393,6 +1399,26 @@ func (s *RateLimitService) handleOllamaCloud429(ctx context.Context, account *Ac
 	}
 }
 
+// rateLimitIfLaterRepo 是可选扩展接口，用于在数据库层以原子条件
+// (rate_limit_reset_at IS NULL OR rate_limit_reset_at < $resetAt) 延长冷却，
+// 防止并发旧快照把更长冷却（例如 7d/72h）缩短为 5h 或秒级兜底。
+type rateLimitIfLaterRepo interface {
+	SetRateLimitedIfLater(ctx context.Context, id int64, resetAt time.Time) error
+}
+
+func (s *RateLimitService) setRateLimitedIfLater(ctx context.Context, account *Account, resetAt time.Time) error {
+	if s == nil || s.accountRepo == nil || account == nil {
+		return nil
+	}
+	if extender, ok := s.accountRepo.(rateLimitIfLaterRepo); ok {
+		return extender.SetRateLimitedIfLater(ctx, account.ID, resetAt)
+	}
+	if account.RateLimitResetAt != nil && !resetAt.After(*account.RateLimitResetAt) {
+		return nil
+	}
+	return s.accountRepo.SetRateLimited(ctx, account.ID, resetAt)
+}
+
 func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, account *Account, reason string) {
 	cooldown, enabled := s.get429FallbackCooldown(ctx, account)
 	if !enabled {
@@ -1401,9 +1427,18 @@ func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, accoun
 	}
 
 	resetAt := time.Now().Add(cooldown)
+	if account.RateLimitResetAt != nil && !resetAt.After(*account.RateLimitResetAt) {
+		slog.Info("rate_limit_429_fallback_kept_later_reset",
+			"account_id", account.ID,
+			"platform", account.Platform,
+			"reason", reason,
+			"fallback_reset_at", resetAt,
+			"existing_reset_at", *account.RateLimitResetAt)
+		return
+	}
 	slog.Warn("rate_limit_429_fallback_used", "account_id", account.ID, "platform", account.Platform, "reason", reason, "using_default", cooldown.String())
 	s.notifyAccountSchedulingBlocked(account, resetAt, "429_fallback")
-	if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetAt); err != nil {
+	if err := s.setRateLimitedIfLater(ctx, account, resetAt); err != nil {
 		slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
 	}
 }
@@ -1564,7 +1599,7 @@ func (s *RateLimitService) persistAnthropicExhaustedWindowLimit(ctx context.Cont
 	}
 
 	s.notifyAccountSchedulingBlocked(account, limit.resetAt, limit.reason)
-	if err := s.accountRepo.SetRateLimited(ctx, account.ID, limit.resetAt); err != nil {
+	if err := s.setRateLimitedIfLater(ctx, account, limit.resetAt); err != nil {
 		slog.Warn("anthropic_window_rate_limit_set_failed",
 			"account_id", account.ID,
 			"window", limit.window,
@@ -1572,6 +1607,18 @@ func (s *RateLimitService) persistAnthropicExhaustedWindowLimit(ctx context.Cont
 			"error", err)
 		return true
 	}
+
+	// 同步保留原有 UpdateSessionWindow(..., "rejected") 更新：
+	// 优先使用 5h-reset 头精确计算，否则从 limit.resetAt 反推（不缩短账号冷却）。
+	windowEnd := limit.resetAt
+	if reset5h, ok := parseAnthropicWindowReset(headers, "5h", now); ok {
+		windowEnd = reset5h
+	}
+	windowStart := windowEnd.Add(-5 * time.Hour)
+	if err := s.accountRepo.UpdateSessionWindow(ctx, account.ID, &windowStart, &windowEnd, "rejected"); err != nil {
+		slog.Warn("rate_limit_update_session_window_failed", "account_id", account.ID, "error", err)
+	}
+
 	slog.Info("anthropic_window_rate_limited",
 		"account_id", account.ID,
 		"window", limit.window,
@@ -2106,10 +2153,12 @@ func persistOpenAI429PlanType(ctx context.Context, repo AccountRepository, accou
 		return
 	}
 
-	if account.Credentials == nil {
-		account.Credentials = make(map[string]any, 1)
+	creds := cloneCredentials(account.Credentials)
+	if creds == nil {
+		creds = make(map[string]any, 1)
 	}
-	account.Credentials["plan_type"] = planType
+	creds["plan_type"] = planType
+	account.Credentials = creds
 	slog.Info("openai_429_plan_type_synced", "account_id", account.ID, "previous_plan_type", current, "plan_type", planType)
 }
 
@@ -2591,10 +2640,14 @@ func (s *RateLimitService) tryTempUnschedulable(ctx context.Context, account *Ac
 	if !account.IsTempUnschedulableEnabled() {
 		return false
 	}
+	// Antigravity OAuth 401 必须进入 HandleUpstreamError 的 OAuth 401 恢复/禁用路径，
+	// 不能被普通本地 401 临时停调规则截断。
+	if statusCode == http.StatusUnauthorized && account.Platform == PlatformAntigravity && account.Type == AccountTypeOAuth {
+		return false
+	}
 	// 401 首次命中可临时不可调度（给 token 刷新窗口）；
 	// 若历史上已因 401 进入过临时不可调度，则本次应升级为 error（返回 false 交由默认错误逻辑处理）。
-	// Antigravity 跳过：其 401 由 applyErrorPolicy 的 temp_unschedulable_rules 自行控制，无需升级逻辑。
-	if statusCode == http.StatusUnauthorized && account.Platform != PlatformAntigravity {
+	if statusCode == http.StatusUnauthorized {
 		reason := account.TempUnschedulableReason
 		// 缓存可能没有 reason，从 DB 回退读取
 		if reason == "" {

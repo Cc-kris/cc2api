@@ -20,6 +20,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
@@ -58,6 +59,10 @@ type accountRepository struct {
 	// Used to proactively sync account snapshot to cache when status changes,
 	// ensuring sticky sessions can promptly detect unavailable accounts.
 	schedulerCache service.SchedulerCache
+	// snapshotSyncLocks 按 accountID 串行化 DB 回读 -> 缓存写入，
+	// 防止并发模型冷却时较早提交的读取覆盖较晚提交的完整快照。
+	// 使用指针以兼容 accountTransactionScope 的值拷贝。
+	snapshotSyncLocks *sync.Map
 }
 
 // These prefixes are reserved for observed Codex quota data, not editable account settings.
@@ -90,7 +95,13 @@ func NewAccountRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCache se
 // 这种设计便于单元测试时注入 mock 对象。
 func newAccountRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor, schedulerCache service.SchedulerCache) *accountRepository {
 	db, _ := sqlq.(*sql.DB)
-	return &accountRepository{client: client, sql: sqlq, db: db, schedulerCache: schedulerCache}
+	return &accountRepository{
+		client:            client,
+		sql:               sqlq,
+		db:                db,
+		schedulerCache:    schedulerCache,
+		snapshotSyncLocks: &sync.Map{},
+	}
 }
 
 func (r *accountRepository) Create(ctx context.Context, account *service.Account) error {
@@ -1883,6 +1894,12 @@ func (r *accountRepository) syncSchedulerAccountSnapshot(ctx context.Context, ac
 	if r == nil || r.schedulerCache == nil || accountID <= 0 {
 		return
 	}
+	if r.snapshotSyncLocks != nil {
+		lock, _ := r.snapshotSyncLocks.LoadOrStore(accountID, &sync.Mutex{})
+		mu := lock.(*sync.Mutex)
+		mu.Lock()
+		defer mu.Unlock()
+	}
 	account, err := r.GetByID(ctx, accountID)
 	if err != nil {
 		logger.LegacyPrintf("repository.account", "[Scheduler] sync account snapshot read failed: id=%d err=%v", accountID, err)
@@ -2354,7 +2371,9 @@ func (r *accountRepository) SetRateLimited(ctx context.Context, id int64, resetA
 	return nil
 }
 
-func (r *accountRepository) SetOllamaCloudRateLimitedIfLater(ctx context.Context, id int64, resetAt time.Time) error {
+// SetRateLimitedIfLater 仅在当前未限流或已有 reset 早于 resetAt 时原子延长账号级冷却，
+// 防止并发旧快照或无 reset 兜底把更长冷却（如 7d）缩短。
+func (r *accountRepository) SetRateLimitedIfLater(ctx context.Context, id int64, resetAt time.Time) error {
 	_, err := r.execGrokCredentialCAS(ctx, id, `
 		WITH updated AS (
 			UPDATE accounts SET rate_limited_at = now(), rate_limit_reset_at = $2, updated_at = now()
@@ -2365,6 +2384,10 @@ func (r *accountRepository) SetOllamaCloudRateLimitedIfLater(ctx context.Context
 		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
 		SELECT $3, id, NULL, NULL FROM updated`, id, resetAt, service.SchedulerOutboxEventAccountChanged)
 	return err
+}
+
+func (r *accountRepository) SetOllamaCloudRateLimitedIfLater(ctx context.Context, id int64, resetAt time.Time) error {
+	return r.SetRateLimitedIfLater(ctx, id, resetAt)
 }
 
 func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time) error {

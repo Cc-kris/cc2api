@@ -1071,7 +1071,7 @@ func (s *stubSchedulerCache) SetAccount(ctx context.Context, account *Account) e
 	return s.setAccountErr
 }
 
-// TestUpdateAccountModelRateLimitInCache_UpdatesExtraAndCallsCache 测试模型限流后更新缓存
+// TestUpdateAccountModelRateLimitInCache_UpdatesExtraAndCallsCache 测试模型限流后仅做本地 COW 更新、不以旧快照覆盖全局缓存
 func TestUpdateAccountModelRateLimitInCache_UpdatesExtraAndCallsCache(t *testing.T) {
 	cache := &stubSchedulerCache{}
 	snapshotService := &SchedulerSnapshotService{cache: cache}
@@ -1079,17 +1079,20 @@ func TestUpdateAccountModelRateLimitInCache_UpdatesExtraAndCallsCache(t *testing
 		schedulerSnapshot: snapshotService,
 	}
 
+	originalExtra := map[string]any{"existing": "keep"}
 	account := &Account{
 		ID:       100,
 		Name:     "test-account",
 		Platform: PlatformAntigravity,
+		Extra:    originalExtra,
 	}
 	modelKey := "claude-sonnet-4-5"
 	resetAt := time.Now().Add(30 * time.Second)
 
 	svc.updateAccountModelRateLimitInCache(context.Background(), account, modelKey, resetAt)
 
-	// 验证 Extra 字段被正确更新
+	// 验证本地拷贝 Extra 字段通过 COW 更新，未原地修改共享原 map
+	require.Len(t, originalExtra, 1)
 	require.NotNil(t, account.Extra)
 	limits, ok := account.Extra["model_rate_limits"].(map[string]any)
 	require.True(t, ok)
@@ -1098,12 +1101,11 @@ func TestUpdateAccountModelRateLimitInCache_UpdatesExtraAndCallsCache(t *testing
 	require.NotEmpty(t, modelLimit["rate_limited_at"])
 	require.NotEmpty(t, modelLimit["rate_limit_reset_at"])
 
-	// 验证 cache.SetAccount 被调用
-	require.Len(t, cache.setAccountCalls, 1)
-	require.Equal(t, account.ID, cache.setAccountCalls[0].ID)
+	// P1-06: 禁止用请求内陈旧 *Account 全量覆写 Redis 全局缓存（由 repository 回读最新 DB 同步）
+	require.Empty(t, cache.setAccountCalls)
 }
 
-// TestUpdateAccountModelRateLimitInCache_NilSchedulerSnapshot 测试 schedulerSnapshot 为 nil 时不 panic
+// TestUpdateAccountModelRateLimitInCache_NilSchedulerSnapshot 测试 schedulerSnapshot 为 nil 时不 panic 且仍更新本地拷贝
 func TestUpdateAccountModelRateLimitInCache_NilSchedulerSnapshot(t *testing.T) {
 	svc := &AntigravityGatewayService{
 		schedulerSnapshot: nil,
@@ -1111,11 +1113,13 @@ func TestUpdateAccountModelRateLimitInCache_NilSchedulerSnapshot(t *testing.T) {
 
 	account := &Account{ID: 1, Name: "test"}
 
-	// 不应 panic
+	// 不应 panic，且本地 COW 拷贝仍生效
 	svc.updateAccountModelRateLimitInCache(context.Background(), account, "claude-sonnet-4-5", time.Now().Add(30*time.Second))
 
-	// Extra 不应被更新（因为函数提前返回）
-	require.Nil(t, account.Extra)
+	require.NotNil(t, account.Extra)
+	limits, ok := account.Extra["model_rate_limits"].(map[string]any)
+	require.True(t, ok)
+	require.NotNil(t, limits["claude-sonnet-4-5"])
 }
 
 // TestUpdateAccountModelRateLimitInCache_PreservesExistingExtra 测试保留已有的 Extra 数据

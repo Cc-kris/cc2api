@@ -60,7 +60,7 @@ func TestCheckErrorPolicy_401_DBFallback_Escalates(t *testing.T) {
 		require.Equal(t, ErrorPolicyNone, result, "gemini 401 with DB fallback showing previous 401 should escalate")
 	})
 
-	t.Run("antigravity_stays_temp", func(t *testing.T) {
+	t.Run("antigravity_oauth_bypasses_local_401_rule", func(t *testing.T) {
 		repo := &dbFallbackRepoStub{
 			dbAccount: &Account{
 				ID:                      20,
@@ -87,7 +87,8 @@ func TestCheckErrorPolicy_401_DBFallback_Escalates(t *testing.T) {
 		}
 
 		result := svc.CheckErrorPolicy(context.Background(), account, http.StatusUnauthorized, []byte(`unauthorized`))
-		require.Equal(t, ErrorPolicyTempUnscheduled, result, "antigravity 401 skips escalation, stays temp-unscheduled")
+		require.Equal(t, ErrorPolicyNone, result, "antigravity OAuth 401 must bypass local 401 temp-unsched rule for OAuth recovery")
+		require.Zero(t, repo.tempCalls)
 	})
 }
 
@@ -105,7 +106,7 @@ func TestCheckErrorPolicy_401_DBFallback_NoDBRecord_FirstHit(t *testing.T) {
 	account := &Account{
 		ID:                      21,
 		Type:                    AccountTypeOAuth,
-		Platform:                PlatformAntigravity,
+		Platform:                PlatformGemini,
 		TempUnschedulableReason: "",
 		Credentials: map[string]any{
 			"temp_unschedulable_enabled": true,
@@ -134,7 +135,7 @@ func TestCheckErrorPolicy_401_DBFallback_DBError_FirstHit(t *testing.T) {
 	account := &Account{
 		ID:                      22,
 		Type:                    AccountTypeOAuth,
-		Platform:                PlatformAntigravity,
+		Platform:                PlatformGemini,
 		TempUnschedulableReason: "",
 		Credentials: map[string]any{
 			"temp_unschedulable_enabled": true,

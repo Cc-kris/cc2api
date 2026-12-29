@@ -106,6 +106,6 @@ func TestModelRateLimitCOWRace_LocalAntigravityPaths(t *testing.T) {
 	require.Len(t, extra, 2)
 	require.Len(t, limits, 2)
 	require.True(t, master.isCreditsExhausted())
-	require.Positive(t, cache.writes.Load())
+	require.Zero(t, cache.writes.Load(), "stale request snapshot must not overwrite global scheduler cache")
 	require.Positive(t, repo.updates.Load())
 }
