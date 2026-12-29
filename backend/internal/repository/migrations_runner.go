@@ -289,6 +289,11 @@ var usageLogAuditIndexMigrations = map[string][]string{
 	},
 	"347_ops_error_logs_user_time_idx_notx.sql": {"idx_ops_error_logs_user_time"},
 	"351_usage_logs_api_key_latest_ip_notx.sql": {"idx_usage_logs_api_key_latest_ip"},
+	"400_account_group_scheduler_indexes_notx.sql": {
+		"idx_account_groups_group_priority_account",
+		"idx_account_groups_account_priority_group",
+	},
+	"401_account_auto_pause_partial_index_notx.sql": {"idx_accounts_autopause_expiry_due"},
 }
 
 func prepareNonTransactionalMigration(ctx context.Context, db *sql.DB, name string) error {
