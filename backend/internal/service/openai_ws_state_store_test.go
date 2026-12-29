@@ -233,3 +233,80 @@ func TestWithOpenAIWSStateStoreRedisTimeout_WithParentContext(t *testing.T) {
 	_, ok := ctx.Deadline()
 	require.True(t, ok, "应附加短超时")
 }
+
+func TestOpenAIWSStateStore_ResponseAccountGroupNamespaceIsolation(t *testing.T) {
+	store := NewOpenAIWSStateStore(nil)
+	ctx := context.Background()
+
+	require.NoError(t, store.BindResponseAccount(ctx, 10, "resp_shared", 1001, time.Minute))
+	require.NoError(t, store.BindResponseAccount(ctx, 20, "resp_shared", 2002, time.Minute))
+
+	got10, err := store.GetResponseAccount(ctx, 10, "resp_shared")
+	require.NoError(t, err)
+	require.Equal(t, int64(1001), got10)
+
+	got20, err := store.GetResponseAccount(ctx, 20, "resp_shared")
+	require.NoError(t, err)
+	require.Equal(t, int64(2002), got20)
+
+	got30, err := store.GetResponseAccount(ctx, 30, "resp_shared")
+	require.NoError(t, err)
+	require.Zero(t, got30, "未绑定该 response_id 的分组不得跨组命中本地热缓存")
+
+	require.NoError(t, store.DeleteResponseAccount(ctx, 10, "resp_shared"))
+	got10AfterDelete, err := store.GetResponseAccount(ctx, 10, "resp_shared")
+	require.NoError(t, err)
+	require.Zero(t, got10AfterDelete)
+
+	got20AfterDelete, err := store.GetResponseAccount(ctx, 20, "resp_shared")
+	require.NoError(t, err)
+	require.Equal(t, int64(2002), got20AfterDelete, "删除其他分组的绑定不得影响当前分组")
+}
+
+type openAIWSStateStoreCancelProbeCache struct {
+	stubGatewayCache
+	setCtxErr    error
+	setDeadline  time.Time
+	setCallCount int
+}
+
+func (c *openAIWSStateStoreCancelProbeCache) SetSessionAccountID(ctx context.Context, _ int64, _ string, _ int64, _ time.Duration) error {
+	c.setCallCount++
+	c.setCtxErr = ctx.Err()
+	if dl, ok := ctx.Deadline(); ok {
+		c.setDeadline = dl
+	}
+	return ctx.Err()
+}
+
+func TestOpenAIWSStateStore_BindSurvivesCanceledContext(t *testing.T) {
+	probe := &openAIWSStateStoreCancelProbeCache{}
+	store := NewOpenAIWSStateStore(probe)
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	startedAt := time.Now()
+	require.NoError(t, store.BindResponseAccount(canceledCtx, 7, "resp_canceled_ws", 901, time.Minute))
+	require.Equal(t, 1, probe.setCallCount)
+	require.NoError(t, probe.setCtxErr)
+	require.True(t, probe.setDeadline.After(startedAt))
+	require.LessOrEqual(t, probe.setDeadline.Sub(startedAt), openAIWSStateStoreRedisTimeout+100*time.Millisecond)
+}
+
+func TestRemovePreviousResponseIDFromBody_EdgeCases(t *testing.T) {
+	require.Equal(t, []byte{}, RemovePreviousResponseIDFromBody([]byte{}))
+	require.Nil(t, RemovePreviousResponseIDFromBody(nil))
+
+	noPrev := []byte(`{"model":"gpt-5","input":"hi"}`)
+	require.Equal(t, noPrev, RemovePreviousResponseIDFromBody(noPrev))
+
+	withPrev := []byte(`{"model":"gpt-5","previous_response_id":"resp_abc","input":"hi"}`)
+	stripped := RemovePreviousResponseIDFromBody(withPrev)
+	require.NotContains(t, string(stripped), "previous_response_id")
+	require.Contains(t, string(stripped), `"model":"gpt-5"`)
+	require.Contains(t, string(stripped), `"input":"hi"`)
+
+	emptyPrev := []byte(`{"model":"gpt-5","previous_response_id":""}`)
+	strippedEmpty := RemovePreviousResponseIDFromBody(emptyPrev)
+	require.NotContains(t, string(strippedEmpty), "previous_response_id")
+}

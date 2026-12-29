@@ -82,15 +82,15 @@ func (r *openAIHTTPFallbackRecorder) Flush() {}
 
 // OpenAIGatewayHandler handles OpenAI API gateway requests
 type OpenAIGatewayHandler struct {
-	gatewayService             *service.OpenAIGatewayService
-	billingCacheService        *service.BillingCacheService
-	apiKeyService              *service.APIKeyService
-	usageRecordWorkerPool      *service.UsageRecordWorkerPool
-	errorPassthroughService    *service.ErrorPassthroughService
-	contentModerationService   *service.ContentModerationService
-	securityAuditCoordinator   *securityaudit.Coordinator
-	grokMediaEligibilityProber grokMediaEligibilityProber
-	concurrencyHelper          *ConcurrencyHelper
+	gatewayService               *service.OpenAIGatewayService
+	billingCacheService          *service.BillingCacheService
+	apiKeyService                *service.APIKeyService
+	usageRecordWorkerPool        *service.UsageRecordWorkerPool
+	errorPassthroughService      *service.ErrorPassthroughService
+	contentModerationService     *service.ContentModerationService
+	securityAuditCoordinator     *securityaudit.Coordinator
+	grokMediaEligibilityProber   grokMediaEligibilityProber
+	concurrencyHelper            *ConcurrencyHelper
 	imageLimiter                 *imageConcurrencyLimiter
 	maxAccountSwitches           int
 	grokVoiceBodyReadIdleTimeout time.Duration
@@ -2779,11 +2779,27 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 
 		completedWSTurns := 0
 		maxReasoningEffort, reasoningEffortMappings, maxReasoningEffortOverLimit, _ := openAIReasoningEffortPolicyForRequest(c.Request.Context(), apiKey)
+		// 零值语义（重要）：首轮准入由握手路径完成，passthrough 不调用 BeforeTurn，
+		// 因此首轮保持零值并回退到 TurnStarted 记录的首轮开始时刻。后续 turn 在
+		// response.create 写入上游前调用 BeforeTurn，按当时的利润门复核并冻结定价。
+		var turnPricingMu sync.Mutex
+		turnPricingByTurn := make(map[int]time.Time)
+		turnStartedAt := make(map[int]time.Time)
+		firstTurnStartedAt := time.Now()
 		hooks := &service.OpenAIWSIngressHooks{
 			InitialRequestModel:         reqModel,
+			InitialTurnStartedAt:        firstTurnStartedAt,
 			MaxReasoningEffort:          maxReasoningEffort,
 			ReasoningEffortMappings:     reasoningEffortMappings,
 			MaxReasoningEffortOverLimit: maxReasoningEffortOverLimit,
+			TurnStarted: func(turn int, startedAt time.Time) {
+				if startedAt.IsZero() {
+					return
+				}
+				turnPricingMu.Lock()
+				turnStartedAt[turn] = startedAt
+				turnPricingMu.Unlock()
+			},
 			BeforeRequest: func(turn int, payload []byte, originalModel string) ([]byte, error) {
 				c.Set(securityAuditWSTurnContextKey, turn)
 				setCyberTurnBody(turn, payload)
@@ -2842,6 +2858,20 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 				if cyberBlockedThisConn && !h.cyberPolicyLogOnly(c, apiKey) {
 					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, cyberSessionBlockedClientMsg, nil)
 				}
+				// 长连接跨峰谷/倍率刷新防护：每个 turn 按当前时刻重装利润门并复核
+				// 当前账号，越线即要求客户端重连重选（连接绑定单一上游账号，无法中途换号）。
+				turnCtx, turnAt := h.gatewayService.WithOpenAITurnPricingContext(ctx, apiKey.GroupID)
+				if _, vetoed, reason := h.gatewayService.ProfitControlVetoLatest(turnCtx, account); vetoed {
+					reqLog.Info("openai.websocket_turn_profit_vetoed",
+						zap.Int("turn", turn),
+						zap.Int64("account_id", account.ID),
+						zap.String("reason", reason),
+					)
+					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is no longer eligible for this connection, please reconnect", nil)
+				}
+				turnPricingMu.Lock()
+				turnPricingByTurn[turn] = turnAt
+				turnPricingMu.Unlock()
 				if turn == 1 {
 					return nil
 				}
@@ -2873,6 +2903,19 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 				return nil
 			},
 			AfterTurn: func(turn int, result *service.OpenAIForwardResult, turnErr error) {
+				turnPricingMu.Lock()
+				frozenPricingAt := turnPricingByTurn[turn]
+				delete(turnPricingByTurn, turn)
+				startedAt := turnStartedAt[turn]
+				delete(turnStartedAt, turn)
+				turnPricingMu.Unlock()
+				if result != nil {
+					if !frozenPricingAt.IsZero() {
+						result.RequestStartedAt = frozenPricingAt
+					} else if result.RequestStartedAt.IsZero() && !startedAt.IsZero() {
+						result.RequestStartedAt = startedAt
+					}
+				}
 				cyberBlockBody := takeCyberTurnBody(turn)
 				// 每次 attempt 都清 cyber mark；failover 链结束前保留 recorded guard，
 				// 避免同一逻辑 turn 换号后重复落风控。

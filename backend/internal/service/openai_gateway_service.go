@@ -4446,7 +4446,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if usage == nil {
 			usage = &OpenAIUsage{}
 		}
-		s.bindHTTPResponseOwnerForContext(ctx, c, responseID)
+		s.bindHTTPResponseAccount(ctx, c, account, responseID)
 
 		forwardResult := &OpenAIForwardResult{
 			RequestID:              resp.Header.Get("x-request-id"),
@@ -4936,7 +4936,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if usage == nil {
 			usage = &OpenAIUsage{}
 		}
-		s.bindHTTPResponseOwnerForContext(ctx, c, responseID)
+		s.bindHTTPResponseAccount(ctx, c, account, responseID)
 
 		forwardResult := &OpenAIForwardResult{
 			RequestID:              resp.Header.Get("x-request-id"),

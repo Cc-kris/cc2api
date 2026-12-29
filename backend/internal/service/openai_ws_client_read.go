@@ -8,6 +8,8 @@ import (
 	coderws "github.com/coder/websocket"
 )
 
+var ErrOpenAIWSIngressLeaseLost = errors.New("openai websocket ingress lease lost")
+
 type openAIWSClientReadResult struct {
 	messageType coderws.MessageType
 	payload     []byte
@@ -103,7 +105,15 @@ func readOpenAIWSClientMessageWithTimeoutStart(
 		case <-timeoutCh:
 			return closeAndJoin(timeoutStatus, timeoutReason, context.DeadlineExceeded)
 		case <-controlCtx.Done():
-			return closeAndJoin(coderws.StatusGoingAway, "websocket request canceled", context.Cause(controlCtx))
+			cause := context.Cause(controlCtx)
+			if errors.Is(cause, ErrOpenAIWSIngressLeaseLost) {
+				return closeAndJoin(
+					coderws.StatusTryAgainLater,
+					"websocket ingress capacity lease lost; please reconnect",
+					cause,
+				)
+			}
+			return closeAndJoin(coderws.StatusGoingAway, "websocket request canceled", cause)
 		}
 	}
 }

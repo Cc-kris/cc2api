@@ -8,6 +8,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -60,18 +61,26 @@ type RelayTurnResult struct {
 type RelayExit struct {
 	Stage           string
 	Err             error
+	Graceful        bool
 	WroteDownstream bool
 }
 
 type RelayOptions struct {
-	WriteTimeout          time.Duration
-	IdleTimeout           time.Duration
-	UpstreamDrainTimeout  time.Duration
-	FirstTurnStartedAt    time.Time
-	TakeNextTurnStartedAt func() time.Time
-	FirstMessageType      coderws.MessageType
-	OnUsageParseFailure   func(eventType string, usageRaw string)
-	OnTurnComplete        func(turn RelayTurnResult)
+	WriteTimeout                    time.Duration
+	IdleTimeout                     time.Duration
+	UpstreamDrainTimeout            time.Duration
+	FirstTurnStartedAt              time.Time
+	TakeNextTurnStartedAt           func() time.Time
+	FirstMessageType                coderws.MessageType
+	FirstMessageSent                bool
+	StartClientAfterFirstDownstream bool
+	OnUsageParseFailure             func(eventType string, usageRaw string)
+	OnTurnComplete                  func(turn RelayTurnResult)
+	BeforeWriteClient               func(msgType coderws.MessageType, payload []byte, wroteDownstream bool) error
+	BeforeClientWrite               func(msgType coderws.MessageType, payload []byte)
+	AfterClientWrite                func(msgType coderws.MessageType, payload []byte, writeErr error)
+	BeforeRelayCancel               func(exit RelayExit)
+	ReadClientFrame                 func(ctx context.Context, clientConn FrameConn) (coderws.MessageType, []byte, error)
 	// OnClientWrite fires after a frame is successfully delivered downstream.
 	// It lets the caller record client-visible terminal/error evidence per turn.
 	OnClientWrite func(msgType coderws.MessageType, payload []byte)
@@ -93,8 +102,10 @@ type RelayTraceEvent struct {
 }
 
 type relayState struct {
+	mu                      sync.Mutex
 	usage                   Usage
 	turnUsage               Usage
+	turnWroteDownstream     atomic.Bool
 	pendingBareError        *observedUpstreamEvent
 	requestModel            string
 	lastResponseID          string
@@ -145,9 +156,15 @@ func Relay(
 		ctx = context.Background()
 	}
 
-	nowFn := options.Now
-	if nowFn == nil {
-		nowFn = time.Now
+	rawNowFn := options.Now
+	if rawNowFn == nil {
+		rawNowFn = time.Now
+	}
+	var nowMu sync.Mutex
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return rawNowFn()
 	}
 	writeTimeout := options.WriteTimeout
 	if writeTimeout <= 0 {
@@ -187,7 +204,11 @@ func Relay(
 		return upstreamConn.WriteFrame(writeCtx, msgType, payload)
 	}
 	writeClientFrameUpstream := func(msgType coderws.MessageType, payload []byte) error {
-		if isClientResponseCreateFrame(msgType, payload) {
+		isResponseCreate := isClientResponseCreateFrame(msgType, payload)
+		if isResponseCreate {
+			if model := strings.TrimSpace(gjson.GetBytes(payload, "model").String()); model != "" {
+				state.setRequestModel(model)
+			}
 			turnStartedAt := time.Time{}
 			if options.TakeNextTurnStartedAt != nil {
 				turnStartedAt = options.TakeNextTurnStartedAt()
@@ -196,15 +217,27 @@ func Relay(
 				turnStartedAt = nowFn()
 			}
 			state.setPendingTurnStartedAt(turnStartedAt)
+			// The policy-enforcing client connection has accepted this turn.
+			// Reset before the write so an immediate upstream response cannot race
+			// with the transport returning from WriteFrame.
+			state.turnWroteDownstream.Store(false)
 		}
-		return writeUpstream(msgType, payload)
+		err := writeUpstream(msgType, payload)
+		if err != nil && isResponseCreate {
+			// The relay exits on this error, but retain the previous turn's state
+			// for accurate diagnostics while the two relay goroutines settle.
+			state.turnWroteDownstream.Store(true)
+		}
+		return err
 	}
-	// 客户端写入故意不挂在 relayCtx 上：coder/websocket 把写上下文取消当作
-	// “中止整个连接”，会直接关闭 TCP。收尾阶段 relayCancel() 若恰好撞上一次
-	// 正在进行的客户端写帧，关闭帧（1000/1013 等）就会丢失，客户端只看到 EOF。
-	// 这里只保留写超时，收尾时由调用方关闭连接来中止写入。
 	writeClient := func(msgType coderws.MessageType, payload []byte) error {
-		writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
+		// 下行写超时故意不挂在 relayCtx/ctx 上：coder/websocket 在已武装的 write
+		// ctx 被取消时会直接硬关连接（context.AfterFunc 的 stop 不等待执行中
+		// 的回调），外部取消若落在一次已成功写入的解除武装窗口内，会连同尚未
+		// 发出的 close 帧一起冲掉，客户端只能看到裸 EOF 而收不到关闭码。与读
+		// 侧 conn.Read(context.Background()) 同理，取消路径的连接回收由各退出
+		// 分支的显式 Close/CloseNow 兜底。
+		writeCtx, cancel := context.WithTimeout(context.Background(), writeTimeout)
 		defer cancel()
 		return clientConn.WriteFrame(writeCtx, msgType, payload)
 	}
@@ -218,49 +251,93 @@ func Relay(
 		MessageType:  relayMessageTypeString(firstMessageType),
 	})
 
-	if err := writeUpstream(firstMessageType, firstClientMessage); err != nil {
-		result.Duration = nowFn().Sub(startAt)
+	if options.FirstMessageSent {
 		emitRelayTrace(onTrace, RelayTraceEvent{
-			Stage:        "write_first_message_failed",
+			Stage:        "write_first_message_skipped",
 			Direction:    "client_to_upstream",
 			MessageType:  relayMessageTypeString(firstMessageType),
 			PayloadBytes: len(firstClientMessage),
-			Error:        err.Error(),
 		})
-		return result, &RelayExit{Stage: "write_upstream", Err: err}
+	} else {
+		if err := writeUpstream(firstMessageType, firstClientMessage); err != nil {
+			result.Duration = nowFn().Sub(startAt)
+			emitRelayTrace(onTrace, RelayTraceEvent{
+				Stage:        "write_first_message_failed",
+				Direction:    "client_to_upstream",
+				MessageType:  relayMessageTypeString(firstMessageType),
+				PayloadBytes: len(firstClientMessage),
+				Error:        err.Error(),
+			})
+			return result, &RelayExit{Stage: "write_upstream", Err: err}
+		}
+		emitRelayTrace(onTrace, RelayTraceEvent{
+			Stage:        "write_first_message_ok",
+			Direction:    "client_to_upstream",
+			MessageType:  relayMessageTypeString(firstMessageType),
+			PayloadBytes: len(firstClientMessage),
+		})
 	}
 	clientToUpstreamFrames.Add(1)
-	emitRelayTrace(onTrace, RelayTraceEvent{
-		Stage:        "write_first_message_ok",
-		Direction:    "client_to_upstream",
-		MessageType:  relayMessageTypeString(firstMessageType),
-		PayloadBytes: len(firstClientMessage),
-	})
 	markActivity()
 
 	exitCh := make(chan relayExitSignal, 3)
 	dropDownstreamWrites := atomic.Bool{}
-	go runClientToUpstream(relayCtx, clientConn, writeClientFrameUpstream, markActivity, clientToUpstreamFrames, onTrace, exitCh)
-	go runUpstreamToClient(
-		relayCtx,
-		upstreamConn,
-		writeClient,
-		startAt,
-		nowFn,
-		state,
-		options.OnUsageParseFailure,
-		options.OnTurnComplete,
-		options.OnClientWrite,
-		&dropDownstreamWrites,
-		upstreamToClientFrames,
-		droppedDownstreamFrames,
-		markActivity,
-		onTrace,
-		exitCh,
-	)
+	clientReaderStarted := atomic.Bool{}
+	inClientWrite := atomic.Bool{}
+	startClientReader := func() {
+		if !clientReaderStarted.CompareAndSwap(false, true) {
+			return
+		}
+		go runClientToUpstream(relayCtx, clientConn, options.ReadClientFrame, writeClientFrameUpstream, markActivity, clientToUpstreamFrames, onTrace, exitCh)
+	}
+	if !options.StartClientAfterFirstDownstream {
+		startClientReader()
+	}
+	upstreamDone := make(chan struct{})
+	go func() {
+		defer close(upstreamDone)
+		runUpstreamToClient(
+			relayCtx,
+			upstreamConn,
+			func(msgType coderws.MessageType, payload []byte) error {
+				inClientWrite.Store(true)
+				defer inClientWrite.Store(false)
+				return writeClient(msgType, payload)
+			},
+			startAt,
+			nowFn,
+			state,
+			options.OnUsageParseFailure,
+			options.OnTurnComplete,
+			options.BeforeWriteClient,
+			options.BeforeClientWrite,
+			options.AfterClientWrite,
+			func(msgType coderws.MessageType, payload []byte) {
+				if options.OnClientWrite != nil {
+					options.OnClientWrite(msgType, payload)
+				}
+				if options.StartClientAfterFirstDownstream {
+					startClientReader()
+				}
+			},
+			&dropDownstreamWrites,
+			upstreamToClientFrames,
+			droppedDownstreamFrames,
+			markActivity,
+			onTrace,
+			exitCh,
+		)
+	}()
 	go runIdleWatchdog(relayCtx, nowFn, options.IdleTimeout, &lastActivity, onTrace, exitCh)
 
 	firstExit := <-exitCh
+	// An outer ingress cancellation is a control-plane close, not a graceful
+	// upstream disconnect. Leave the client connection open here so the
+	// adapter can emit the precise lease/request close code. Internal
+	// relayCancel does not cancel ctx and therefore does not take this path.
+	if ctx.Err() != nil {
+		firstExit.graceful = false
+	}
 	emitRelayTrace(onTrace, RelayTraceEvent{
 		Stage:           "first_exit",
 		Direction:       relayDirectionFromStage(firstExit.stage),
@@ -268,6 +345,14 @@ func Relay(
 		WroteDownstream: firstExit.wroteDownstream,
 		Error:           relayErrorString(firstExit.err),
 	})
+	if options.BeforeRelayCancel != nil {
+		options.BeforeRelayCancel(RelayExit{
+			Stage:           firstExit.stage,
+			Err:             firstExit.err,
+			Graceful:        firstExit.graceful,
+			WroteDownstream: firstExit.wroteDownstream,
+		})
+	}
 	combinedWroteDownstream := firstExit.wroteDownstream
 	secondExit := relayExitSignal{graceful: true}
 	hasSecondExit := false
@@ -279,7 +364,9 @@ func Relay(
 	} else {
 		relayCancel()
 		_ = upstreamConn.Close()
-		secondExit, hasSecondExit = waitRelayExit(exitCh, 200*time.Millisecond)
+		if clientReaderStarted.Load() {
+			secondExit, hasSecondExit = waitRelayExit(exitCh, 200*time.Millisecond)
+		}
 	}
 	if hasSecondExit {
 		combinedWroteDownstream = combinedWroteDownstream || secondExit.wroteDownstream
@@ -294,12 +381,26 @@ func Relay(
 
 	relayCancel()
 	_ = upstreamConn.Close()
+	if !inClientWrite.Load() {
+		select {
+		case <-upstreamDone:
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 
 	emitTurnComplete(options.OnTurnComplete, state, finalizePendingBareError(state, nowFn()))
 	enrichResult(&result, state, nowFn().Sub(startAt))
 	result.ClientToUpstreamFrames = clientToUpstreamFrames.Load()
 	result.UpstreamToClientFrames = upstreamToClientFrames.Load()
 	result.DroppedDownstreamFrames = droppedDownstreamFrames.Load()
+	if options.FirstMessageSent && firstExit.stage == "read_client" && firstExit.graceful {
+		emitRelayTrace(onTrace, RelayTraceEvent{
+			Stage:           "relay_client_closed",
+			Graceful:        true,
+			WroteDownstream: combinedWroteDownstream,
+		})
+		return result, nil
+	}
 	if firstExit.stage == "read_client" && firstExit.graceful {
 		stage := "client_disconnected"
 		exitErr := firstExit.err
@@ -320,6 +421,7 @@ func Relay(
 		return result, &RelayExit{
 			Stage:           stage,
 			Err:             exitErr,
+			Graceful:        false,
 			WroteDownstream: combinedWroteDownstream,
 		}
 	}
@@ -343,6 +445,7 @@ func Relay(
 		return result, &RelayExit{
 			Stage:           firstExit.stage,
 			Err:             firstExit.err,
+			Graceful:        false,
 			WroteDownstream: combinedWroteDownstream,
 		}
 	}
@@ -357,8 +460,17 @@ func Relay(
 		return result, &RelayExit{
 			Stage:           secondExit.stage,
 			Err:             secondExit.err,
+			Graceful:        false,
 			WroteDownstream: combinedWroteDownstream,
 		}
+	}
+	if options.FirstMessageSent {
+		emitRelayTrace(onTrace, RelayTraceEvent{
+			Stage:           "relay_client_closed",
+			Graceful:        true,
+			WroteDownstream: combinedWroteDownstream,
+		})
+		return result, nil
 	}
 	emitRelayTrace(onTrace, RelayTraceEvent{
 		Stage:           "relay_complete",
@@ -372,14 +484,20 @@ func Relay(
 func runClientToUpstream(
 	ctx context.Context,
 	clientConn FrameConn,
+	readClientFrame func(context.Context, FrameConn) (coderws.MessageType, []byte, error),
 	writeUpstream func(msgType coderws.MessageType, payload []byte) error,
 	markActivity func(),
 	forwardedFrames *atomic.Int64,
 	onTrace func(event RelayTraceEvent),
 	exitCh chan<- relayExitSignal,
 ) {
+	if readClientFrame == nil {
+		readClientFrame = func(ctx context.Context, conn FrameConn) (coderws.MessageType, []byte, error) {
+			return conn.ReadFrame(ctx)
+		}
+	}
 	for {
-		msgType, payload, err := clientConn.ReadFrame(ctx)
+		msgType, payload, err := readClientFrame(ctx, clientConn)
 		if err != nil {
 			emitRelayTrace(onTrace, RelayTraceEvent{
 				Stage:     "read_client_failed",
@@ -418,7 +536,10 @@ func runUpstreamToClient(
 	state *relayState,
 	onUsageParseFailure func(eventType string, usageRaw string),
 	onTurnComplete func(turn RelayTurnResult),
-	onClientWrite func(msgType coderws.MessageType, payload []byte),
+	beforeWriteClient func(msgType coderws.MessageType, payload []byte, wroteDownstream bool) error,
+	beforeClientWrite func(msgType coderws.MessageType, payload []byte),
+	afterClientWrite func(msgType coderws.MessageType, payload []byte, writeErr error),
+	afterWriteClient func(msgType coderws.MessageType, payload []byte),
 	dropDownstreamWrites *atomic.Bool,
 	forwardedFrames *atomic.Int64,
 	droppedFrames *atomic.Int64,
@@ -432,10 +553,11 @@ func runUpstreamToClient(
 		if err != nil {
 			emitTurnComplete(onTurnComplete, state, finalizePendingBareError(state, nowFn()))
 			graceful := isDisconnectError(err)
-			// 正常关闭/EOF 只描述传输层握手。一旦上游已经开启 Responses 回合，
+			// 正常关闭/EOF 只描述传输层握手。一旦客户端已经发起 Responses 回合
+			//（含尚未收到 response.id 的 pendingTurnStart 与活跃回合 activeTurn），
 			// 成功仍要求读到终止协议事件；回合未终态时的 1000/EOF 必须按 relay
-			// 失败处理，避免 adapter 用活跃回合报告 relay_completed（V04-AC100）。
-			if graceful && state != nil && state.activeTurn != nil {
+			// 失败处理，避免 adapter 误报 relay_completed（V04-AC100 / V12-R83）。
+			if graceful && state.hasUnfinishedTurn() {
 				graceful = false
 				err = errors.New("upstream websocket closed before terminal event: " + err.Error())
 			}
@@ -455,6 +577,28 @@ func runUpstreamToClient(
 			return
 		}
 		markActivity()
+		if beforeWriteClient != nil {
+			wroteDownstreamInTurn := wroteDownstream
+			if state != nil {
+				wroteDownstreamInTurn = state.turnWroteDownstream.Load()
+			}
+			if err := beforeWriteClient(msgType, payload, wroteDownstreamInTurn); err != nil {
+				emitRelayTrace(onTrace, RelayTraceEvent{
+					Stage:           "upstream_message_rejected",
+					Direction:       "upstream_to_client",
+					MessageType:     relayMessageTypeString(msgType),
+					PayloadBytes:    len(payload),
+					WroteDownstream: wroteDownstream,
+					Error:           err.Error(),
+				})
+				exitCh <- relayExitSignal{
+					stage:           "upstream_message",
+					err:             err,
+					wroteDownstream: wroteDownstream,
+				}
+				return
+			}
+		}
 		observedEvent := observedUpstreamEvent{}
 		switch msgType {
 		case coderws.MessageText:
@@ -464,7 +608,13 @@ func runUpstreamToClient(
 			}
 			observedEvent = observeUpstreamMessage(state, payload, startAt, nowFn, onUsageParseFailure)
 		case coderws.MessageBinary:
-			// binary frame 直接透传，不进入 JSON 观测路径（避免无效解析开销）。
+			// Binary frames remain opaque for usage/result observation, but a JSON
+			// terminal still settles relay lifecycle. Otherwise the pending-turn
+			// disconnect guard would turn an already-delivered terminal into a false
+			// missing-terminal failure when the upstream closes normally.
+			if isTerminalEvent(strings.TrimSpace(gjson.GetBytes(payload, "type").String())) {
+				state.settleBinaryTerminal()
+			}
 		}
 		emitTurnComplete(onTurnComplete, state, observedEvent)
 		if dropDownstreamWrites != nil && dropDownstreamWrites.Load() {
@@ -489,21 +639,31 @@ func runUpstreamToClient(
 			markActivity()
 			continue
 		}
-		if err := writeClient(msgType, payload); err != nil {
+		if beforeClientWrite != nil {
+			beforeClientWrite(msgType, payload)
+		}
+		writeErr := writeClient(msgType, payload)
+		if afterClientWrite != nil {
+			afterClientWrite(msgType, payload, writeErr)
+		}
+		if writeErr != nil {
 			emitRelayTrace(onTrace, RelayTraceEvent{
 				Stage:           "write_client_failed",
 				Direction:       "upstream_to_client",
 				MessageType:     relayMessageTypeString(msgType),
 				PayloadBytes:    len(payload),
 				WroteDownstream: wroteDownstream,
-				Error:           err.Error(),
+				Error:           writeErr.Error(),
 			})
-			exitCh <- relayExitSignal{stage: "write_client", err: err, wroteDownstream: wroteDownstream}
+			exitCh <- relayExitSignal{stage: "write_client", err: writeErr, wroteDownstream: wroteDownstream}
 			return
 		}
 		wroteDownstream = true
-		if onClientWrite != nil {
-			onClientWrite(msgType, payload)
+		if state != nil {
+			state.turnWroteDownstream.Store(true)
+		}
+		if afterWriteClient != nil {
+			afterWriteClient(msgType, payload)
 		}
 		if forwardedFrames != nil {
 			forwardedFrames.Add(1)
@@ -613,13 +773,18 @@ func observeUpstreamMessage(
 	}
 	now := nowFn()
 
+	var failedEventType, failedUsageRaw string
+	state.mu.Lock()
 	if state.firstTokenMs == nil && state.startsFirstToken(eventType, message) {
 		ms := int(now.Sub(startAt).Milliseconds())
 		if ms >= 0 {
 			state.firstTokenMs = &ms
 		}
 	}
-	parsedUsage := parseUsageAndAccumulate(state, message, eventType, onUsageParseFailure)
+	parsedUsage := parseUsageAndAccumulate(state, message, eventType, func(evType string, raw string) {
+		failedEventType = evType
+		failedUsageRaw = raw
+	})
 	observed := observedUpstreamEvent{
 		eventType:  eventType,
 		responseID: responseID,
@@ -640,6 +805,10 @@ func observeUpstreamMessage(
 		}
 	}
 	if !isTerminalEvent(eventType) {
+		state.mu.Unlock()
+		if failedEventType != "" && onUsageParseFailure != nil {
+			onUsageParseFailure(failedEventType, failedUsageRaw)
+		}
 		return observed
 	}
 	state.terminalEventType = eventType
@@ -652,17 +821,31 @@ func observeUpstreamMessage(
 		}
 		pending := observed
 		state.pendingBareError = &pending
+		state.mu.Unlock()
+		if failedEventType != "" && onUsageParseFailure != nil {
+			onUsageParseFailure(failedEventType, failedUsageRaw)
+		}
 		return observed
 	}
 	state.pendingBareError = nil
 	// 只取终止事件声明的档位；每轮重新赋值，未声明的轮次不继承上一轮。
 	observed.responseServiceTier = terminalRelayResponseServiceTier(message)
 	state.lastResponseServiceTier = observed.responseServiceTier
-	return finalizeObservedRelayTerminal(state, observed, now)
+	finalized := finalizeObservedRelayTerminal(state, observed, now)
+	state.mu.Unlock()
+	if failedEventType != "" && onUsageParseFailure != nil {
+		onUsageParseFailure(failedEventType, failedUsageRaw)
+	}
+	return finalized
 }
 
 func shouldFinalizePendingBareError(state *relayState, payload []byte, eventType string) bool {
-	if state == nil || state.pendingBareError == nil {
+	if state == nil {
+		return false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.pendingBareError == nil {
 		return false
 	}
 	eventType = strings.TrimSpace(eventType)
@@ -683,7 +866,12 @@ func shouldFinalizePendingBareError(state *relayState, payload []byte, eventType
 }
 
 func finalizePendingBareError(state *relayState, now time.Time) observedUpstreamEvent {
-	if state == nil || state.pendingBareError == nil {
+	if state == nil {
+		return observedUpstreamEvent{}
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.pendingBareError == nil {
 		return observedUpstreamEvent{}
 	}
 	observed := *state.pendingBareError
@@ -730,7 +918,7 @@ func emitTurnComplete(
 	}
 	requestModel := ""
 	if state != nil {
-		requestModel = state.requestModel
+		requestModel = state.currentRequestModel()
 	}
 	onTurnComplete(RelayTurnResult{
 		RequestModel:        requestModel,
@@ -765,6 +953,49 @@ func isClientResponseCreateFrame(msgType coderws.MessageType, payload []byte) bo
 		return false
 	}
 	return strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "response.create"
+}
+
+func (s *relayState) setRequestModel(model string) {
+	if s == nil {
+		return
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return
+	}
+	s.mu.Lock()
+	s.requestModel = model
+	s.mu.Unlock()
+}
+
+func (s *relayState) currentRequestModel() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	model := s.requestModel
+	s.mu.Unlock()
+	return model
+}
+
+func (s *relayState) hasUnfinishedTurn() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	unfinished := s.pendingTurnStart.Load() != nil || s.activeTurn != nil
+	s.mu.Unlock()
+	return unfinished
+}
+
+func (s *relayState) settleBinaryTerminal() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.consumePendingTurnStartedAt()
+	openAIWSRelayDiscardActiveTurnTiming(s)
+	s.mu.Unlock()
 }
 
 func (s *relayState) setPendingTurnStartedAt(startedAt time.Time) {
@@ -1010,12 +1241,14 @@ func enrichResult(result *RelayResult, state *relayState, duration time.Duration
 	if state == nil {
 		return
 	}
+	state.mu.Lock()
 	result.RequestModel = state.requestModel
 	result.ResponseServiceTier = state.lastResponseServiceTier
 	result.Usage = state.usage
 	result.RequestID = state.lastResponseID
 	result.TerminalEventType = state.terminalEventType
-	result.FirstTokenMs = state.firstTokenMs
+	result.FirstTokenMs = openAIWSRelayCloneIntPtr(state.firstTokenMs)
+	state.mu.Unlock()
 }
 
 func isDisconnectError(err error) bool {
