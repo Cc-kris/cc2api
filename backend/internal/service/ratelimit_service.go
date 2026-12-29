@@ -3014,8 +3014,9 @@ const (
 )
 
 var (
-	openAIImageTryAgainPattern        = regexp.MustCompile(`(?i)try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes)`)
-	openAIImageModelRateLimitPattern  = regexp.MustCompile(`(?i)(?:gpt-image[a-z0-9._-]*\s+(?:rate[\s_-]*limit|limit\s+(?:reached|exceeded))|(?:rate[\s_-]*limit|limit)\s+(?:reached\s+|exceeded\s+)?(?:for\s+(?:limit\s+|model\s+)?)?[` + "`" + `"']?gpt-image)`)
+	openAIImageTryAgainPattern            = regexp.MustCompile(`(?i)try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes)`)
+	openAIImageModelRateLimitPattern      = regexp.MustCompile(`(?i)(?:gpt-image[a-z0-9._-]*\s+(?:rate[\s_-]*limit|limit\s+(?:reached|exceeded))|(?:rate[\s_-]*limit|limit)\s+(?:reached\s+|exceeded\s+)?(?:for\s+(?:limit\s+|model\s+)?)?[` + "`" + `"']?gpt-image)`)
+	openAIImageGeneratingRateLimitPattern = regexp.MustCompile(`(?i)(?:(?:rate[\s_-]*limit|limit)(?:\s+(?:reached|exceeded))?\s+(?:for|on|while)\s+generating\s+images|generating\s+images\s+(?:rate[\s_-]*limit|limit|too\s+(?:fast|quickly)))`)
 )
 
 // HandleOpenAIImageRateLimit isolates OpenAI image generation 429s to the
@@ -3051,10 +3052,21 @@ func isOpenAIImageRateLimitError(statusCode int, body []byte) bool {
 	if statusCode != http.StatusTooManyRequests || len(body) == 0 {
 		return false
 	}
-	if gjson.ValidBytes(body) {
-		codes := collectOpenAIImageErrorJSONStrings(body, "error.code", "response.error.code", "code")
-		errTypes := collectOpenAIImageErrorJSONStrings(body, "error.type", "response.error.type", "type")
-		messages := collectOpenAIImageErrorJSONStrings(body, "error.message", "response.error.message", "message")
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		trimmedBytes := []byte(trimmed)
+		var parsed any
+		if err := json.Unmarshal(trimmedBytes, &parsed); err != nil {
+			// Invalid or truncated JSON must not fall back to plain-text scanning,
+			// which could match echoed prompt text outside structured error fields.
+			return false
+		}
+		codes := collectOpenAIImageErrorJSONStrings(trimmedBytes, "error.code", "response.error.code", "code")
+		errTypes := collectOpenAIImageErrorJSONStrings(trimmedBytes, "error.type", "response.error.type", "type")
+		messages := collectOpenAIImageErrorJSONStrings(trimmedBytes, "error.message", "response.error.message", "message")
 		if len(codes) == 0 && len(errTypes) == 0 && len(messages) == 0 {
 			return false
 		}
@@ -3076,7 +3088,7 @@ func isOpenAIImageRateLimitError(statusCode int, body []byte) bool {
 	}
 	// Non-JSON plain-text fallback: require explicit rate-limit AND image-limit
 	// wording so bare echoed prompts never trigger image_generation cooldown.
-	return matchesOpenAIImageRateLimitMessage(string(body), false)
+	return matchesOpenAIImageRateLimitMessage(trimmed, false)
 }
 
 func collectOpenAIImageErrorJSONStrings(body []byte, paths ...string) []string {
@@ -3126,22 +3138,20 @@ func matchesOpenAIImageRateLimitMessage(raw string, hasStructuredRateLimit bool)
 		strings.Contains(lower, "limit exceeded") ||
 		strings.Contains(lower, "for limit ") ||
 		strings.Contains(lower, "input-images per min") ||
+		strings.Contains(lower, "input-images per minute") ||
 		strings.Contains(lower, "images per min") ||
-		strings.Contains(lower, "images per minute")
+		strings.Contains(lower, "images per minute") ||
+		strings.Contains(lower, "generating images too quickly") ||
+		strings.Contains(lower, "generating images too fast")
 	if !hasRateLimitPhrase {
 		return false
 	}
 	for _, marker := range []string{
 		"for limit gpt-image",
 		"input-images per min",
+		"input-images per minute",
 		"images per min",
 		"images per minute",
-		"for gpt-image",
-		"for model gpt-image",
-		"for model `gpt-image",
-		`for model "gpt-image`,
-		"for model 'gpt-image",
-		"gpt-image-2-codex",
 		"image generation rate limit",
 		"image_generation rate limit",
 		"image generation limit",
@@ -3151,7 +3161,8 @@ func matchesOpenAIImageRateLimitMessage(raw string, hasStructuredRateLimit bool)
 			return true
 		}
 	}
-	return openAIImageModelRateLimitPattern.MatchString(lower)
+	return openAIImageGeneratingRateLimitPattern.MatchString(lower) ||
+		openAIImageModelRateLimitPattern.MatchString(lower)
 }
 
 func openAIImageRateLimitResetAt(headers http.Header, body []byte) time.Time {
@@ -3174,20 +3185,25 @@ func openAIImageRateLimitResetAt(headers http.Header, body []byte) time.Time {
 }
 
 func parseOpenAIImageTryAgainCooldown(body []byte) time.Duration {
-	if len(body) == 0 {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
 		return 0
 	}
 	var candidates []string
-	if gjson.ValidBytes(body) {
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		var parsed any
+		if err := json.Unmarshal(trimmed, &parsed); err != nil {
+			return 0
+		}
 		for _, path := range []string{"error.message", "response.error.message", "message"} {
-			if res := gjson.GetBytes(body, path); res.Type == gjson.String {
+			if res := gjson.GetBytes(trimmed, path); res.Type == gjson.String {
 				if msg := strings.TrimSpace(res.String()); msg != "" {
 					candidates = append(candidates, msg)
 				}
 			}
 		}
 	} else {
-		candidates = append(candidates, string(body))
+		candidates = append(candidates, string(trimmed))
 	}
 	for _, candidate := range candidates {
 		match := openAIImageTryAgainPattern.FindStringSubmatch(candidate)

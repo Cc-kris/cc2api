@@ -1419,7 +1419,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 					var event apicompat.ResponsesStreamEvent
 					if err := json.Unmarshal([]byte(payload), &event); err == nil {
 						searchCounter.observeEvent(payload, event.Type)
-						if event.Type == "response.failed" {
+						if event.Type == "response.failed" || isOpenAICompatContextWindowBareError(event.Type, frame.EventType, []byte(payload)) {
 							if err := onFailed([]byte(payload)); err != nil {
 								return nil, usage, acc, err
 							}
@@ -1470,7 +1470,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 
 			// The decoded compatibility response omits fields such as execution.
 			searchCounter.observeEvent(payload, event.Type)
-			if event.Type == "response.failed" {
+			if event.Type == "response.failed" || isOpenAICompatContextWindowBareError(event.Type, frame.EventType, []byte(payload)) {
 				if err := onFailed([]byte(payload)); err != nil {
 					return nil, usage, acc, err
 				}
@@ -1593,7 +1593,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	var matchedFailure error
 	var contextWindowRejectedBeforeCommit bool
 	// processDataLine handles a single "data: ..." SSE line from upstream.
-	processDataLine := func(payload string) bool {
+	processDataLine := func(payload, frameEventType string) bool {
 		if firstChunk {
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
@@ -1611,11 +1611,14 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 
 		// 仅按兼容转换器支持的终止事件提取 usage，避免无意扩大事件语义。
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)
+		isContextWindowBareError := isOpenAICompatContextWindowBareError(event.Type, frameEventType, []byte(payload))
 		// V06-T16：转换后的 Messages SSE 同样观测上游响应模型（只读审计）。
 		observeOpenAIResponseModel(c, []byte(payload), event.Type)
-		if isTerminalEvent && event.Response != nil {
-			if id := strings.TrimSpace(event.Response.ID); id != "" {
-				responseID = id
+		if isTerminalEvent || isContextWindowBareError {
+			if event.Response != nil {
+				if id := strings.TrimSpace(event.Response.ID); id != "" {
+					responseID = id
+				}
 			}
 			if terminalUsage := openAICompatTerminalUsage(&event); terminalUsage != nil {
 				usage = copyOpenAIUsageFromResponsesUsage(terminalUsage)
@@ -1624,7 +1627,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		tierObserver.ObservePayload([]byte(payload), event.Type)
 		searchCounter.observeEvent(payload, event.Type)
 
-		if event.Type == "response.failed" && !clientDisconnected {
+		if (event.Type == "response.failed" || isContextWindowBareError) && !clientDisconnected {
 			matchedFailure = writeOpenAICompatResponseFailedRule(c, account, requestID, []byte(payload), true, writeAnthropicError)
 			if matchedFailure != nil {
 				return true
@@ -1767,7 +1770,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
 		payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
-		return processDataLine(payload)
+		return processDataLine(payload, frame.EventType)
 	}
 
 	// ── Determine keepalive interval ──
@@ -1941,6 +1944,14 @@ func writeAnthropicError(c *gin.Context, statusCode int, errType, message string
 	if !wasWritten {
 		MarkResponseCommitted(c)
 	}
+}
+
+func isOpenAICompatContextWindowBareError(eventType, frameEventType string, payload []byte) bool {
+	if strings.TrimSpace(eventType) != "error" && strings.TrimSpace(frameEventType) != "error" {
+		return false
+	}
+	_, ok := anthropicContextWindowRejectionMessage(payload)
+	return ok
 }
 
 func anthropicContextWindowRejectionMessage(payload []byte) (string, bool) {

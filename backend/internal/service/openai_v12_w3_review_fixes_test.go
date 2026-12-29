@@ -185,6 +185,30 @@ func TestImageCapability_Image429IgnoresEchoedPromptAndRequiresStructuredSignal(
 				name: "plain_text_rate_limit_with_bare_echoed_gpt_image",
 				body: `Too many requests; echoed prompt: gpt-image`,
 			},
+			{
+				name: "text_quota_error_echoing_gpt_image_2_codex_in_prompt",
+				body: `{"error":{"code":"rate_limit_exceeded","message":"Text token quota exhausted. Original prompt: explain gpt-image-2-codex"}}`,
+			},
+			{
+				name: "text_quota_error_echoing_for_gpt_image_in_prompt",
+				body: `{"error":{"code":"rate_limit_exceeded","message":"Text token quota exhausted. Original prompt: write docs for gpt-image-1"}}`,
+			},
+			{
+				name: "text_quota_error_echoing_generating_images_in_prompt",
+				body: `{"error":{"code":"rate_limit_exceeded","message":"Text token quota exhausted. Original prompt: explain generating images"}}`,
+			},
+			{
+				name: "truncated_json_object_must_not_fallback_to_plain_text",
+				body: `{"prompt":"Rate limit reached for gpt-image-2-codex on input-images per min.","error":{"type":"rate_limit_exceeded","message":"Rate limit reached for gpt-5.4`,
+			},
+			{
+				name: "truncated_json_array_must_not_fallback_to_plain_text",
+				body: `[{"prompt":"Rate limit reached for gpt-image-2-codex on input-images per min."`,
+			},
+			{
+				name: "whitespace_prefixed_truncated_json_must_not_fallback",
+				body: "  \n  " + `{"error":{"message":"image generation rate limit exceeded"`,
+			},
 		}
 
 		for _, tc := range nonMatches {
@@ -229,6 +253,22 @@ func TestImageCapability_Image429IgnoresEchoedPromptAndRequiresStructuredSignal(
 				name: "explicit_plain_text_fallback",
 				body: `Rate limit reached for gpt-image-2-codex on input-images per min. Please try again in 3s.`,
 			},
+			{
+				name: "image_generation_rate_limit_phrase",
+				body: `{"error":{"code":"rate_limit_exceeded","message":"You have hit the image generation rate limit. Please try again in 5s."}}`,
+			},
+			{
+				name: "image_generation_limit_phrase",
+				body: `{"error":{"code":"rate_limit_exceeded","message":"Image generation limit reached. Please try again later."}}`,
+			},
+			{
+				name: "generating_images_rate_limit_phrase",
+				body: `{"error":{"code":"rate_limit_exceeded","message":"Rate limit exceeded for generating images. Please wait."}}`,
+			},
+			{
+				name: "generating_images_too_quickly_phrase",
+				body: `{"error":{"code":"rate_limit_exceeded","message":"You are generating images too quickly. Please wait a moment."}}`,
+			},
 		}
 
 		for _, tc := range matches {
@@ -248,6 +288,8 @@ func TestImageCapability_Image429IgnoresEchoedPromptAndRequiresStructuredSignal(
 	t.Run("try_again_duration_ignores_echoed_non_error_field", func(t *testing.T) {
 		body := []byte(`{"prompt":"please try again in 15m","error":{"type":"rate_limit_exceeded","message":"Rate limit reached for gpt-image-2-codex on input-images per min. Please try again in 2s."}}`)
 		require.Equal(t, 2*time.Second, parseOpenAIImageTryAgainCooldown(body))
+		truncated := []byte(`{"prompt":"please try again in 15m","error":{"message":"truncated`)
+		require.Equal(t, time.Duration(0), parseOpenAIImageTryAgainCooldown(truncated))
 	})
 }
 
@@ -553,6 +595,187 @@ func TestMessagesContextWindow_BufferedAndStreamingSSE(t *testing.T) {
 		require.Equal(t, "error", gjson.Get(errJSON, "type").String())
 		require.Equal(t, "invalid_request_error", gjson.Get(errJSON, "error.type").String())
 		require.Contains(t, gjson.Get(errJSON, "error.message").String(), "context window")
+	})
+
+	bareErrorCases := []struct {
+		name      string
+		errorSSE  string
+		wantInTok int
+		wantOut   int
+	}{
+		{
+			name: "top_level_code_with_trailing_blank_line_eof_no_response_failed",
+			errorSSE: "event: error\n" +
+				`data: {"type":"error","code":"context_length_exceeded","message":"Your input exceeds the context window","usage":{"input_tokens":42,"output_tokens":7,"total_tokens":49}}` + "\n\n",
+			wantInTok: 42,
+			wantOut:   7,
+		},
+		{
+			name: "top_level_code_eof_without_trailing_blank_line",
+			errorSSE: "event: error\n" +
+				`data: {"type":"error","code":"context_length_exceeded","message":"Your input exceeds the context window","usage":{"input_tokens":42,"output_tokens":7,"total_tokens":49}}`,
+			wantInTok: 42,
+			wantOut:   7,
+		},
+		{
+			name: "nested_error_code_with_trailing_blank_line_eof_no_response_failed",
+			errorSSE: "event: error\n" +
+				`data: {"type":"error","error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Your input exceeds the context window"},"usage":{"input_tokens":42,"output_tokens":7,"total_tokens":49}}` + "\n\n",
+			wantInTok: 42,
+			wantOut:   7,
+		},
+		{
+			name: "nested_error_code_eof_without_trailing_blank_line",
+			errorSSE: "event: error\n" +
+				`data: {"type":"error","error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Your input exceeds the context window"},"usage":{"input_tokens":42,"output_tokens":7,"total_tokens":49}}`,
+			wantInTok: 42,
+			wantOut:   7,
+		},
+	}
+
+	for _, tc := range bareErrorCases {
+		t.Run("buffered_bare_error_"+tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"rid-msg-buf-bare"}},
+				Body:       io.NopCloser(strings.NewReader(created + tc.errorSSE)),
+			}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}}
+			res, err := svc.handleAnthropicBufferedStreamingResponse(resp, c, model, model, model, time.Now(), &Account{ID: 9504, Platform: PlatformOpenAI})
+			require.Nil(t, res)
+			require.Error(t, err)
+			var fo *UpstreamFailoverError
+			require.False(t, errors.As(err, &fo))
+			require.True(t, IsOpenAIContextWindowRejection(err))
+			require.True(t, ShouldSkipOpenAISchedulerFailureReport(err))
+			require.True(t, IsResponseCommitted(c))
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.Equal(t, "error", gjson.Get(rec.Body.String(), "type").String())
+			require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
+			require.Contains(t, gjson.Get(rec.Body.String(), "error.message").String(), "context window")
+		})
+
+		t.Run("streaming_before_output_bare_error_"+tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"rid-msg-pre-bare"}},
+				Body:       io.NopCloser(strings.NewReader(created + tc.errorSSE)),
+			}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}}
+			res, err := svc.handleAnthropicStreamingResponse(resp, c, model, model, model, time.Now(), &Account{ID: 9505, Platform: PlatformOpenAI})
+			require.Nil(t, res)
+			require.Error(t, err)
+			var fo *UpstreamFailoverError
+			require.False(t, errors.As(err, &fo))
+			require.True(t, IsOpenAIContextWindowRejection(err))
+			require.True(t, ShouldSkipOpenAISchedulerFailureReport(err))
+			require.True(t, IsResponseCommitted(c))
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.Equal(t, "error", gjson.Get(rec.Body.String(), "type").String())
+			require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
+			require.Contains(t, gjson.Get(rec.Body.String(), "error.message").String(), "context window")
+		})
+
+		t.Run("streaming_after_output_bare_error_"+tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"rid-msg-post-bare"}},
+				Body:       io.NopCloser(strings.NewReader(created + delta + tc.errorSSE)),
+			}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}}
+			res, err := svc.handleAnthropicStreamingResponse(resp, c, model, model, model, time.Now(), &Account{ID: 9506, Platform: PlatformOpenAI})
+			require.Error(t, err)
+			var fo *UpstreamFailoverError
+			require.False(t, errors.As(err, &fo))
+			require.True(t, IsOpenAIContextWindowRejection(err))
+			require.True(t, ShouldSkipOpenAISchedulerFailureReport(err))
+			require.True(t, IsResponseCommitted(c))
+			require.NotNil(t, res, "observed usage must be preserved after output")
+			require.Equal(t, tc.wantInTok, res.Usage.InputTokens)
+			require.Equal(t, tc.wantOut, res.Usage.OutputTokens)
+
+			wire := rec.Body.String()
+			require.Contains(t, wire, "partial hello")
+			require.Contains(t, wire, "event: error\ndata: ")
+			require.NotContains(t, wire, "event: message_stop")
+			idx := strings.Index(wire, "event: error\ndata: ")
+			require.GreaterOrEqual(t, idx, 0)
+			errJSON := strings.TrimSpace(strings.Split(wire[idx+len("event: error\ndata: "):], "\n")[0])
+			require.Equal(t, "error", gjson.Get(errJSON, "type").String())
+			require.Equal(t, "invalid_request_error", gjson.Get(errJSON, "error.type").String())
+			require.Contains(t, gjson.Get(errJSON, "error.message").String(), "context window")
+		})
+	}
+
+	t.Run("streaming_keepalive_path_bare_error_eof_without_response_failed", func(t *testing.T) {
+		bareErrNoTrailingNewline := "event: error\n" +
+			`data: {"type":"error","code":"context_length_exceeded","message":"Your input exceeds the context window","usage":{"input_tokens":42,"output_tokens":7,"total_tokens":49}}`
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"rid-msg-ka-bare"}},
+			Body:       io.NopCloser(strings.NewReader(created + delta + bareErrNoTrailingNewline)),
+		}
+		cfg := &config.Config{}
+		cfg.Gateway.StreamKeepaliveInterval = 1
+		svc := &OpenAIGatewayService{cfg: cfg}
+		res, err := svc.handleAnthropicStreamingResponse(resp, c, model, model, model, time.Now(), &Account{ID: 9509, Platform: PlatformOpenAI})
+		require.Error(t, err)
+		var fo *UpstreamFailoverError
+		require.False(t, errors.As(err, &fo))
+		require.True(t, IsOpenAIContextWindowRejection(err))
+		require.True(t, ShouldSkipOpenAISchedulerFailureReport(err))
+		require.True(t, IsResponseCommitted(c))
+		require.NotNil(t, res)
+		require.Equal(t, 42, res.Usage.InputTokens)
+		require.Equal(t, 7, res.Usage.OutputTokens)
+		require.Contains(t, rec.Body.String(), "event: error\ndata: ")
+		require.NotContains(t, rec.Body.String(), "event: message_stop")
+	})
+
+	t.Run("unrelated_bare_error_preserves_existing_behavior", func(t *testing.T) {
+		unrelatedBareError := "event: error\n" +
+			`data: {"type":"error","code":"server_error","message":"Upstream overloaded"}` + "\n\n"
+
+		// Buffered: still hits missing-terminal 502, NOT context-window 400.
+		bufRec := httptest.NewRecorder()
+		bufCtx, _ := gin.CreateTestContext(bufRec)
+		bufCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		bufResp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"rid-msg-buf-unrelated"}},
+			Body:       io.NopCloser(strings.NewReader(created + unrelatedBareError)),
+		}
+		svc := &OpenAIGatewayService{cfg: &config.Config{}}
+		bufRes, bufErr := svc.handleAnthropicBufferedStreamingResponse(bufResp, bufCtx, model, model, model, time.Now(), &Account{ID: 9507, Platform: PlatformOpenAI})
+		require.Nil(t, bufRes)
+		require.Error(t, bufErr)
+		require.False(t, IsOpenAIContextWindowRejection(bufErr))
+		require.Equal(t, http.StatusBadGateway, bufRec.Code)
+
+		// Streaming: does not turn unrelated bare error into a context-window rejection.
+		streamRec := httptest.NewRecorder()
+		streamCtx, _ := gin.CreateTestContext(streamRec)
+		streamCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		streamResp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"rid-msg-stream-unrelated"}},
+			Body:       io.NopCloser(strings.NewReader(created + unrelatedBareError)),
+		}
+		_, streamErr := svc.handleAnthropicStreamingResponse(streamResp, streamCtx, model, model, model, time.Now(), &Account{ID: 9508, Platform: PlatformOpenAI})
+		require.False(t, IsOpenAIContextWindowRejection(streamErr))
+		require.NotEqual(t, http.StatusBadRequest, streamRec.Code)
 	})
 }
 
