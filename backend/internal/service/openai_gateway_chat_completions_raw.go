@@ -309,7 +309,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 			if s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
 				return nil, newGrokUpstreamFailoverError(account, resp.StatusCode, resp.Header, respBody)
 			}
-			return s.handleChatCompletionsErrorResponse(resp, c, account)
+			return s.handleChatCompletionsErrorResponse(resp, c, account, originalModel)
 		}
 		if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) && !isOpenAIContextWindowError(upstreamMsg, respBody) && !isOpenAIRequestBodyTooLargeError(resp.StatusCode, upstreamMsg, respBody) {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
@@ -349,7 +349,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody))
 			return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, shouldDisable, retryableOnSameAccount)
 		}
-		return s.handleChatCompletionsErrorResponse(resp, c, account)
+		return s.handleChatCompletionsErrorResponse(resp, c, account, originalModel)
 	}
 	if account.Platform == PlatformGrok {
 		s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.Header, resp.StatusCode)
@@ -516,6 +516,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	}
 
 	resultWithUsage := func() *OpenAIForwardResult {
+		var reqCtxErr error
+		if c != nil && c.Request != nil {
+			reqCtxErr = c.Request.Context().Err()
+		}
 		return &OpenAIForwardResult{
 			RequestID:                   requestID,
 			Usage:                       usage,
@@ -527,6 +531,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			ReasoningEffort:             reasoningEffort,
 			ServiceTier:                 serviceTier,
 			Stream:                      true,
+			ClientDisconnect:            clientDisconnected || reqCtxErr != nil,
+			UpstreamTerminalEvent:       terminal.TerminalEvent(),
 			Duration:                    time.Since(startTime),
 			FirstTokenMs:                firstTokenMs,
 		}

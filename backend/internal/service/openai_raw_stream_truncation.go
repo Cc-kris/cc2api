@@ -24,6 +24,7 @@ type openAIRawStreamTerminalState struct {
 	sawDone          bool
 	sawUsage         bool
 	sawFinishReason  bool
+	finishReason     string
 }
 
 // ObserveDataLine 从单行 SSE `data:` 载荷中提取终止信号。payload 需已 TrimSpace。
@@ -50,6 +51,7 @@ func (t *openAIRawStreamTerminalState) ObserveDataLine(payload string) {
 		finishReason := choice.Get("finish_reason")
 		if finishReason.Type == gjson.String && strings.TrimSpace(finishReason.String()) != "" {
 			t.sawFinishReason = true
+			t.finishReason = strings.TrimSpace(finishReason.String())
 			return
 		}
 	}
@@ -74,6 +76,22 @@ func (t *openAIRawStreamTerminalState) ObserveNonDataLine(line string) {
 // Terminated 表示上游给出过终止信号。
 func (t *openAIRawStreamTerminalState) Terminated() bool {
 	return t != nil && (t.sawDone || t.sawUsage || t.sawFinishReason)
+}
+
+// TerminalEvent returns the positive terminal marker observed in the raw Chat
+// Completions SSE stream ([DONE] or a non-empty finish_reason), or "" when no
+// positive completion marker was seen.
+func (t *openAIRawStreamTerminalState) TerminalEvent() string {
+	if t == nil {
+		return ""
+	}
+	if t.sawDone {
+		return "[DONE]"
+	}
+	if reason := strings.TrimSpace(t.finishReason); reason != "" {
+		return reason
+	}
+	return ""
 }
 
 // IsTruncated 判定上游是否在任何终止信号之前结束。

@@ -2,6 +2,10 @@ package repository
 
 import (
 	"context"
+	"fmt"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,7 +55,7 @@ func TestConcurrencyCache_WSIngressLeaseLifecycleAndActiveIndex_V12R65(t *testin
 	require.NoError(t, err)
 	require.True(t, ok)
 
-	// Releasing all remaining slots removes apiKeyID from active index.
+	// Releasing all remaining slots atomically deletes slot key and removes active index member.
 	require.NoError(t, cache.ReleaseWSIngressSlot(ctx, apiKeyID, "lease-2"))
 	require.NoError(t, cache.ReleaseWSIngressSlot(ctx, apiKeyID, "lease-3"))
 	// Extra release is idempotent and never errors.
@@ -59,34 +63,215 @@ func TestConcurrencyCache_WSIngressLeaseLifecycleAndActiveIndex_V12R65(t *testin
 
 	_, err = rdb.ZScore(ctx, wsIngressActiveIndexKey, "4201").Result()
 	require.ErrorIs(t, err, redis.Nil)
+	exists, err := rdb.Exists(ctx, wsIngressAPIKeySlotKey(apiKeyID)).Result()
+	require.NoError(t, err)
+	require.Equal(t, int64(0), exists)
 
-	// Expiration test: miniredis fast-forward expires slot and allows new acquire + index reconciliation.
+	// Expiration test: miniredis fast-forward + SetTime expires slot and advances
+	// Redis TIME so index reconciliation removes the expired member atomically.
 	ok, err = cache.AcquireWSIngressSlot(ctx, apiKeyID, 1, "lease-exp", 2)
 	require.NoError(t, err)
 	require.True(t, ok)
 
 	mr.FastForward(5 * time.Second)
-	refreshed, err = cache.RefreshWSIngressSlot(ctx, apiKeyID, "lease-exp", 60)
-	require.NoError(t, err)
-	require.False(t, refreshed, "expired lease must fail refresh so renewer triggers lease loss")
-
+	mr.SetTime(time.Now().Add(5 * time.Second))
 	require.NoError(t, cache.CleanupExpiredAccountSlotKeys(ctx))
 	_, err = rdb.ZScore(ctx, wsIngressActiveIndexKey, "4201").Result()
 	require.ErrorIs(t, err, redis.Nil, "expired WS ingress active index member must be reconciled")
 
-	// Stale process cleanup removes dead process prefix slots while preserving live prefix slots.
-	ok, err = cache.AcquireWSIngressSlot(ctx, apiKeyID, 4, "deadproc:lease-a", 60)
+	refreshed, err = cache.RefreshWSIngressSlot(ctx, apiKeyID, "lease-exp", 60)
 	require.NoError(t, err)
-	require.True(t, ok)
-	ok, err = cache.AcquireWSIngressSlot(ctx, apiKeyID, 4, "liveproc:lease-b", 60)
+	require.False(t, refreshed, "expired lease must fail refresh so renewer triggers lease loss")
+
+	// P1-1: Startup cleanup on Replica B MUST preserve Replica A's active WS leases
+	// and maintain the shared aggregate connection cap across both replicas.
+	ok, err = cache.AcquireWSIngressSlot(ctx, apiKeyID, 2, "replicaA:lease-a", 60)
 	require.NoError(t, err)
 	require.True(t, ok)
 
-	require.NoError(t, cache.CleanupStaleProcessSlots(ctx, "liveproc:"))
-	refreshedDead, err := cache.RefreshWSIngressSlot(ctx, apiKeyID, "deadproc:lease-a", 60)
+	require.NoError(t, cache.CleanupStaleProcessSlots(ctx, "replicaB:"))
+
+	refreshedA, err := cache.RefreshWSIngressSlot(ctx, apiKeyID, "replicaA:lease-a", 60)
 	require.NoError(t, err)
-	require.False(t, refreshedDead, "dead process WS ingress slot must be cleaned up")
-	refreshedLive, err := cache.RefreshWSIngressSlot(ctx, apiKeyID, "liveproc:lease-b", 60)
+	require.True(t, refreshedA, "starting Replica B must preserve Replica A's live WS ingress lease")
+
+	ok, err = cache.AcquireWSIngressSlot(ctx, apiKeyID, 2, "replicaB:lease-b", 60)
 	require.NoError(t, err)
-	require.True(t, refreshedLive, "live process WS ingress slot must remain active")
+	require.True(t, ok)
+
+	// Aggregate cap of 2 is enforced across Replica A + Replica B.
+	ok, err = cache.AcquireWSIngressSlot(ctx, apiKeyID, 2, "replicaB:lease-c", 60)
+	require.NoError(t, err)
+	require.False(t, ok, "aggregate cap across replicas must reject 3rd lease")
+}
+
+// TestConcurrencyCache_WSIngressRealRedis_MultiReplicaAndAtomicIndex_V12R65
+// verifies P1-1 (multi-replica 64-connection aggregate cap preserved across
+// Replica B startup) and P1-2 (atomic Lua slot+active-index maintenance under
+// concurrent Acquire/Refresh/Release/Reconcile) against local Redis 8.8.0.
+func TestConcurrencyCache_WSIngressRealRedis_MultiReplicaAndAtomicIndex_V12R65(t *testing.T) {
+	ctx := context.Background()
+	rdb := redis.NewClient(&redis.Options{
+		Addr: "127.0.0.1:6379",
+		DB:   15,
+	})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	pingCtx, pingCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	err := rdb.Ping(pingCtx).Err()
+	pingCancel()
+	if err != nil {
+		t.Skipf("local Redis 127.0.0.1:6379 unavailable: %v", err)
+	}
+
+	cache, ok := NewConcurrencyCache(rdb, 15, 900).(*concurrencyCache)
+	require.True(t, ok)
+
+	// Use unique high API key IDs isolated to this test run and clean them up.
+	baseKeyID := int64(900000000) + (time.Now().UnixNano() % 10000000)
+	capKeyID := baseKeyID
+	raceKeyID := baseKeyID + 1
+	cleanupKeys := func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = rdb.Del(cleanCtx, wsIngressAPIKeySlotKey(capKeyID), wsIngressAPIKeySlotKey(raceKeyID)).Err()
+		_ = rdb.ZRem(cleanCtx, wsIngressActiveIndexKey,
+			strconv.FormatInt(capKeyID, 10),
+			strconv.FormatInt(raceKeyID, 10),
+		).Err()
+	}
+	cleanupKeys()
+	t.Cleanup(cleanupKeys)
+
+	t.Run("P1-1 multi-replica startup preserves Replica A leases and enforces 64 cap", func(t *testing.T) {
+		const maxConns = 64
+		// Replica A acquires 40 active leases.
+		for i := 0; i < 40; i++ {
+			acq, acqErr := cache.AcquireWSIngressSlot(ctx, capKeyID, maxConns, fmt.Sprintf("replicaA-lease-%d", i), 60)
+			require.NoError(t, acqErr)
+			require.True(t, acq)
+		}
+
+		// Replica B starts up and runs CleanupStaleProcessSlots with its own prefix.
+		require.NoError(t, cache.CleanupStaleProcessSlots(ctx, "replicaB-"))
+
+		// All 40 Replica A leases must still be alive and refreshable.
+		for i := 0; i < 40; i++ {
+			ref, refErr := cache.RefreshWSIngressSlot(ctx, capKeyID, fmt.Sprintf("replicaA-lease-%d", i), 60)
+			require.NoError(t, refErr)
+			require.True(t, ref, "Replica A lease %d must survive Replica B startup", i)
+		}
+
+		// Replica B acquires the remaining 24 slots to reach the exact aggregate cap of 64.
+		for i := 0; i < 24; i++ {
+			acq, acqErr := cache.AcquireWSIngressSlot(ctx, capKeyID, maxConns, fmt.Sprintf("replicaB-lease-%d", i), 60)
+			require.NoError(t, acqErr)
+			require.True(t, acq)
+		}
+
+		// 65th connection across the fleet MUST be rejected.
+		acq65, acqErr := cache.AcquireWSIngressSlot(ctx, capKeyID, maxConns, "replicaB-lease-65", 60)
+		require.NoError(t, acqErr)
+		require.False(t, acq65, "65th connection must be rejected by aggregate 64-connection cap")
+
+		// Releasing all 64 leases atomically removes slot key and active index member.
+		for i := 0; i < 40; i++ {
+			require.NoError(t, cache.ReleaseWSIngressSlot(ctx, capKeyID, fmt.Sprintf("replicaA-lease-%d", i)))
+		}
+		for i := 0; i < 24; i++ {
+			require.NoError(t, cache.ReleaseWSIngressSlot(ctx, capKeyID, fmt.Sprintf("replicaB-lease-%d", i)))
+		}
+		_, scoreErr := rdb.ZScore(ctx, wsIngressActiveIndexKey, strconv.FormatInt(capKeyID, 10)).Result()
+		require.ErrorIs(t, scoreErr, redis.Nil)
+		slotExists, existsErr := rdb.Exists(ctx, wsIngressAPIKeySlotKey(capKeyID)).Result()
+		require.NoError(t, existsErr)
+		require.Equal(t, int64(0), slotExists)
+	})
+
+	t.Run("P1-2 atomic Lua Acquire Refresh Release Reconcile interleaving leaves zero TOCTOU drift", func(t *testing.T) {
+		const (
+			workers    = 12
+			iterations = 40
+			maxConns   = 8
+		)
+		var (
+			wg           sync.WaitGroup
+			inFlight     atomic.Int64
+			peakInFlight atomic.Int64
+			stopReconcil = make(chan struct{})
+		)
+
+		// Force active index entry to appear expired concurrently while workers acquire/release
+		// so reconcileExpiredWSIngressIndex constantly races with Acquire/Refresh/Release.
+		reconcilerDone := make(chan struct{})
+		go func() {
+			defer close(reconcilerDone)
+			member := strconv.FormatInt(raceKeyID, 10)
+			for {
+				select {
+				case <-stopReconcil:
+					return
+				default:
+					_ = rdb.ZAdd(ctx, wsIngressActiveIndexKey, redis.Z{Score: 1, Member: member}).Err()
+					_ = cache.reconcileExpiredWSIngressIndex(ctx)
+				}
+			}
+		}()
+
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(workerID int) {
+				defer wg.Done()
+				for i := 0; i < iterations; i++ {
+					leaseID := fmt.Sprintf("w%d-i%d", workerID, i)
+					acquired, acqErr := cache.AcquireWSIngressSlot(ctx, raceKeyID, maxConns, leaseID, 60)
+					require.NoError(t, acqErr)
+					if !acquired {
+						continue
+					}
+					cur := inFlight.Add(1)
+					for {
+						prev := peakInFlight.Load()
+						if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					refreshed, refErr := cache.RefreshWSIngressSlot(ctx, raceKeyID, leaseID, 60)
+					require.NoError(t, refErr)
+					require.True(t, refreshed, "live lease must remain refreshable under concurrent reconcile")
+
+					inFlight.Add(-1)
+					require.NoError(t, cache.ReleaseWSIngressSlot(ctx, raceKeyID, leaseID))
+				}
+			}(w)
+		}
+
+		wg.Wait()
+		close(stopReconcil)
+		<-reconcilerDone
+
+		require.LessOrEqual(t, peakInFlight.Load(), int64(maxConns), "concurrent live leases must never exceed cap")
+
+		// Final reconcile ensures exact clean state: zero slot key and zero active index member.
+		require.NoError(t, cache.reconcileExpiredWSIngressIndex(ctx))
+		// Release any stray index entry if the last ZAdd(Score:1) happened right after last Release
+		// before final reconcile: reconcileExpiredWSIngressIndex just cleaned it atomically!
+		slotExists, existsErr := rdb.Exists(ctx, wsIngressAPIKeySlotKey(raceKeyID)).Result()
+		require.NoError(t, existsErr)
+		require.Equal(t, int64(0), slotExists, "slot key must be deleted once all leases are released")
+		_, scoreErr := rdb.ZScore(ctx, wsIngressActiveIndexKey, strconv.FormatInt(raceKeyID, 10)).Result()
+		require.ErrorIs(t, scoreErr, redis.Nil, "active index must not retain or resurrect empty key")
+
+		// One more Acquire + immediate Reconcile check: live lease must NEVER lose its active index entry.
+		acq, acqErr := cache.AcquireWSIngressSlot(ctx, raceKeyID, maxConns, "survivor-lease", 60)
+		require.NoError(t, acqErr)
+		require.True(t, acq)
+		member := strconv.FormatInt(raceKeyID, 10)
+		require.NoError(t, rdb.ZAdd(ctx, wsIngressActiveIndexKey, redis.Z{Score: 1, Member: member}).Err())
+		require.NoError(t, cache.reconcileExpiredWSIngressIndex(ctx))
+		score, scoreErr := rdb.ZScore(ctx, wsIngressActiveIndexKey, member).Result()
+		require.NoError(t, scoreErr, "reconcile must preserve active index when a live lease exists")
+		require.Greater(t, score, float64(time.Now().Unix()), "reconcile must restore future expiry score for live lease")
+		require.NoError(t, cache.ReleaseWSIngressSlot(ctx, raceKeyID, "survivor-lease"))
+	})
 }

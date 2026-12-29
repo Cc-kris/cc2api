@@ -454,7 +454,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody))
 			return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, shouldDisable, retryableOnSameAccount)
 		}
-		return s.handleChatCompletionsErrorResponse(resp, c, account)
+		return s.handleChatCompletionsErrorResponse(resp, c, account, originalModel)
 	}
 
 	// 9. Handle normal response
@@ -680,8 +680,9 @@ func (s *OpenAIGatewayService) handleChatCompletionsErrorResponse(
 	resp *http.Response,
 	c *gin.Context,
 	account *Account,
+	requestedModel ...string,
 ) (*OpenAIForwardResult, error) {
-	return s.handleCompatErrorResponse(resp, c, account, writeChatCompletionsError)
+	return s.handleCompatErrorResponse(resp, c, account, writeChatCompletionsError, requestedModel...)
 }
 
 // chatTerminalFailedFailover builds the typed failover error for an ordinary
@@ -931,6 +932,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	firstChunk := true
 	clientDisconnected := false
 	clientOutputStarted := false
+	upstreamTerminalEvent := ""
 	pendingSSE := make([]string, 0, 4)
 	refusalDetector := newOpenAIChatSilentRefusalDetector()
 
@@ -953,6 +955,10 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	}
 
 	resultWithUsage := func() *OpenAIForwardResult {
+		var reqCtxErr error
+		if c != nil && c.Request != nil {
+			reqCtxErr = c.Request.Context().Err()
+		}
 		return &OpenAIForwardResult{
 			RequestID:                   requestID,
 			Usage:                       usage,
@@ -962,6 +968,8 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			UpstreamResponseModel:       ObservedUpstreamResponseModel(c),
 			UpstreamResponseServiceTier: tierObserver.ServiceTier(),
 			Stream:                      true,
+			ClientDisconnect:            clientDisconnected || reqCtxErr != nil,
+			UpstreamTerminalEvent:       upstreamTerminalEvent,
 			Duration:                    time.Since(startTime),
 			FirstTokenMs:                firstTokenMs,
 			UpstreamBillingPayload:      append([]byte(nil), billingPayload...),
@@ -1001,6 +1009,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		// 仅按兼容转换器支持的终止事件提取 usage，避免无意扩大事件语义。
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)
 		if isTerminalEvent {
+			upstreamTerminalEvent = strings.TrimSpace(event.Type)
 			billingPayload = append(billingPayload[:0], []byte(payload)...)
 		}
 		if event.Response != nil {

@@ -80,6 +80,26 @@ var (
 	wsIngressLeaseOpTimeout     = 2 * time.Second
 )
 
+// SetWSIngressLeaseTimingForTest overrides WS ingress lease timing parameters
+// for cross-package tests and returns a cleanup function restoring prior values.
+func SetWSIngressLeaseTimingForTest(ttl, renewInterval, opTimeout time.Duration) func() {
+	origTTL, origRenew, origOp := wsIngressLeaseTTL, wsIngressLeaseRenewInterval, wsIngressLeaseOpTimeout
+	if ttl > 0 {
+		wsIngressLeaseTTL = ttl
+	}
+	if renewInterval > 0 {
+		wsIngressLeaseRenewInterval = renewInterval
+	}
+	if opTimeout > 0 {
+		wsIngressLeaseOpTimeout = opTimeout
+	}
+	return func() {
+		wsIngressLeaseTTL = origTTL
+		wsIngressLeaseRenewInterval = origRenew
+		wsIngressLeaseOpTimeout = origOp
+	}
+}
+
 var (
 	requestIDPrefix  = initRequestIDPrefix()
 	requestIDCounter atomic.Uint64
@@ -308,6 +328,23 @@ func (s *ConcurrencyService) AcquireWSIngressLease(ctx context.Context, apiKeyID
 	acquired, err := cache.AcquireWSIngressSlot(acquireCtx, apiKeyID, maxConns, leaseID, ttlSeconds)
 	acquireCancel()
 	if err != nil {
+		// Ambiguous Redis errors (e.g. context.DeadlineExceeded or network reset
+		// after the Lua script executed on Redis) can leave leaseID committed.
+		// Perform a bounded best-effort compensating release with a detached
+		// context using the exact same leaseID while returning the original error.
+		compensateTimeout := opTimeout
+		if compensateTimeout > 2*time.Second {
+			compensateTimeout = 2 * time.Second
+		}
+		compensateCtx, compensateCancel := context.WithTimeout(context.WithoutCancel(ctx), compensateTimeout)
+		if relErr := cache.ReleaseWSIngressSlot(compensateCtx, apiKeyID, leaseID); relErr != nil {
+			logger.LegacyPrintf(
+				"service.concurrency",
+				"Warning: compensating release after ws ingress lease acquire error for api_key=%d (lease=%s) failed: %v",
+				apiKeyID, leaseID, relErr,
+			)
+		}
+		compensateCancel()
 		return nil, nil, false, err
 	}
 	if !acquired {

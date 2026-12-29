@@ -1633,15 +1633,19 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResultWithModel(accoun
 
 // ReportOpenAIAccountScheduleResultForAccountWithModel is the model-aware
 // counterpart of ReportOpenAIAccountScheduleResultForAccount.
-func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResultForAccountWithModel(account *Account, model string, success bool, firstTokenMs *int, observedErr ...error) bool {
+//
+// Single canonicalization boundary (V12-R107): requestedModel MUST be the
+// unmapped routing/requested model; this method maps it once via
+// canonicalOpenAIAccountSchedulingModel and clears ONLY that exact scheduling
+// key (preventing A -> B -> C double-canonicalization).
+func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResultForAccountWithModel(account *Account, requestedModel string, success bool, firstTokenMs *int, observedErr ...error) bool {
 	if account == nil {
 		return false
 	}
 	if success && s != nil {
-		canonicalModel := canonicalOpenAIAccountSchedulingModel(account, model)
-		s.clearOpenAIAccountModelTransientState(account.ID, normalizeOpenAIAccountModelTransientModel(canonicalModel))
-		if normalizedRaw := normalizeOpenAIAccountModelTransientModel(model); normalizedRaw != "" && normalizedRaw != normalizeOpenAIAccountModelTransientModel(canonicalModel) {
-			s.clearOpenAIAccountModelTransientState(account.ID, normalizedRaw)
+		canonicalModel := canonicalOpenAIAccountSchedulingModel(account, requestedModel)
+		if normalized := normalizeOpenAIAccountModelTransientModel(canonicalModel); normalized != "" {
+			s.clearOpenAIAccountModelTransientState(account.ID, normalized)
 		}
 	}
 	return s.ReportOpenAIAccountScheduleResultForAccount(account, success, firstTokenMs, observedErr...)
@@ -1838,9 +1842,23 @@ func (s *OpenAIGatewayService) isOpenAIAccountTransportCompatible(account *Accou
 
 // ShouldSkipOpenAISchedulerFailureReport reports whether an attempt failure is
 // deterministic to the caller's request (such as exceeding the model's context
-// window) and must not penalize OpenAI account scheduler health.
+// window or non-retryable client 4xx rejections) or reflects ingress control
+// cancellation (lease loss / preemption), and therefore must not penalize
+// OpenAI account scheduler health.
 func ShouldSkipOpenAISchedulerFailureReport(err error) bool {
-	return IsOpenAIContextWindowRejection(err)
+	if err == nil {
+		return false
+	}
+	if IsOpenAIContextWindowRejection(err) ||
+		errors.Is(err, ErrOpenAIWSIngressLeaseLost) ||
+		IsOpenAIWSSessionPreemptedError(err) {
+		return true
+	}
+	var imageUpstreamErr *OpenAIImagesUpstreamError
+	if errors.As(err, &imageUpstreamErr) && imageUpstreamErr != nil && !IsOpenAIImagesRetryableUpstreamError(imageUpstreamErr) {
+		return true
+	}
+	return false
 }
 
 func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(accountID int64, success bool, firstTokenMs *int) {

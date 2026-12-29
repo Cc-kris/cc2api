@@ -147,10 +147,10 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, time.Since(attemptStarted).Milliseconds())
 		if err == nil && result != nil {
 			if result.SucceededForScheduling() {
-				h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleReportModel(account, selectionModel, result), true, nil)
+				h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleRoutingModel(selectionModel, result), true, nil)
 			}
-		} else if !service.ShouldSkipOpenAISchedulerFailureReport(err) {
-			h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleReportModel(account, selectionModel, result), false, nil, err)
+		} else if err != nil && !service.ShouldSkipOpenAISchedulerFailureReport(err) {
+			h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleRoutingModel(selectionModel, result), false, nil, err)
 		}
 		if err == nil && result != nil {
 			upstreamEndpoint := result.UpstreamEndpoint

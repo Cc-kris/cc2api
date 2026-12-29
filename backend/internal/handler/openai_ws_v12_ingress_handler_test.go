@@ -408,7 +408,7 @@ func TestV12R38AndR65_ResponsesWSHandlerIngressLeaseCapAndLeaseLoss(t *testing.T
 		require.ErrorAs(t, err, &closeErr)
 		require.Equal(t, coderws.StatusTryAgainLater, closeErr.Code)
 		require.Equal(t, int32(0), userSlotAcquires.Load())
-		require.Equal(t, int32(0), leaseCache.leaseReleaseCnt.Load())
+		require.Equal(t, int32(1), leaseCache.leaseReleaseCnt.Load(), "ambiguous lease acquire error must trigger bounded compensating release")
 	})
 }
 

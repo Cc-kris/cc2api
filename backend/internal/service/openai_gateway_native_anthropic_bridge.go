@@ -490,15 +490,17 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToResponses(
 	}
 	c.Writer.Flush()
 	return &OpenAIForwardResult{
-		RequestID:     resp.Header.Get("x-request-id"),
-		ResponseID:    responseID,
-		Usage:         anthropicUsageToOpenAIUsage(rawUsage),
-		Model:         originalModel,
-		BillingModel:  billingModel,
-		UpstreamModel: upstreamModel,
-		Stream:        true,
-		Duration:      time.Since(startTime),
-		FirstTokenMs:  firstTokenMs,
+		RequestID:             resp.Header.Get("x-request-id"),
+		ResponseID:            responseID,
+		Usage:                 anthropicUsageToOpenAIUsage(rawUsage),
+		Model:                 originalModel,
+		BillingModel:          billingModel,
+		UpstreamModel:         upstreamModel,
+		Stream:                true,
+		ClientDisconnect:      ctx != nil && ctx.Err() != nil,
+		UpstreamTerminalEvent: "message_stop",
+		Duration:              time.Since(startTime),
+		FirstTokenMs:          firstTokenMs,
 	}, nil
 }
 
@@ -802,14 +804,16 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 	_, _ = fmt.Fprint(c.Writer, "data: [DONE]\n\n")
 	c.Writer.Flush()
 	return &OpenAIForwardResult{
-		RequestID:     resp.Header.Get("x-request-id"),
-		ResponseID:    responseID,
-		Usage:         anthropicUsageToOpenAIUsage(rawUsage),
-		Model:         originalModel,
-		BillingModel:  billingModel,
-		UpstreamModel: upstreamModel,
-		Stream:        true,
-		Duration:      time.Since(startTime),
-		FirstTokenMs:  firstTokenMs,
+		RequestID:             resp.Header.Get("x-request-id"),
+		ResponseID:            responseID,
+		Usage:                 anthropicUsageToOpenAIUsage(rawUsage),
+		Model:                 originalModel,
+		BillingModel:          billingModel,
+		UpstreamModel:         upstreamModel,
+		Stream:                true,
+		ClientDisconnect:      ctx != nil && ctx.Err() != nil,
+		UpstreamTerminalEvent: "message_stop",
+		Duration:              time.Since(startTime),
+		FirstTokenMs:          firstTokenMs,
 	}, nil
 }

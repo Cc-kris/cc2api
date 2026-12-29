@@ -415,7 +415,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					return
 				}
 				if failoverErr.ShouldReportAccountScheduleFailure() && !service.ShouldSkipOpenAISchedulerFailureReport(failoverErr) {
-					h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, grokMediaScheduleModel(account, routingModel, nil), false, nil, failoverErr)
+					h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleRoutingModel(routingModel, nil), false, nil, failoverErr)
 				}
 				if c.Writer.Size() != writerSizeBeforeForward {
 					h.finishGrokMediaFailover(c, failoverErr, true)
@@ -479,8 +479,8 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			return
 		}
 
-		if result == nil || result.SucceededForScheduling() {
-			h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, grokMediaScheduleModel(account, routingModel, result), true, nil)
+		if result != nil && result.SucceededForScheduling() {
+			h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleRoutingModel(routingModel, result), true, nil)
 		}
 		if endpoint.IsVideoCreationRequest() {
 			if err := h.gatewayService.BindGrokMediaVideoTask(

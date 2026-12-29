@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -174,7 +173,9 @@ func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client,
 	}
 	parsedProxyURL, err := url.Parse(normalizedProxy)
 	if err != nil {
-		return nil, fmt.Errorf("invalid proxy url: %w", err)
+		// Never wrap url.Parse error verbatim: *url.Error embeds the raw proxy
+		// URL including userinfo credentials and query parameters (V12-R43).
+		return nil, errors.New("invalid proxy url")
 	}
 	now := time.Now().UnixNano()
 

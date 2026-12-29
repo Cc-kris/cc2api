@@ -420,18 +420,53 @@ type OpenAIForwardResult struct {
 	wsReplayInputExists bool
 }
 
-// SucceededForScheduling reports whether the forward attempt completed without
-// an upstream terminal failure event so model-scoped transient failure streaks
-// are only cleared on genuine success.
+// SucceededForScheduling reports whether the forward attempt reached a genuine
+// validated completion so model-scoped transient failure streaks are only
+// cleared on true success (V12-R107).
+//
+// - nil result or ClientDisconnect always returns false.
+// - Streamed attempts (Stream || OpenAIWSMode) use positive completion semantics:
+//   only validated completion terminals (response.completed, response.done,
+//   [DONE], valid non-error Chat finish_reason, Anthropic message_stop, or
+//   image *.completed) return true; empty/unknown/failed/incomplete/cancelled
+//   terminals return false.
+// - Non-streaming genuine HTTP 2xx completions (with !ClientDisconnect) return
+//   true unless an explicit non-success terminal event was recorded.
 func (r *OpenAIForwardResult) SucceededForScheduling() bool {
 	if r == nil || r.ClientDisconnect {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(r.UpstreamTerminalEvent)) {
-	case "response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error":
-		return false
-	default:
+	terminal := strings.ToLower(strings.TrimSpace(r.UpstreamTerminalEvent))
+	if r.Stream || r.OpenAIWSMode {
+		return isOpenAISchedulerSuccessTerminalEvent(terminal)
+	}
+	if terminal == "" {
 		return true
+	}
+	return isOpenAISchedulerSuccessTerminalEvent(terminal)
+}
+
+func isOpenAISchedulerSuccessTerminalEvent(terminal string) bool {
+	switch terminal {
+	case "response.completed",
+		"response.done",
+		"[done]",
+		"message_stop",
+		"image_generation.completed",
+		"image_edit.completed",
+		"stop",
+		"length",
+		"tool_calls",
+		"function_call",
+		"content_filter",
+		"finish_reason:stop",
+		"finish_reason:length",
+		"finish_reason:tool_calls",
+		"finish_reason:function_call",
+		"finish_reason:content_filter":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -4430,6 +4465,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		responseID := ""
 		imageCount := 0
 		var imageOutputSizes []string
+		clientDisconnect := false
+		upstreamTerminalEvent := ""
 		if reqStream {
 			defer func() { _ = resp.Body.Close() }()
 			streamResult, err := s.handleStreamingResponse(ctx, resp, c, account, startTime, originalModel, upstreamModel)
@@ -4448,6 +4485,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			imageCount = streamResult.imageCount
 			imageOutputSizes = streamResult.imageOutputSizes
 			upstreamBillingPayload = append([]byte(nil), streamResult.billingPayload...)
+			clientDisconnect = streamResult.clientDisconnect
+			upstreamTerminalEvent = streamResult.upstreamTerminalEvent
 		} else {
 			nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
 			_ = resp.Body.Close()
@@ -4490,6 +4529,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			ReasoningEffort:        reasoningEffort,
 			Stream:                 reqStream,
 			OpenAIWSMode:           false,
+			ClientDisconnect:       clientDisconnect,
+			UpstreamTerminalEvent:  upstreamTerminalEvent,
 			Duration:               time.Since(startTime),
 			FirstTokenMs:           firstTokenMs,
 			UpstreamBillingPayload: upstreamBillingPayload,
@@ -4950,6 +4991,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		responseID := ""
 		imageCount := 0
 		var imageOutputSizes []string
+		clientDisconnect := false
+		upstreamTerminalEvent := ""
 		if clientRequestedStream && reqStream {
 			defer func() { _ = resp.Body.Close() }()
 			result, err := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
@@ -4962,6 +5005,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			imageOutputSizes = result.imageOutputSizes
 			responseID = result.responseID
 			upstreamBillingPayload = append([]byte(nil), result.billingPayload...)
+			clientDisconnect = result.clientDisconnect
+			upstreamTerminalEvent = result.upstreamTerminalEvent
 		} else {
 			result, err := s.handleNonStreamingResponsePassthrough(ctx, resp, c, reqModel, upstreamPassthroughModel, account)
 			_ = resp.Body.Close()
@@ -5002,6 +5047,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			ReasoningEffort:        reasoningEffort,
 			Stream:                 clientRequestedStream && reqStream,
 			OpenAIWSMode:           false,
+			ClientDisconnect:       clientDisconnect,
+			UpstreamTerminalEvent:  upstreamTerminalEvent,
 			Duration:               time.Since(startTime),
 			FirstTokenMs:           firstTokenMs,
 			UpstreamBillingPayload: upstreamBillingPayload,
@@ -5432,12 +5479,14 @@ func collectOpenAIPassthroughTimeoutHeaders(h http.Header) []string {
 }
 
 type openaiStreamingResultPassthrough struct {
-	usage            *OpenAIUsage
-	responseID       string
-	firstTokenMs     *int
-	imageCount       int
-	imageOutputSizes []string
-	billingPayload   []byte
+	usage                 *OpenAIUsage
+	responseID            string
+	firstTokenMs          *int
+	imageCount            int
+	imageOutputSizes      []string
+	billingPayload        []byte
+	clientDisconnect      bool
+	upstreamTerminalEvent string
 }
 
 type openaiNonStreamingResultPassthrough struct {
@@ -6016,13 +6065,19 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	streamImageOutputs := make([]json.RawMessage, 0, 1)
 	streamSeenImages := make(map[string]struct{})
 	resultWithUsage := func() *openaiStreamingResultPassthrough {
+		resolvedTerminal := strings.TrimSpace(terminalEventType)
+		if resolvedTerminal == "" && sawDone && !sawFailedEvent {
+			resolvedTerminal = "[DONE]"
+		}
 		return &openaiStreamingResultPassthrough{
-			usage:            usage,
-			responseID:       responseID,
-			firstTokenMs:     firstTokenMs,
-			imageCount:       imageCounter.Count(),
-			imageOutputSizes: imageCounter.Sizes(),
-			billingPayload:   append([]byte(nil), billingPayload...),
+			usage:                 usage,
+			responseID:            responseID,
+			firstTokenMs:          firstTokenMs,
+			imageCount:            imageCounter.Count(),
+			imageOutputSizes:      imageCounter.Sizes(),
+			billingPayload:        append([]byte(nil), billingPayload...),
+			clientDisconnect:      clientDisconnected || (ctx != nil && ctx.Err() != nil),
+			upstreamTerminalEvent: resolvedTerminal,
 		}
 	}
 
@@ -7279,12 +7334,14 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 
 // openaiStreamingResult streaming response result
 type openaiStreamingResult struct {
-	usage            *OpenAIUsage
-	responseID       string
-	firstTokenMs     *int
-	imageCount       int
-	imageOutputSizes []string
-	billingPayload   []byte
+	usage                 *OpenAIUsage
+	responseID            string
+	firstTokenMs          *int
+	imageCount            int
+	imageOutputSizes      []string
+	billingPayload        []byte
+	clientDisconnect      bool
+	upstreamTerminalEvent string
 }
 
 type openaiNonStreamingResult struct {
@@ -7512,12 +7569,14 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	streamSeenImages := make(map[string]struct{})
 	resultWithUsage := func() *openaiStreamingResult {
 		return &openaiStreamingResult{
-			usage:            usage,
-			firstTokenMs:     firstTokenMs,
-			responseID:       responseID,
-			imageCount:       imageCounter.Count(),
-			imageOutputSizes: imageCounter.Sizes(),
-			billingPayload:   append([]byte(nil), billingPayload...),
+			usage:                 usage,
+			firstTokenMs:          firstTokenMs,
+			responseID:            responseID,
+			imageCount:            imageCounter.Count(),
+			imageOutputSizes:      imageCounter.Sizes(),
+			billingPayload:        append([]byte(nil), billingPayload...),
+			clientDisconnect:      clientDisconnected || (ctx != nil && ctx.Err() != nil),
+			upstreamTerminalEvent: strings.TrimSpace(terminalEventType),
 		}
 	}
 	finalizeStream := func() (*openaiStreamingResult, error) {

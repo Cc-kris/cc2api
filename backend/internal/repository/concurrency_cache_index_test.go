@@ -53,7 +53,7 @@ func newConcurrencyIndexTestCache(t *testing.T, slotTTLMinutes int, waitQueueTTL
 
 func TestConcurrencyCache_AllTimeLuaScriptsReplicateCommands(t *testing.T) {
 	expectedCounts := map[string]int{
-		"concurrency_cache.go":    10,
+		"concurrency_cache.go":    12,
 		"session_limit_cache.go":  4,
 		"user_msg_queue_cache.go": 2,
 	}

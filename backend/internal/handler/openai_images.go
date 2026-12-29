@@ -332,13 +332,12 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			} else {
 				var imageUpstreamErr *service.OpenAIImagesUpstreamError
 				if errors.As(err, &imageUpstreamErr) {
-					// A server-side failure that surfaced after the response was
-					// already flushed cannot be retried; it is still an account
-					// scheduling failure. Client errors keep their successful
-					// schedule result so the account is not penalized.
+					// Separate 3 outcomes cleanly (V12-R107 / W3-B1):
+					// - retryable server error after flush -> attributable upstream failure
+					// - deterministic client 4xx rejection -> neutral (report neither success nor failure)
 					retryableServerError := service.IsOpenAIImagesRetryableUpstreamError(imageUpstreamErr)
-					if !retryableServerError || !service.ShouldSkipOpenAISchedulerFailureReport(err) {
-						h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, scheduleModel, nil), !retryableServerError, nil)
+					if retryableServerError && !service.ShouldSkipOpenAISchedulerFailureReport(err) {
+						h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, scheduleModel, nil), false, nil)
 					}
 					logEvent := "openai.images.upstream_user_error"
 					if retryableServerError {
@@ -446,11 +445,13 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			if account.Type == service.AccountTypeOAuth {
 				h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(c.Request.Context(), account.ID, result.ResponseHeaders)
 			}
-			if result.SucceededForScheduling() {
-				h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleReportModel(account, scheduleModel, result), true, result.FirstTokenMs)
+			// Only genuine completions (err == nil && SucceededForScheduling)
+			// report scheduler success; billable partial failures (err != nil
+			// with ImageCount > 0) and nil results stay neutral while billing
+			// runs independently below.
+			if err == nil && result.SucceededForScheduling() {
+				h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleRoutingModel(scheduleModel, result), true, result.FirstTokenMs)
 			}
-		} else {
-			h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleReportModel(account, scheduleModel, nil), true, nil)
 		}
 
 		userAgent := c.GetHeader("User-Agent")

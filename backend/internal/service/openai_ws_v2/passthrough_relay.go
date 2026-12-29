@@ -1404,6 +1404,15 @@ func isDisconnectError(err error) bool {
 			return false
 		}
 	}
+	var closeErrPtr *coderws.CloseError
+	if errors.As(err, &closeErrPtr) && closeErrPtr != nil {
+		switch closeErrPtr.Code {
+		case coderws.StatusNormalClosure, coderws.StatusGoingAway, coderws.StatusNoStatusRcvd, coderws.StatusAbnormalClosure:
+			return true
+		default:
+			return false
+		}
+	}
 	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
 		return true

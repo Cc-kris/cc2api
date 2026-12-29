@@ -3,13 +3,19 @@ package handler
 import (
 	"net"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"go.uber.org/zap"
 )
 
-const redactedProxyNameValue = "[REDACTED]"
+const (
+	redactedProxyNameValue       = "[REDACTED]"
+	maxSanitizedProxyLogFieldLen = 256
+)
+
+var proxyLogEmbeddedURLPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?|socks[45]h?)://[^\s,"'<>\]\)]+`)
 
 // appendSanitizedProxyLogFields appends credential-free proxy location fields
 // to structured failover/error logs. It extracts and validates only a clean
@@ -115,4 +121,67 @@ func sanitizeProxyNameForLog(raw string) (string, bool) {
 		return "", false
 	}
 	return name, true
+}
+
+// sanitizeProxyErrorForLog strips credentials, userinfo, query secrets,
+// embedded proxy/upstream URLs, and configured proxy auth values from an error
+// before logging it on proxy-sensitive paths (V12-R43).
+func sanitizeProxyErrorForLog(err error, account *service.Account) string {
+	if err == nil {
+		return ""
+	}
+	return sanitizeProxySensitiveTextForLog(err.Error(), account, maxSanitizedProxyLogFieldLen)
+}
+
+// sanitizeWSCloseReasonForLog redacts peer-supplied WS close reasons before
+// structured logging or Ops persistence (V12-R43).
+func sanitizeWSCloseReasonForLog(reason string, account *service.Account) string {
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" || trimmed == "-" {
+		return "-"
+	}
+	sanitized := sanitizeProxySensitiveTextForLog(trimmed, account, maxSanitizedProxyLogFieldLen)
+	if sanitized == "" {
+		return "-"
+	}
+	return sanitized
+}
+
+func sanitizeProxySensitiveTextForLog(raw string, account *service.Account, maxLen int) string {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return ""
+	}
+	if account != nil && account.Proxy != nil {
+		if proxyURL := strings.TrimSpace(account.Proxy.URL()); proxyURL != "" {
+			cleaned = strings.ReplaceAll(cleaned, proxyURL, "[REDACTED_URL]")
+		}
+		if pw := strings.TrimSpace(account.Proxy.Password); pw != "" {
+			cleaned = strings.ReplaceAll(cleaned, pw, "[REDACTED]")
+		}
+		if user := strings.TrimSpace(account.Proxy.Username); user != "" && strings.Contains(cleaned, user+"@") {
+			cleaned = strings.ReplaceAll(cleaned, user+"@", "[REDACTED]@")
+		}
+		if rawHost := strings.TrimSpace(account.Proxy.Host); rawHost != "" {
+			if _, ok := sanitizeProxyHostForLog(rawHost); !ok {
+				cleaned = strings.ReplaceAll(cleaned, rawHost, "[REDACTED]")
+			}
+		}
+	}
+	cleaned = service.SanitizeOpsErrorText(cleaned)
+	cleaned = proxyLogEmbeddedURLPattern.ReplaceAllString(cleaned, "[REDACTED_URL]")
+	cleaned = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, cleaned)
+	cleaned = strings.TrimSpace(cleaned)
+	if maxLen > 0 && len(cleaned) > maxLen {
+		cleaned = cleaned[:maxLen]
+	}
+	return cleaned
 }

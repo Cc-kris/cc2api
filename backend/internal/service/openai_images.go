@@ -914,20 +914,22 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		imageOutputSizes := streamSizes
 		firstTokenMs = ttft
 		return &OpenAIForwardResult{
-			RequestID:        resp.Header.Get("x-request-id"),
-			UpstreamHeaders:  resp.Header,
-			Usage:            usage,
-			Model:            requestModel,
-			UpstreamModel:    upstreamModel,
-			Stream:           parsed.Stream,
-			ResponseHeaders:  resp.Header.Clone(),
-			Duration:         time.Since(startTime),
-			FirstTokenMs:     firstTokenMs,
-			ImageEndpoint:    true,
-			ImageCount:       imageCount,
-			ImageSize:        parsed.SizeTier,
-			ImageInputSize:   parsed.Size,
-			ImageOutputSizes: imageOutputSizes,
+			RequestID:             resp.Header.Get("x-request-id"),
+			UpstreamHeaders:       resp.Header,
+			Usage:                 usage,
+			Model:                 requestModel,
+			UpstreamModel:         upstreamModel,
+			Stream:                parsed.Stream,
+			ClientDisconnect:      openAIImagesStreamClientDisconnected(c),
+			UpstreamTerminalEvent: openAIImagesStreamTerminalEvent(c),
+			ResponseHeaders:       resp.Header.Clone(),
+			Duration:              time.Since(startTime),
+			FirstTokenMs:          firstTokenMs,
+			ImageEndpoint:         true,
+			ImageCount:            imageCount,
+			ImageSize:             parsed.SizeTier,
+			ImageInputSize:        parsed.Size,
+			ImageOutputSizes:      imageOutputSizes,
 		}, nil
 	} else {
 		nonStreamUsage, nonStreamCount, nonStreamSizes, err := s.handleOpenAIImagesNonStreamingResponse(upstreamCtx, resp, c, account, parsed)
@@ -1212,6 +1214,14 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 	imageCounter := newOpenAIImageOutputCounter()
 	var firstTokenMs *int
 	clientDisconnected := false
+	upstreamTerminalEvent := ""
+	defer func() {
+		if c != nil {
+			reqCanceled := c.Request != nil && c.Request.Context().Err() != nil
+			c.Set(openAIImagesStreamClientDisconnectedKey, clientDisconnected || reqCanceled)
+			c.Set(openAIImagesStreamTerminalEventKey, upstreamTerminalEvent)
+		}
+	}()
 	lastDownstreamWriteAt := time.Now()
 	var fallbackBody bytes.Buffer
 	fallbackBytes := int64(0)
@@ -1271,7 +1281,16 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 		}
 		mergeOpenAIUsage(&usage, dataBytes)
 		imageCounter.AddSSEData(dataBytes)
-		if direct == nil || string(dataBytes) == "[DONE]" {
+		if string(dataBytes) == "[DONE]" {
+			if upstreamTerminalEvent == "" {
+				upstreamTerminalEvent = "[DONE]"
+			}
+			return
+		}
+		if rawType := strings.TrimSpace(gjson.GetBytes(dataBytes, "type").String()); strings.HasSuffix(rawType, ".completed") {
+			upstreamTerminalEvent = rawType
+		}
+		if direct == nil {
 			return
 		}
 		if directUsage, ok := codexDirectImagesUsage(dataBytes); ok {
@@ -1298,6 +1317,9 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 		if strings.HasPrefix(eventType, "image_generation.") && direct.IsEdits() {
 			eventType = strings.Replace(eventType, "image_generation.", "image_edit.", 1)
 			dataBytes, _ = sjson.SetBytes(dataBytes, "type", eventType)
+		}
+		if strings.HasSuffix(eventType, ".completed") {
+			upstreamTerminalEvent = eventType
 		}
 		if direct.ResponseFormat == "url" {
 			b64 := gjson.GetBytes(dataBytes, "b64_json").String()
@@ -1388,6 +1410,9 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 		}
 		mergeOpenAIUsage(&usage, body)
 		imageCounter.AddJSONResponse(body)
+		if imageCounter.Count() > 0 && upstreamTerminalEvent == "" {
+			upstreamTerminalEvent = "image_generation.completed"
+		}
 	}
 
 	streamInterval := s.openAIImageStreamDataInterval()

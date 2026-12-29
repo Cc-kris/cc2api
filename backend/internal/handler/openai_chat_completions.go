@@ -326,7 +326,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						return
 					}
 					if failoverErr.ShouldReportAccountScheduleFailure() && !service.ShouldSkipOpenAISchedulerFailureReport(failoverErr) {
-						h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleReportModel(account, forwardModel, nil), false, nil, failoverErr)
+						h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleRoutingModel(forwardModel, nil), false, nil, failoverErr)
 					}
 					if grokCredentialStopsFailover(failoverErr) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
@@ -372,6 +372,10 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					reqLog.Warn("openai_chat_completions.upstream_failover_switching", failoverSwitchFields...)
 					continue
 				}
+				if isGatewayClientCanceled(c, err) {
+					markGatewayClientCanceledStatus(c)
+					return
+				}
 				if !service.ShouldSkipOpenAISchedulerFailureReport(err) {
 					h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, forwardModel, result), false, nil)
 				}
@@ -398,12 +402,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				return
 			}
 		}
-		if result != nil {
-			if result.SucceededForScheduling() {
-				h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleReportModel(account, forwardModel, result), true, result.FirstTokenMs)
-			}
-		} else {
-			h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleReportModel(account, forwardModel, nil), true, nil)
+		if err == nil && result != nil && result.SucceededForScheduling() {
+			h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleRoutingModel(forwardModel, result), true, result.FirstTokenMs)
 		}
 		userAgent := c.GetHeader("User-Agent")
 		clientIP := middleware2.SecurityClientIP(c)

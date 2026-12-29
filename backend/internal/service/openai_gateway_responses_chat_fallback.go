@@ -477,6 +477,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 
+	finishReason := ""
 	for scanner.Scan() {
 		line := scanner.Text()
 		payload, ok := extractOpenAISSEDataLine(line)
@@ -506,17 +507,23 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 			return &OpenAIForwardResult{
-				RequestID:       requestID,
-				Usage:           usage,
-				Model:           originalModel,
-				BillingModel:    billingModel,
-				UpstreamModel:   upstreamModel,
-				ReasoningEffort: reasoningEffort,
-				ServiceTier:     serviceTier,
-				Stream:          true,
-				Duration:        time.Since(startTime),
-				FirstTokenMs:    firstTokenMs,
+				RequestID:        requestID,
+				Usage:            usage,
+				Model:            originalModel,
+				BillingModel:     billingModel,
+				UpstreamModel:    upstreamModel,
+				ReasoningEffort:  reasoningEffort,
+				ServiceTier:      serviceTier,
+				Stream:           true,
+				ClientDisconnect: clientDisconnected,
+				Duration:         time.Since(startTime),
+				FirstTokenMs:     firstTokenMs,
 			}, fmt.Errorf("parse chat completions stream event: %w", err)
+		}
+		for _, choice := range chunk.Choices {
+			if choice.FinishReason != nil && strings.TrimSpace(*choice.FinishReason) != "" {
+				finishReason = strings.TrimSpace(*choice.FinishReason)
+			}
 		}
 		if firstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) && chatChunkStartsResponsesOutput(&chunk) {
 			ms := int(time.Since(startTime).Milliseconds())
@@ -570,17 +577,29 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		)
 	}
 
+	terminalEvent := ""
+	if sawDone {
+		terminalEvent = "[DONE]"
+	} else if finishReason != "" {
+		terminalEvent = finishReason
+	}
+	var reqCtxErr error
+	if c != nil && c.Request != nil {
+		reqCtxErr = c.Request.Context().Err()
+	}
 	return &OpenAIForwardResult{
-		RequestID:       requestID,
-		Usage:           usage,
-		Model:           originalModel,
-		BillingModel:    billingModel,
-		UpstreamModel:   upstreamModel,
-		ReasoningEffort: reasoningEffort,
-		ServiceTier:     serviceTier,
-		Stream:          true,
-		Duration:        time.Since(startTime),
-		FirstTokenMs:    firstTokenMs,
+		RequestID:             requestID,
+		Usage:                 usage,
+		Model:                 originalModel,
+		BillingModel:          billingModel,
+		UpstreamModel:         upstreamModel,
+		ReasoningEffort:       reasoningEffort,
+		ServiceTier:           serviceTier,
+		Stream:                true,
+		ClientDisconnect:      clientDisconnected || reqCtxErr != nil,
+		UpstreamTerminalEvent: terminalEvent,
+		Duration:              time.Since(startTime),
+		FirstTokenMs:          firstTokenMs,
 	}, nil
 }
 

@@ -242,8 +242,8 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 			return
 		}
 
-		if result == nil || result.SucceededForScheduling() {
-			h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleReportModel(account, routingModel, result), true, nil)
+		if result != nil && result.SucceededForScheduling() {
+			h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleRoutingModel(routingModel, result), true, nil)
 		}
 		userAgent := c.GetHeader("User-Agent")
 		clientIP := middleware2.SecurityClientIP(c)

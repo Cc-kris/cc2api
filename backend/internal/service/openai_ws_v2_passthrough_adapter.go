@@ -826,10 +826,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			"relay_dial_failed account_id=%d status_code=%d err=%s",
 			account.ID,
 			statusCode,
-			truncateOpenAIWSLogValue(err.Error(), openAIWSLogValueMaxLen),
+			truncateOpenAIWSLogValue(SanitizeOpsErrorText(err.Error()), openAIWSLogValueMaxLen),
 		)
 		if errors.As(err, &dialErr) && dialErr != nil && account.Platform == PlatformOpenAI && IsOpenAITeamWorkspaceDeactivated(dialErr.StatusCode, dialErr.ResponseBody) {
-			s.handleOpenAIAccountUpstreamError(ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody)
+			s.handleOpenAIAccountUpstreamError(ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, canonicalOpenAIAccountSchedulingModel(account, requestModel))
 			return &UpstreamFailoverError{StatusCode: dialErr.StatusCode, ResponseHeaders: cloneHeader(dialErr.ResponseHeaders), ResponseBody: append([]byte(nil), dialErr.ResponseBody...)}
 		}
 		return s.mapOpenAIWSPassthroughDialError(err, statusCode, handshakeHeaders)
@@ -1278,9 +1278,19 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		}
 		status := coderws.StatusGoingAway
 		reason := "websocket request canceled"
-		if errors.Is(cause, ErrOpenAIWSIngressLeaseLost) {
+		leaseLost := errors.Is(cause, ErrOpenAIWSIngressLeaseLost)
+		terminalWritten := false
+		if leaseLost {
 			status = coderws.StatusTryAgainLater
 			reason = "websocket ingress capacity lease lost; please reconnect"
+			if hooks != nil && hooks.ClientLifecycleContext != nil && hasUnfinalizedTurn() {
+				failed := buildOpenAIResponseFailedData(relayResult.RequestID, firstNonEmpty(relayResult.RequestModel, requestModel), time.Now().Unix(), nil, reason)
+				writeCtx, cancelWrite := newOpenAIWSDownstreamWriteContext(ctx, hooks, s.openAIWSWriteTimeout())
+				if clientConn.Write(writeCtx, coderws.MessageText, failed) == nil {
+					terminalWritten = true
+				}
+				cancelWrite()
+			}
 		}
 		closedClientConn.Store(true)
 		_ = clientConn.Close(status, reason)
@@ -1288,7 +1298,17 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		if ownsClientReader {
 			clientReader.Wait()
 		}
-		closeErr := NewOpenAIWSClientCloseError(status, reason, cause)
+		var closeErr error
+		if leaseLost {
+			closeErr = newOpenAIWSIngressLeaseLostCloseError(cause, terminalWritten || !hasUnfinalizedTurn(), true)
+		} else {
+			closeErr = &OpenAIWSClientCloseError{
+				statusCode:   status,
+				reason:       reason,
+				err:          cause,
+				clientClosed: true,
+			}
+		}
 		if hasUnfinalizedTurn() && hooks != nil && hooks.AfterTurn != nil {
 			nextTurn := int(finalizedTurns.Load()) + 1
 			if hooks.TurnStarted != nil {
@@ -1310,6 +1330,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			CacheReadInputTokens:     relayResult.Usage.CacheReadInputTokens,
 		},
 		Model:                       relayResult.RequestModel,
+		UpstreamTerminalEvent:       normalizeOpenAIWSTerminalEvent(relayResult.TerminalEventType),
 		UpstreamResponseServiceTier: normalizeObservedOpenAIServiceTier(relayResult.ResponseServiceTier),
 		ServiceTier:                 usageMeta.serviceTier.Load(),
 		ReasoningEffort:             usageMeta.reasoningEffort.Load(),

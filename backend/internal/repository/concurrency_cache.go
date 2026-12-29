@@ -34,7 +34,7 @@ const (
 	liveUserSlotKeyPrefix        = "concurrency:live:user:"
 	liveAPIKeySlotKeyPrefix      = "concurrency:live:api_key:"
 	liveLeaseTTLSeconds          = 60
-	wsIngressAPIKeySlotKeyPrefix = "concurrency:ws_ingress:apikey:"
+	wsIngressAPIKeySlotKeyPrefix = "concurrency:{ws_ingress}:apikey:"
 	wsIngressLeaseTTLSeconds     = 60
 	// 等待队列计数器格式: concurrency:wait:{userID}
 	waitQueueKeyPrefix = "concurrency:wait:"
@@ -48,7 +48,7 @@ const (
 	// member 是账号/用户/API Key ID，score 是“预计仍需关注到”的 Redis Unix 秒时间戳。
 	accountActiveIndexKey   = "concurrency:account:active_index"          // ZSET member=accountID, score=expireAtUnixSeconds
 	userActiveIndexKey      = "concurrency:user:active_index"             // ZSET member=userID, score=expireAtUnixSeconds
-	wsIngressActiveIndexKey = "concurrency:ws_ingress:apikey:active_index" // ZSET member=apiKeyID, score=expireAtUnixSeconds
+	wsIngressActiveIndexKey = "concurrency:{ws_ingress}:apikey:active_index" // ZSET member=apiKeyID, score=expireAtUnixSeconds
 
 	// 后台清理只按批处理索引候选，避免单次任务占用 Redis 太久。
 	activeIndexCleanupBatchSize  = 1000
@@ -179,53 +179,151 @@ var (
 		return 1
 	`)
 
-	// acquireWSIngressSlotScript enforces the per-API-key concurrent WS ingress
-	// connection cap and tracks lease liveness with Redis server TIME.
-	// KEYS[1] = concurrency:ws_ingress:apikey:{apiKeyID}
-	// ARGV[1] = maxConns, ARGV[2] = ttlSeconds, ARGV[3] = leaseID
+	// acquireWSIngressSlotScript atomically enforces the per-API-key concurrent
+	// WS ingress connection cap, updates the slot ZSET, and maintains the
+	// active index ZSET in a single Lua execution using Redis server TIME.
+	// KEYS[1] = concurrency:{ws_ingress}:apikey:{apiKeyID}
+	// KEYS[2] = concurrency:{ws_ingress}:apikey:active_index
+	// ARGV[1] = maxConns, ARGV[2] = ttlSeconds, ARGV[3] = leaseID, ARGV[4] = indexMember
 	// Returns {acquired (1|0), nowUnixSeconds}.
 	acquireWSIngressSlotScript = redis.NewScript(`
 		redis.replicate_commands()
-		local key = KEYS[1]
+		local slotKey = KEYS[1]
+		local indexKey = KEYS[2]
 		local maxConns = tonumber(ARGV[1])
 		local ttl = tonumber(ARGV[2])
 		local leaseID = ARGV[3]
+		local indexMember = ARGV[4]
 		local now = tonumber(redis.call('TIME')[1])
 		local expireBefore = now - ttl
-		redis.call('ZREMRANGEBYSCORE', key, '-inf', expireBefore)
-		if redis.call('ZSCORE', key, leaseID) ~= false then
-			redis.call('ZADD', key, now, leaseID)
-			redis.call('EXPIRE', key, ttl)
-			return {1, now}
+		redis.call('ZREMRANGEBYSCORE', slotKey, '-inf', expireBefore)
+		local acquired = 0
+		if redis.call('ZSCORE', slotKey, leaseID) ~= false then
+			redis.call('ZADD', slotKey, now, leaseID)
+			redis.call('EXPIRE', slotKey, ttl)
+			acquired = 1
+		else
+			local count = redis.call('ZCARD', slotKey)
+			if count < maxConns then
+				redis.call('ZADD', slotKey, now, leaseID)
+				redis.call('EXPIRE', slotKey, ttl)
+				acquired = 1
+			end
 		end
-		local count = redis.call('ZCARD', key)
-		if count < maxConns then
-			redis.call('ZADD', key, now, leaseID)
-			redis.call('EXPIRE', key, ttl)
-			return {1, now}
+		local remaining = redis.call('ZCARD', slotKey)
+		if remaining == 0 then
+			redis.call('DEL', slotKey)
+			redis.call('ZREM', indexKey, indexMember)
+		else
+			local newest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
+			local newestScore = now
+			if #newest >= 2 then
+				newestScore = tonumber(newest[2])
+			end
+			redis.call('ZADD', indexKey, newestScore + ttl, indexMember)
 		end
-		return {0, now}
+		return {acquired, now}
 	`)
 
-	// refreshWSIngressSlotScript renews an existing WS ingress lease only if it
-	// has not expired or been evicted.
-	// KEYS[1] = concurrency:ws_ingress:apikey:{apiKeyID}
-	// ARGV[1] = ttlSeconds, ARGV[2] = leaseID
+	// refreshWSIngressSlotScript atomically renews an existing unexpired WS
+	// ingress lease and updates (or cleans up) the active index ZSET.
+	// KEYS[1] = concurrency:{ws_ingress}:apikey:{apiKeyID}
+	// KEYS[2] = concurrency:{ws_ingress}:apikey:active_index
+	// ARGV[1] = ttlSeconds, ARGV[2] = leaseID, ARGV[3] = indexMember
 	// Returns {refreshed (1|0), nowUnixSeconds}.
 	refreshWSIngressSlotScript = redis.NewScript(`
 		redis.replicate_commands()
-		local key = KEYS[1]
+		local slotKey = KEYS[1]
+		local indexKey = KEYS[2]
 		local ttl = tonumber(ARGV[1])
 		local leaseID = ARGV[2]
+		local indexMember = ARGV[3]
 		local now = tonumber(redis.call('TIME')[1])
 		local expireBefore = now - ttl
-		redis.call('ZREMRANGEBYSCORE', key, '-inf', expireBefore)
-		if redis.call('ZSCORE', key, leaseID) == false then
-			return {0, now}
+		redis.call('ZREMRANGEBYSCORE', slotKey, '-inf', expireBefore)
+		local refreshed = 0
+		if redis.call('ZSCORE', slotKey, leaseID) ~= false then
+			redis.call('ZADD', slotKey, now, leaseID)
+			redis.call('EXPIRE', slotKey, ttl)
+			refreshed = 1
 		end
-		redis.call('ZADD', key, now, leaseID)
-		redis.call('EXPIRE', key, ttl)
-		return {1, now}
+		local remaining = redis.call('ZCARD', slotKey)
+		if remaining == 0 then
+			redis.call('DEL', slotKey)
+			redis.call('ZREM', indexKey, indexMember)
+		else
+			local newest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
+			local newestScore = now
+			if #newest >= 2 then
+				newestScore = tonumber(newest[2])
+			end
+			redis.call('ZADD', indexKey, newestScore + ttl, indexMember)
+		end
+		return {refreshed, now}
+	`)
+
+	// releaseWSIngressSlotScript atomically removes a lease, prunes expired
+	// members, and either deletes an empty slot key + active-index member or
+	// preserves the active-index entry for remaining live leases.
+	// KEYS[1] = concurrency:{ws_ingress}:apikey:{apiKeyID}
+	// KEYS[2] = concurrency:{ws_ingress}:apikey:active_index
+	// ARGV[1] = ttlSeconds, ARGV[2] = leaseID, ARGV[3] = indexMember
+	// Returns remaining live lease count.
+	releaseWSIngressSlotScript = redis.NewScript(`
+		redis.replicate_commands()
+		local slotKey = KEYS[1]
+		local indexKey = KEYS[2]
+		local ttl = tonumber(ARGV[1])
+		local leaseID = ARGV[2]
+		local indexMember = ARGV[3]
+		local now = tonumber(redis.call('TIME')[1])
+		local expireBefore = now - ttl
+		redis.call('ZREM', slotKey, leaseID)
+		redis.call('ZREMRANGEBYSCORE', slotKey, '-inf', expireBefore)
+		local remaining = redis.call('ZCARD', slotKey)
+		if remaining == 0 then
+			redis.call('DEL', slotKey)
+			redis.call('ZREM', indexKey, indexMember)
+		else
+			local newest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
+			local newestScore = now
+			if #newest >= 2 then
+				newestScore = tonumber(newest[2])
+			end
+			redis.call('ZADD', indexKey, newestScore + ttl, indexMember)
+		end
+		return remaining
+	`)
+
+	// reconcileWSIngressSlotScript atomically prunes expired leases and
+	// conditionally deletes the empty slot key + active-index member so a
+	// concurrent Acquire can never lose its index entry.
+	// KEYS[1] = concurrency:{ws_ingress}:apikey:{apiKeyID}
+	// KEYS[2] = concurrency:{ws_ingress}:apikey:active_index
+	// ARGV[1] = ttlSeconds, ARGV[2] = indexMember
+	// Returns remaining live lease count.
+	reconcileWSIngressSlotScript = redis.NewScript(`
+		redis.replicate_commands()
+		local slotKey = KEYS[1]
+		local indexKey = KEYS[2]
+		local ttl = tonumber(ARGV[1])
+		local indexMember = ARGV[2]
+		local now = tonumber(redis.call('TIME')[1])
+		local expireBefore = now - ttl
+		redis.call('ZREMRANGEBYSCORE', slotKey, '-inf', expireBefore)
+		local remaining = redis.call('ZCARD', slotKey)
+		if remaining == 0 then
+			redis.call('DEL', slotKey)
+			redis.call('ZREM', indexKey, indexMember)
+			return 0
+		end
+		local newest = redis.call('ZREVRANGE', slotKey, 0, 0, 'WITHSCORES')
+		local newestScore = now
+		if #newest >= 2 then
+			newestScore = tonumber(newest[2])
+		end
+		redis.call('ZADD', indexKey, newestScore + ttl, indexMember)
+		return remaining
 	`)
 
 	// trackSlotScript 记录 stats-only 槽位，不做并发上限判断。
@@ -826,13 +924,20 @@ func (c *concurrencyCache) AcquireWSIngressSlot(ctx context.Context, apiKeyID in
 	if ttlSeconds <= 0 {
 		ttlSeconds = wsIngressLeaseTTLSeconds
 	}
-	key := wsIngressAPIKeySlotKey(apiKeyID)
-	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireWSIngressSlotScript, []string{key}, maxConns, ttlSeconds, leaseID)
+	slotKey := wsIngressAPIKeySlotKey(apiKeyID)
+	member := strconv.FormatInt(apiKeyID, 10)
+	result, _, err := runScriptInt64Pair(
+		ctx,
+		c.rdb,
+		acquireWSIngressSlotScript,
+		[]string{slotKey, wsIngressActiveIndexKey},
+		maxConns,
+		ttlSeconds,
+		leaseID,
+		member,
+	)
 	if err != nil {
 		return false, err
-	}
-	if result == 1 {
-		c.touchActiveIndexAt(ctx, wsIngressActiveIndexKey, apiKeyID, now+int64(ttlSeconds))
 	}
 	return result == 1, nil
 }
@@ -844,76 +949,38 @@ func (c *concurrencyCache) RefreshWSIngressSlot(ctx context.Context, apiKeyID in
 	if ttlSeconds <= 0 {
 		ttlSeconds = wsIngressLeaseTTLSeconds
 	}
-	key := wsIngressAPIKeySlotKey(apiKeyID)
-	result, now, err := runScriptInt64Pair(ctx, c.rdb, refreshWSIngressSlotScript, []string{key}, ttlSeconds, leaseID)
+	slotKey := wsIngressAPIKeySlotKey(apiKeyID)
+	member := strconv.FormatInt(apiKeyID, 10)
+	result, _, err := runScriptInt64Pair(
+		ctx,
+		c.rdb,
+		refreshWSIngressSlotScript,
+		[]string{slotKey, wsIngressActiveIndexKey},
+		ttlSeconds,
+		leaseID,
+		member,
+	)
 	if err != nil {
 		return false, err
 	}
-	if result == 1 {
-		c.touchActiveIndexAt(ctx, wsIngressActiveIndexKey, apiKeyID, now+int64(ttlSeconds))
-		return true, nil
-	}
-	c.refreshWSIngressActiveIndex(ctx, apiKeyID, ttlSeconds)
-	return false, nil
+	return result == 1, nil
 }
 
 func (c *concurrencyCache) ReleaseWSIngressSlot(ctx context.Context, apiKeyID int64, leaseID string) error {
 	if c == nil || c.rdb == nil || apiKeyID <= 0 || leaseID == "" {
 		return nil
 	}
-	key := wsIngressAPIKeySlotKey(apiKeyID)
-	err := c.rdb.ZRem(ctx, key, leaseID).Err()
-	if err == nil {
-		c.refreshWSIngressActiveIndex(ctx, apiKeyID, wsIngressLeaseTTLSeconds)
-	}
-	return err
-}
-
-func (c *concurrencyCache) refreshWSIngressActiveIndex(ctx context.Context, apiKeyID int64, ttlSeconds int) {
-	if c == nil || c.rdb == nil || apiKeyID <= 0 {
-		return
-	}
-	if ttlSeconds <= 0 {
-		ttlSeconds = wsIngressLeaseTTLSeconds
-	}
-	now, err := c.redisUnixSeconds(ctx)
-	if err != nil {
-		logger.LegacyPrintf("repository.concurrency", "Warning: refresh active index %s for %d failed: %v", wsIngressActiveIndexKey, apiKeyID, err)
-		return
-	}
 	slotKey := wsIngressAPIKeySlotKey(apiKeyID)
-	count, err := c.readWSIngressCount(ctx, slotKey, now, ttlSeconds)
-	if err != nil {
-		logger.LegacyPrintf("repository.concurrency", "Warning: refresh active index %s for %d failed: %v", wsIngressActiveIndexKey, apiKeyID, err)
-		return
-	}
 	member := strconv.FormatInt(apiKeyID, 10)
-	if count == 0 {
-		if err := c.rdb.ZRem(ctx, wsIngressActiveIndexKey, member).Err(); err != nil {
-			logger.LegacyPrintf("repository.concurrency", "Warning: remove active index member %s from %s failed: %v", member, wsIngressActiveIndexKey, err)
-			return
-		}
-		if recheck, recheckErr := c.readWSIngressCount(ctx, slotKey, now, ttlSeconds); recheckErr == nil && recheck > 0 {
-			recheckNow := now
-			if t, tErr := c.redisUnixSeconds(ctx); tErr == nil && t > recheckNow {
-				recheckNow = t
-			}
-			c.touchActiveIndexAt(ctx, wsIngressActiveIndexKey, apiKeyID, recheckNow+int64(ttlSeconds))
-		}
-		return
-	}
-	c.touchActiveIndexAt(ctx, wsIngressActiveIndexKey, apiKeyID, now+int64(ttlSeconds))
-}
-
-func (c *concurrencyCache) readWSIngressCount(ctx context.Context, slotKey string, now int64, ttlSeconds int) (int64, error) {
-	cutoff := now - int64(ttlSeconds)
-	pipe := c.rdb.Pipeline()
-	pipe.ZRemRangeByScore(ctx, slotKey, "-inf", strconv.FormatInt(cutoff, 10))
-	zcardCmd := pipe.ZCard(ctx, slotKey)
-	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
-		return 0, fmt.Errorf("pipeline exec: %w", err)
-	}
-	return zcardCmd.Val(), nil
+	_, err := releaseWSIngressSlotScript.Run(
+		ctx,
+		c.rdb,
+		[]string{slotKey, wsIngressActiveIndexKey},
+		wsIngressLeaseTTLSeconds,
+		leaseID,
+		member,
+	).Int64()
+	return err
 }
 
 func (c *concurrencyCache) reconcileExpiredWSIngressIndex(ctx context.Context) error {
@@ -932,109 +999,25 @@ func (c *concurrencyCache) reconcileExpiredWSIngressIndex(ctx context.Context) e
 	if len(members) == 0 {
 		return nil
 	}
-	cutoff := now - int64(wsIngressLeaseTTLSeconds)
-	staleMembers := make([]string, 0)
-	removedValidMembers := make([]int64, 0)
-	refreshed := make([]redis.Z, 0)
-	type candidate struct {
-		id     int64
-		member string
-	}
-	valid := make([]candidate, 0, len(members))
+	invalidMembers := make([]string, 0)
 	for _, member := range members {
 		id, parseErr := strconv.ParseInt(member, 10, 64)
 		if parseErr != nil || id <= 0 {
-			staleMembers = append(staleMembers, member)
-			continue
-		}
-		valid = append(valid, candidate{id: id, member: member})
-	}
-	for start := 0; start < len(valid); start += activeIndexPipelineChunkSize {
-		end := start + activeIndexPipelineChunkSize
-		if end > len(valid) {
-			end = len(valid)
-		}
-		chunk := valid[start:end]
-		pipe := c.rdb.Pipeline()
-		type cmdItem struct {
-			candidate
-			zcardCmd *redis.IntCmd
-		}
-		cmds := make([]cmdItem, 0, len(chunk))
-		for _, item := range chunk {
-			slotKey := wsIngressAPIKeySlotKey(item.id)
-			pipe.ZRemRangeByScore(ctx, slotKey, "-inf", strconv.FormatInt(cutoff, 10))
-			cmds = append(cmds, cmdItem{candidate: item, zcardCmd: pipe.ZCard(ctx, slotKey)})
-		}
-		if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
-			return fmt.Errorf("pipeline exec: %w", err)
-		}
-		for _, cmd := range cmds {
-			if cmd.zcardCmd.Val() == 0 {
-				staleMembers = append(staleMembers, cmd.member)
-				removedValidMembers = append(removedValidMembers, cmd.id)
-			} else {
-				refreshed = append(refreshed, redis.Z{
-					Score:  float64(now + int64(wsIngressLeaseTTLSeconds)),
-					Member: cmd.member,
-				})
-			}
-		}
-	}
-	if len(refreshed) > 0 {
-		if err := c.rdb.ZAdd(ctx, wsIngressActiveIndexKey, refreshed...).Err(); err != nil {
-			logger.LegacyPrintf("repository.concurrency", "Warning: refresh %d active index members in %s failed: %v", len(refreshed), wsIngressActiveIndexKey, err)
-		}
-	}
-	c.removeActiveIndexMembers(ctx, wsIngressActiveIndexKey, staleMembers)
-	for _, id := range removedValidMembers {
-		if count, rErr := c.readWSIngressCount(ctx, wsIngressAPIKeySlotKey(id), now, wsIngressLeaseTTLSeconds); rErr == nil && count > 0 {
-			recheckNow := now
-			if t, tErr := c.redisUnixSeconds(ctx); tErr == nil && t > recheckNow {
-				recheckNow = t
-			}
-			c.touchActiveIndexAt(ctx, wsIngressActiveIndexKey, id, recheckNow+int64(wsIngressLeaseTTLSeconds))
-		}
-	}
-	return nil
-}
-
-func (c *concurrencyCache) cleanupStaleProcessWSIngressSlots(ctx context.Context, activeRequestPrefix string, now int64) error {
-	members, err := c.allIndexMembers(ctx, wsIngressActiveIndexKey)
-	if err != nil {
-		return err
-	}
-	if len(members) == 0 {
-		return nil
-	}
-	staleMembers := make([]string, 0)
-	refreshed := make([]redis.Z, 0)
-	for _, member := range members {
-		id, parseErr := strconv.ParseInt(member, 10, 64)
-		if parseErr != nil || id <= 0 {
-			staleMembers = append(staleMembers, member)
+			invalidMembers = append(invalidMembers, member)
 			continue
 		}
 		slotKey := wsIngressAPIKeySlotKey(id)
-		_, remaining, err := runScriptInt64Pair(ctx, c.rdb, startupCleanupSlotScript, []string{slotKey}, activeRequestPrefix, wsIngressLeaseTTLSeconds)
-		if err != nil {
-			return fmt.Errorf("cleanup stale process ws ingress slots %s: %w", slotKey, err)
-		}
-		if remaining > 0 {
-			refreshed = append(refreshed, redis.Z{
-				Score:  float64(now + int64(wsIngressLeaseTTLSeconds)),
-				Member: member,
-			})
-		} else {
-			staleMembers = append(staleMembers, member)
+		if _, err := reconcileWSIngressSlotScript.Run(
+			ctx,
+			c.rdb,
+			[]string{slotKey, wsIngressActiveIndexKey},
+			wsIngressLeaseTTLSeconds,
+			member,
+		).Int64(); err != nil {
+			return fmt.Errorf("reconcile ws ingress slot %s: %w", slotKey, err)
 		}
 	}
-	if len(refreshed) > 0 {
-		if err := c.rdb.ZAdd(ctx, wsIngressActiveIndexKey, refreshed...).Err(); err != nil {
-			logger.LegacyPrintf("repository.concurrency", "Warning: refresh %d active index members in %s failed: %v", len(refreshed), wsIngressActiveIndexKey, err)
-		}
-	}
-	c.removeActiveIndexMembers(ctx, wsIngressActiveIndexKey, staleMembers)
+	c.removeActiveIndexMembers(ctx, wsIngressActiveIndexKey, invalidMembers)
 	return nil
 }
 
@@ -1405,10 +1388,12 @@ func (c *concurrencyCache) CleanupStaleProcessSlots(ctx context.Context, activeR
 	if err != nil {
 		return err
 	}
-	if err := c.cleanupStaleProcessSlotsForIndex(ctx, userSlotIndex, userMembers, activeRequestPrefix, now); err != nil {
-		return err
-	}
-	return c.cleanupStaleProcessWSIngressSlots(ctx, activeRequestPrefix, now)
+	// Renewable distributed WS ingress capacity leases (concurrency:{ws_ingress}:apikey:*)
+	// are shared across replicas and renewed periodically against Redis server TIME.
+	// Never apply process-prefix eviction on startup: starting Replica B must preserve
+	// Replica A's active WS leases; crashed replicas expire automatically via TTL and
+	// reconcileExpiredWSIngressIndex (V12-R65).
+	return c.cleanupStaleProcessSlotsForIndex(ctx, userSlotIndex, userMembers, activeRequestPrefix, now)
 }
 
 // sweepLegacyWaitKeysOnce 一次性清扫活跃索引机制上线前遗留的等待计数键。
