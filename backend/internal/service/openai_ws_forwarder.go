@@ -1382,6 +1382,28 @@ func summarizeOpenAIWSDialError(err error) (
 	return
 }
 
+// isOpenAIWSClientDisconnectNonNormalClose reports whether a downstream
+// disconnect carries an explicit non-normal WebSocket close status (such as
+// 1001 StatusGoingAway) that must be preserved verbatim through drain
+// completion rather than collapsing to nil (V12-R58 / P2-8).
+func isOpenAIWSClientDisconnectNonNormalClose(err error) bool {
+	if err == nil {
+		return false
+	}
+	var clientClose *OpenAIWSClientCloseError
+	if errors.As(err, &clientClose) && clientClose != nil {
+		return clientClose.StatusCode() != coderws.StatusNormalClosure
+	}
+	if status := coderws.CloseStatus(err); status != -1 {
+		return status != coderws.StatusNormalClosure
+	}
+	var closeErrPtr *coderws.CloseError
+	if errors.As(err, &closeErrPtr) && closeErrPtr != nil {
+		return closeErrPtr.Code != coderws.StatusNormalClosure
+	}
+	return false
+}
+
 func isOpenAIWSClientDisconnectError(err error) bool {
 	if err == nil {
 		return false
@@ -4864,7 +4886,17 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 				result := buildTurnResult(upstreamTerminalEvent, clientDisconnected)
 				if clientDisconnected {
-					return result, disconnectTurnErr()
+					// Preserve explicit cancellation or non-normal WebSocket
+					// close codes (e.g. 1001 StatusGoingAway) through drain
+					// completion (V12-R54 / V12-R58 / P2-8). When a live session
+					// hits a downstream transport reset/EOF and drains cleanly
+					// to a terminal event, return (result, nil) with
+					// ClientDisconnect=true so usage is billed without reporting
+					// scheduling success or failing the drained turn.
+					if (ctx != nil && ctx.Err() != nil) || isOpenAIWSClientDisconnectNonNormalClose(disconnectCause) {
+						return result, disconnectTurnErr()
+					}
+					return result, nil
 				}
 				return result, nil
 			}
@@ -5532,6 +5564,17 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		turnRetry = 0
 		turnPrevRecoveryTried = false
 		lastTurnFinishedAt = time.Now()
+		if result != nil && result.ClientDisconnect {
+			lastTurnClean = false
+			sessionLease.AbortAndMarkBroken()
+			if hooks != nil && hooks.AfterTurn != nil {
+				hooks.AfterTurn(turn, result, nil)
+			}
+			if cause := context.Cause(ctx); errors.Is(cause, ErrOpenAIWSIngressLeaseLost) {
+				return newOpenAIWSIngressLeaseLostCloseError(cause, false, false)
+			}
+			return nil
+		}
 		lastTurnClean = true
 		if hooks != nil && hooks.AfterTurn != nil {
 			hooks.AfterTurn(turn, result, nil)

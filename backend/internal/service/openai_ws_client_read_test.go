@@ -35,7 +35,11 @@ func newTestOpenAIWSClientReaderPair(t *testing.T) (*coderws.Conn, *OpenAIWSClie
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancelDial()
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
-	clientConn, _, err := coderws.Dial(dialCtx, wsURL, nil)
+	dialTransport := &http.Transport{}
+	t.Cleanup(dialTransport.CloseIdleConnections)
+	clientConn, _, err := coderws.Dial(dialCtx, wsURL, &coderws.DialOptions{
+		HTTPClient: &http.Client{Transport: dialTransport},
+	})
 	require.NoError(t, err)
 
 	var serverConn *coderws.Conn
