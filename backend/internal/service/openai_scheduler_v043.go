@@ -99,6 +99,7 @@ func (s *OpenAIGatewayService) selectLegacyAccountByPreviousResponse(ctx context
 		return nil, false, nil
 	}
 	scheduler := &defaultOpenAIAccountScheduler{service: s}
+	request.RequirePrivacySet = request.RequirePrivacySet || s.openAIGroupRequiresPrivacySet(ctx, groupID)
 	selectedCtx := withOpenAIImageSizeStickyAccount(ctx, selected.Account.ID)
 	if request.Controls.LowUpstreamRatePriorityEnabled {
 		selected, err = s.confirmOpenAISelection(selectedCtx, request, selected)
