@@ -258,6 +258,10 @@ type usageLogRepository struct {
 }
 
 const (
+	usageLogRequestIDMaxRunes                    = service.MaxUsageLogRequestIDRunes // usage_logs.request_id & usage_upstream_attempts.request_id VARCHAR(64)
+	usageLogUpstreamRequestIDMaxRunes            = 128                               // usage_logs.upstream_request_id VARCHAR(128)
+	usageUpstreamAttemptBillingRequestIDMaxRunes = 200                               // usage_upstream_attempts.upstream_billing_request_id VARCHAR(200)
+
 	usageLogCreateBatchMaxSize  = 64
 	usageLogCreateBatchWindow   = 3 * time.Millisecond
 	usageLogCreateBatchQueueCap = 4096
@@ -381,7 +385,7 @@ func (r *usageLogRepository) Create(ctx context.Context, log *service.UsageLog) 
 	if len(log.UpstreamAttempts) > 0 {
 		return r.createWithAttempts(ctx, r.sql, log)
 	}
-	requestID := strings.TrimSpace(log.RequestID)
+	requestID := normalizeUsageLogRequestID(log.RequestID, usageLogRequestIDMaxRunes)
 	if requestID == "" {
 		return r.createSingle(ctx, r.sql, log)
 	}
@@ -475,14 +479,22 @@ func insertUsageUpstreamAttempts(ctx context.Context, sqlq sqlExecutor, log *ser
 		)
 		ON CONFLICT (usage_log_id, attempt_no) DO NOTHING
 	`
+	logRequestID := normalizeUsageLogRequestID(log.RequestID, usageLogRequestIDMaxRunes)
+	log.RequestID = logRequestID
 	for index := range log.UpstreamAttempts {
 		attempt := &log.UpstreamAttempts[index]
 		if attempt.AttemptNo <= 0 {
 			attempt.AttemptNo = index + 1
 		}
-		if strings.TrimSpace(attempt.RequestID) == "" {
-			attempt.RequestID = log.RequestID
+		attemptRequestID := normalizeUsageLogRequestID(attempt.RequestID, usageLogRequestIDMaxRunes)
+		if attemptRequestID == "" {
+			attemptRequestID = logRequestID
 		}
+		attempt.RequestID = attemptRequestID
+		attempt.UpstreamBillingRequestID = normalizeUsageLogRequestID(
+			attempt.UpstreamBillingRequestID,
+			usageUpstreamAttemptBillingRequestIDMaxRunes,
+		)
 		if attempt.CreatedAt.IsZero() {
 			attempt.CreatedAt = log.CreatedAt
 		}
@@ -1684,14 +1696,26 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 	return err
 }
 
+func normalizeUsageLogRequestID(raw string, maxRunes int) string {
+	return service.NormalizeUsageLogRequestID(raw, maxRunes)
+}
+
 func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 	createdAt := log.CreatedAt
 	if createdAt.IsZero() {
 		createdAt = time.Now()
 	}
 
-	requestID := strings.TrimSpace(log.RequestID)
+	requestID := normalizeUsageLogRequestID(log.RequestID, usageLogRequestIDMaxRunes)
 	log.RequestID = requestID
+
+	var upstreamRequestID *string
+	if log.UpstreamRequestID != nil {
+		if normalized := normalizeUsageLogRequestID(*log.UpstreamRequestID, usageLogUpstreamRequestIDMaxRunes); normalized != "" {
+			upstreamRequestID = &normalized
+		}
+	}
+	log.UpstreamRequestID = upstreamRequestID
 
 	rateMultiplier := log.RateMultiplier
 	log.SyncRequestTypeAndLegacyFields()
@@ -1812,7 +1836,7 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 			nullBoolPtr(log.UpstreamModelMismatch),
 			nullString(log.SessionID),
 			nullString(log.RequestedReasoningEffort),
-			nullString(log.UpstreamRequestID),
+			nullString(upstreamRequestID),
 			log.NativeCompactionV2,
 			log.LongContextBillingApplied,
 		},
@@ -1834,7 +1858,7 @@ func sendUsageLogCreateResult(ch chan usageLogCreateResult, res usageLogCreateRe
 }
 
 func (r *usageLogRepository) bestEffortRecentKey(requestID string, apiKeyID int64) (string, bool) {
-	requestID = strings.TrimSpace(requestID)
+	requestID = normalizeUsageLogRequestID(requestID, usageLogRequestIDMaxRunes)
 	if requestID == "" || r == nil || r.bestEffortRecent == nil {
 		return "", false
 	}
@@ -3579,7 +3603,7 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 // upstream_request_id 精确匹配（走迁移 231 的部分索引）；upstream_model_mismatch 为 true 时走迁移 232 的部分索引。
 // mismatch=false 只匹配明确比较过且一致的行，不含未观测（NULL）的行。
 func appendUsageLogAuditWhereConditions(conditions []string, args []any, filters UsageLogFilters) ([]string, []any) {
-	if upstreamRequestID := strings.TrimSpace(filters.UpstreamRequestID); upstreamRequestID != "" {
+	if upstreamRequestID := normalizeUsageLogRequestID(filters.UpstreamRequestID, usageLogUpstreamRequestIDMaxRunes); upstreamRequestID != "" {
 		conditions = append(conditions, fmt.Sprintf("upstream_request_id = $%d", len(args)+1))
 		args = append(args, upstreamRequestID)
 	}

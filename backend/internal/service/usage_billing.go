@@ -9,9 +9,76 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/shopspring/decimal"
 )
+
+// MaxUsageLogRequestIDRunes aligns with usage_logs.request_id and
+// usage_upstream_attempts.request_id VARCHAR(64).
+const MaxUsageLogRequestIDRunes = 64
+
+// MaxUsageBillingDedupLegacyRequestIDRunes aligns with usage_billing_dedup.request_id
+// and usage_billing_dedup_archive.request_id VARCHAR(255). Pre-upgrade committed rows
+// may store a raw 65..255-rune request_id; dedup lookups check both the 64-rune
+// normalized key and this legacy raw key when distinct.
+const MaxUsageBillingDedupLegacyRequestIDRunes = 255
+
+// NormalizeUsageLogRequestID trims whitespace and deterministically bounds
+// request IDs exceeding maxRunes to <= maxRunes using a collision-resistant
+// SHA-256 suffix ("<prefix>:<16-hex>"). Values already within maxRunes are
+// returned unchanged after trimming.
+func NormalizeUsageLogRequestID(raw string, maxRunes int) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	sum := sha256.Sum256([]byte(s))
+	h := hex.EncodeToString(sum[:8])
+	if maxRunes <= len(h) {
+		return h[:maxRunes]
+	}
+	prefixRunes := maxRunes - 1 - len(h)
+	if prefixRunes <= 0 {
+		return h
+	}
+	runes := []rune(s)
+	return string(runes[:prefixRunes]) + ":" + h
+}
+
+// NormalizeUsageBillingRequestID returns the canonical <=64-rune billing dedup key
+// and, when the trimmed raw key exceeded 64 runes but still fit in the legacy
+// VARCHAR(255) usage_billing_dedup column, returns that raw key as legacy for
+// backward-compatible deduplication lookups.
+func NormalizeUsageBillingRequestID(raw string) (normalized, legacy string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	normalized = NormalizeUsageLogRequestID(trimmed, MaxUsageLogRequestIDRunes)
+	if trimmed != normalized && utf8.RuneCountInString(trimmed) <= MaxUsageBillingDedupLegacyRequestIDRunes {
+		return normalized, trimmed
+	}
+	return normalized, ""
+}
+
+func normalizeUsageBillingKeyPair(raw, existingLegacy string) (canonical, legacy string) {
+	canonical, legacy = NormalizeUsageBillingRequestID(raw)
+	if canonical == "" {
+		return "", ""
+	}
+	if legacy != "" {
+		return canonical, legacy
+	}
+	legacy = strings.TrimSpace(existingLegacy)
+	if legacy == "" ||
+		legacy == canonical ||
+		utf8.RuneCountInString(legacy) > MaxUsageBillingDedupLegacyRequestIDRunes ||
+		NormalizeUsageLogRequestID(legacy, MaxUsageLogRequestIDRunes) != canonical {
+		return canonical, ""
+	}
+	return canonical, legacy
+}
 
 var ErrUsageBillingRequestIDRequired = errors.New("usage billing request_id is required")
 var ErrUsageBillingRequestConflict = errors.New("usage billing request fingerprint conflict")
@@ -19,7 +86,11 @@ var ErrUsageBillingDedupCheckUnsupported = errors.New("usage billing dedup statu
 
 // UsageBillingCommand describes one billable request that must be applied at most once.
 type UsageBillingCommand struct {
-	RequestID          string
+	RequestID string
+	// LegacyRequestID 可选：当原始未归一化的 request_id 长度在 65..255 rune 之间时保留，
+	// 供 Apply 写入 64-rune 规范键前兼容查询升级前已落账的 VARCHAR(255) 旧键，防止重试双扣。
+	// 不参与指纹计算，新落库记录仍统一写入 64-rune 的 RequestID。
+	LegacyRequestID    string
 	APIKeyID           int64
 	RequestFingerprint string
 	RequestPayloadHash string
@@ -56,6 +127,9 @@ type UsageBillingCommand struct {
 	// (SkipIfAppliedRequestID, APIKeyID) 是否已在 usage_billing_dedup（含归档表）落账；
 	// 已落账则跳过本次扣费并返回 Applied=false, Duplicate=true, SkippedByPrerequisite=true。不参与指纹计算。
 	SkipIfAppliedRequestID string
+	// LegacySkipIfAppliedRequestID 可选：SkipIfAppliedRequestID 对应的 65..255 rune 原始旧键，
+	// 用于在同事务前置查重时兼容升级前已落账的 VARCHAR(255) 旧键。不参与指纹计算。
+	LegacySkipIfAppliedRequestID string
 	// TxHook 可选：当非空且本次命令实际 Apply（Applied=true）时，在同一 SQL 事务内扣费之后、
 	// Commit 之前执行；返回错误则整笔扣费事务原子回滚。不参与指纹计算。
 	TxHook func(ctx context.Context, tx *sql.Tx) error
@@ -65,7 +139,8 @@ func (c *UsageBillingCommand) Normalize() {
 	if c == nil {
 		return
 	}
-	c.RequestID = strings.TrimSpace(c.RequestID)
+	c.RequestID, c.LegacyRequestID = normalizeUsageBillingKeyPair(c.RequestID, c.LegacyRequestID)
+	c.SkipIfAppliedRequestID, c.LegacySkipIfAppliedRequestID = normalizeUsageBillingKeyPair(c.SkipIfAppliedRequestID, c.LegacySkipIfAppliedRequestID)
 	if strings.TrimSpace(c.RequestFingerprint) == "" {
 		c.RequestFingerprint = buildUsageBillingFingerprint(c)
 	}

@@ -9743,6 +9743,7 @@ type postUsageBillingParams struct {
 	AccountRateMultiplier float64
 	APIKeyService                 APIKeyQuotaUpdater
 	Platform                      string // 来自 APIKey 关联 Group 的平台标识
+	BillingLegacyRequestID        string // 65..255 rune 原始旧键（用于升级兼容查重，不落新库）
 	BillingMutexKey               string
 	BillingSkipIfAppliedRequestID string
 	BillingTxHook                 func(ctx context.Context, tx *sql.Tx) error
@@ -9879,12 +9880,12 @@ func isForcedUsageBillingRequestID(requestID string) bool {
 func StableGrokAudioBillingRequestID(upstreamRequestID string) string {
 	upstreamRequestID = strings.TrimSpace(upstreamRequestID)
 	if strings.HasPrefix(upstreamRequestID, "grok_audio:") {
-		return upstreamRequestID
+		return NormalizeUsageLogRequestID(upstreamRequestID, MaxUsageLogRequestIDRunes)
 	}
 	if upstreamRequestID == "" {
 		upstreamRequestID = generateRequestID()
 	}
-	return "grok_audio:" + upstreamRequestID
+	return NormalizeUsageLogRequestID("grok_audio:"+upstreamRequestID, MaxUsageLogRequestIDRunes)
 }
 
 // StableGrokRealtimeBillingRequestID is the durable usage_logs / dedup key for
@@ -9892,15 +9893,15 @@ func StableGrokAudioBillingRequestID(upstreamRequestID string) string {
 func StableGrokRealtimeBillingRequestID(sessionID string) string {
 	sessionID = strings.TrimSpace(sessionID)
 	if strings.HasPrefix(sessionID, "grok_realtime:") {
-		return sessionID
+		return NormalizeUsageLogRequestID(sessionID, MaxUsageLogRequestIDRunes)
 	}
 	if sessionID == "" {
 		sessionID = generateRequestID()
 	}
-	return "grok_realtime:" + sessionID
+	return NormalizeUsageLogRequestID("grok_realtime:"+sessionID, MaxUsageLogRequestIDRunes)
 }
 
-func resolveUsageBillingRequestID(ctx context.Context, upstreamRequestID string) string {
+func resolveRawUsageBillingRequestID(ctx context.Context, upstreamRequestID string) string {
 	// V06-T33 AC95/R07/R15/R17：forced 事件 ID 优先于 client/local context，
 	// 否则两个携带相同 client ID 的独立调用会被 usage_logs 的唯一键合并扣款。
 	if requestID := strings.TrimSpace(upstreamRequestID); isForcedUsageBillingRequestID(requestID) {
@@ -9921,6 +9922,15 @@ func resolveUsageBillingRequestID(ctx context.Context, upstreamRequestID string)
 		return requestID
 	}
 	return "generated:" + generateRequestID()
+}
+
+func resolveUsageBillingRequestIDPair(ctx context.Context, upstreamRequestID string) (normalized, legacy string) {
+	return NormalizeUsageBillingRequestID(resolveRawUsageBillingRequestID(ctx, upstreamRequestID))
+}
+
+func resolveUsageBillingRequestID(ctx context.Context, upstreamRequestID string) string {
+	normalized, _ := resolveUsageBillingRequestIDPair(ctx, upstreamRequestID)
+	return normalized
 }
 
 func resolveUsageBillingPayloadFingerprint(ctx context.Context, requestPayloadHash string) string {
@@ -9945,6 +9955,7 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 
 	cmd := &UsageBillingCommand{
 		RequestID:              requestID,
+		LegacyRequestID:        strings.TrimSpace(p.BillingLegacyRequestID),
 		APIKeyID:               p.APIKey.ID,
 		UserID:                 p.User.ID,
 		AccountID:              p.Account.ID,
@@ -10518,7 +10529,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 
 	// 创建使用日志
 	accountRateMultiplier := account.BillingRateMultiplier()
-	usageLog := s.buildRecordUsageLog(pricingCtx, input, result, apiKey, user, account, subscription,
+	usageLog, legacyBillingRequestID := s.buildRecordUsageLog(pricingCtx, input, result, apiKey, user, account, subscription,
 		requestedModel, multiplier, imageMultiplier, accountRateMultiplier, billingType, cacheTTLOverridden, cost, opts)
 	if !pricingAt.IsZero() {
 		usageLog.pricingStartedAt = pricingAt
@@ -10623,6 +10634,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		AccountRateMultiplier:         accountRateMultiplier,
 		APIKeyService:                 input.APIKeyService,
 		Platform:                      quotaPlatform,
+		BillingLegacyRequestID:        legacyBillingRequestID,
 		BillingMutexKey:               input.BillingMutexKey,
 		BillingSkipIfAppliedRequestID: input.BillingSkipIfAppliedRequestID,
 		BillingTxHook:                 input.BillingTxHook,
@@ -11059,9 +11071,9 @@ func (s *GatewayService) buildRecordUsageLog(
 	cacheTTLOverridden bool,
 	cost *CostBreakdown,
 	opts *recordUsageOpts,
-) *UsageLog {
+) (*UsageLog, string) {
 	durationMs := int(result.Duration.Milliseconds())
-	requestID := resolveUsageBillingRequestID(ctx, result.RequestID)
+	requestID, legacyRequestID := resolveUsageBillingRequestIDPair(ctx, result.RequestID)
 	userID := int64(0)
 	if user != nil {
 		userID = user.ID
@@ -11146,7 +11158,7 @@ func (s *GatewayService) buildRecordUsageLog(
 	}
 	ApplyAccountFinanceEvidenceToUsageLog(usageLog, account)
 
-	return usageLog
+	return usageLog, legacyRequestID
 }
 
 // resolveBillingMode 根据计费结果和请求类型确定计费模式。
