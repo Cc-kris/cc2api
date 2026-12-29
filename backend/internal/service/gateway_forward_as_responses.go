@@ -110,6 +110,12 @@ func (s *GatewayService) ForwardAsResponses(
 		anthropicBody = s.applyClaudeCodeOAuthMimicryToBody(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel)
 	}
 
+	// 6.5 OpenAI 协议没有 cache_control 表达能力，转换层不写断点；
+	// 对所有账号类型补断点，否则上游 prompt cache 恒为 0（#93）。
+	if s.openAICompatPromptCacheEnabled(ctx) {
+		anthropicBody = applyOpenAICompatPromptCacheBreakpoints(anthropicBody)
+	}
+
 	// 7. Enforce cache_control block limit
 	anthropicBody = enforceCacheControlLimit(anthropicBody)
 
