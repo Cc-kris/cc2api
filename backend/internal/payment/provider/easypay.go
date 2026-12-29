@@ -28,7 +28,16 @@ const (
 	easypayCodeSuccess     = 1
 	easypayStatusPaid      = 1
 	easypayHTTPTimeout     = 10 * time.Second
-	maxEasypayResponseSize = 1 << 20 // 1MB
+	// easypayCreateHTTPTimeout bounds one create-order (mapi.php) attempt.
+	// The gateway can take well over 10s under load; a 10s cut-off was the
+	// cause of online "充值不了" failures (issue #92).
+	easypayCreateHTTPTimeout = 60 * time.Second
+	// easypayCreateAttempts is the total number of create-order attempts
+	// (first try + retries). Retries only happen on network-level errors.
+	easypayCreateAttempts = 3
+	// easypayCreateRetryDelay is the base backoff between create attempts.
+	easypayCreateRetryDelay = 1 * time.Second
+	maxEasypayResponseSize  = 1 << 20 // 1MB
 	maxEasypayErrorSummary = 512
 	easypayAmountTolerance = 0.005
 	tradeStatusSuccess     = "TRADE_SUCCESS"
@@ -70,7 +79,11 @@ func NewEasyPay(instanceID string, config map[string]string) (*EasyPay, error) {
 	return &EasyPay{
 		instanceID: instanceID,
 		config:     cfg,
-		httpClient: &http.Client{Timeout: easypayHTTPTimeout},
+		// No client-wide timeout: every request carries its own context
+		// deadline (easypayHTTPTimeout for query/refund/get,
+		// easypayCreateHTTPTimeout for create-order), so one slow call
+		// cannot inherit a hard 10s cut-off meant for lookups.
+		httpClient: &http.Client{},
 	}, nil
 }
 
@@ -188,7 +201,7 @@ func (e *EasyPay) createAPIPayment(ctx context.Context, req payment.CreatePaymen
 	params["sign"] = easyPaySign(params, e.config["pkey"])
 	params["sign_type"] = signTypeMD5
 
-	body, err := e.post(ctx, e.apiBase()+"/mapi.php", params)
+	body, err := e.postCreateOrder(ctx, e.apiBase()+"/mapi.php", params)
 	if err != nil {
 		return nil, fmt.Errorf("easypay create: %w", err)
 	}
@@ -670,9 +683,12 @@ func (e *EasyPay) get(ctx context.Context, endpoint string, params map[string]st
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := withHTTPTimeout(ctx, easypayHTTPTimeout)
+	defer cancel()
+	req = req.WithContext(ctx)
 	client := e.httpClient
 	if client == nil {
-		client = &http.Client{Timeout: easypayHTTPTimeout}
+		client = &http.Client{}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -691,7 +707,52 @@ func (e *EasyPay) post(ctx context.Context, endpoint string, params map[string]s
 	return body, err
 }
 
+// withHTTPTimeout bounds a single request unless the caller already set a
+// tighter or explicit deadline on ctx.
+func withHTTPTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}
+
+// postCreateOrder submits mapi.php with a per-attempt timeout and retries
+// transient network failures. Only transport-level errors are retried;
+// gateway business errors (code != 1) are returned to the caller untouched.
+func (e *EasyPay) postCreateOrder(ctx context.Context, endpoint string, params map[string]string) ([]byte, error) {
+	delay := easypayCreateRetryDelay
+	var lastErr error
+	for attempt := 1; attempt <= easypayCreateAttempts; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, easypayCreateHTTPTimeout)
+		body, err := e.post(attemptCtx, endpoint, params)
+		cancel()
+		if err == nil {
+			return body, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		if attempt == easypayCreateAttempts {
+			break
+		}
+		slog.Warn("[EasyPay] create order attempt failed, retrying",
+			"attempt", attempt, "max_attempts", easypayCreateAttempts, "error", err)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, err
+		case <-timer.C:
+		}
+		delay *= 2
+	}
+	return nil, lastErr
+}
+
 func (e *EasyPay) postRaw(ctx context.Context, endpoint string, params map[string]string) ([]byte, int, error) {
+	ctx, cancel := withHTTPTimeout(ctx, easypayHTTPTimeout)
+	defer cancel()
 	form := url.Values{}
 	for k, v := range params {
 		form.Set(k, v)
@@ -703,7 +764,7 @@ func (e *EasyPay) postRaw(ctx context.Context, endpoint string, params map[strin
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	client := e.httpClient
 	if client == nil {
-		client = &http.Client{Timeout: easypayHTTPTimeout}
+		client = &http.Client{}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
