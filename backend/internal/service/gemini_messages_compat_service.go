@@ -1110,24 +1110,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
-			safeErr := sanitizeUpstreamErrorMessage(err.Error())
-			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-				ProxyID:            opsUpstreamProxyID(account),
-				ProxyName:          opsUpstreamProxyName(account),
-				Platform:           account.Platform,
-				AccountID:          account.ID,
-				AccountName:        account.Name,
-				UpstreamStatusCode: 0,
-				Kind:               "request_error",
-				Message:            safeErr,
-			})
-			if attempt-signatureRetryStage < maxAttempts {
-				logger.LegacyPrintf("service.gemini_messages_compat", "Gemini account %d: upstream request failed, retry %d/%d: %v", account.ID, attempt, maxAttempts, err)
-				sleepGeminiBackoff(attempt)
-				continue
-			}
-			setOpsUpstreamError(c, 0, safeErr, "")
-			return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Upstream request failed after retries: "+safeErr)
+			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}
 
 		// Special-case: signature/thought_signature validation errors are not transient, but may be fixed by
@@ -1387,7 +1370,16 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 				Message:            upstreamMsg,
 				Detail:             upstreamDetail,
 			})
-			return nil, &UpstreamFailoverError{SameAccountRetryBudgetExhausted: budgetExhausted, StatusCode: resp.StatusCode, ResponseBody: respBody}
+			failoverErr := &UpstreamFailoverError{
+				SameAccountRetryBudgetExhausted: budgetExhausted,
+				StatusCode:                      resp.StatusCode,
+				ResponseBody:                    respBody,
+				RetryableOnSameAccount:          account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+			}
+			if account.IsPoolMode() {
+				failoverErr.Reason = GatewayFailureReasonPoolStatus
+			}
+			return nil, failoverErr
 		}
 		upstreamReqID := resp.Header.Get(requestIDHeader)
 		if upstreamReqID == "" {
@@ -1697,23 +1689,11 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
-			safeErr := sanitizeUpstreamErrorMessage(err.Error())
-			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-				ProxyID:            opsUpstreamProxyID(account),
-				ProxyName:          opsUpstreamProxyName(account),
-				Platform:           account.Platform,
-				AccountID:          account.ID,
-				AccountName:        account.Name,
-				UpstreamStatusCode: 0,
-				Kind:               "request_error",
-				Message:            safeErr,
-			})
-			if attempt < maxAttempts {
-				logger.LegacyPrintf("service.gemini_messages_compat", "Gemini account %d: upstream request failed, retry %d/%d: %v", account.ID, attempt, maxAttempts, err)
-				sleepGeminiBackoff(attempt)
-				continue
-			}
-			if action == "countTokens" && !geminiCachedContentBoundFromContext(ctx) {
+			transportErr := s.handleUpstreamTransportError(ctx, c, account, err)
+			// countTokens 不因上游链路故障而失败：本地估算兜底，不换号。
+			// 绑定显式缓存的 countTokens 绝不静默降级为本地估算 200（本地估算不含缓存 token 且会掩盖上游错误）。
+			var failoverErr *UpstreamFailoverError
+			if action == "countTokens" && !geminiCachedContentBoundFromContext(ctx) && errors.As(transportErr, &failoverErr) {
 				estimated := estimateGeminiCountTokens(body)
 				c.JSON(http.StatusOK, map[string]any{"totalTokens": estimated})
 				return &ForwardResult{
@@ -1726,8 +1706,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 					FirstTokenMs:  nil,
 				}, nil
 			}
-			setOpsUpstreamError(c, 0, safeErr, "")
-			return nil, s.writeGoogleError(c, http.StatusBadGateway, "Upstream request failed after retries: "+safeErr)
+			return nil, transportErr
 		}
 
 		// 引用缓存不存在、上游网关持有缓存的账号不可用先于池模式与错误策略识别：
@@ -1995,7 +1974,16 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 				Message:            upstreamMsg,
 				Detail:             upstreamDetail,
 			})
-			return nil, &UpstreamFailoverError{SameAccountRetryBudgetExhausted: budgetExhausted, StatusCode: resp.StatusCode, ResponseBody: evBody}
+			failoverErr := &UpstreamFailoverError{
+				SameAccountRetryBudgetExhausted: budgetExhausted,
+				StatusCode:                      resp.StatusCode,
+				ResponseBody:                    evBody,
+				RetryableOnSameAccount:          account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+			}
+			if account.IsPoolMode() {
+				failoverErr.Reason = GatewayFailureReasonPoolStatus
+			}
+			return nil, failoverErr
 		}
 
 		respBody = unwrapIfNeeded(isOAuth, respBody)
@@ -2186,25 +2174,38 @@ func (s *GeminiMessagesCompatService) shouldFailoverGeminiUpstreamError(ctx cont
 	}
 }
 
-// skippedErrorPolicyFailoverError 命中 ErrorPolicySkipped（池模式、或自定义错误码未命中）
-// 时构造 failover 错误：可 failover 的状态码返回 UpstreamFailoverError，交给 handler 层换号
-// （池模式账号按 pool_mode_retry_count 先同账号重试）；返回 nil 表示状态码不可 failover，
-// 由调用方决定客户端写出。Skipped 只豁免账号状态标记，不豁免换号，与 OpenAI 网关路径一致。
-func (s *GeminiMessagesCompatService) skippedErrorPolicyFailoverError(ctx context.Context, c *gin.Context, account *Account, statusCode int, respBody []byte, upstreamRequestID string) *UpstreamFailoverError {
-	// 管理员在 pool_mode_retry_status_codes 中显式排除的状态码，且分组未开启任意错误换号时，
-	// 保持 V04 的直接写出行为：排除只关闭同账号重试，不豁免分组级换号。
-	// 未配置列表时的默认列表不适用此规则，仍按 shouldFailoverGeminiUpstreamError 判断。
-	if account.IsPoolMode() && account.GetPoolModeRetryStatusCodes() != nil && !account.IsPoolModeRetryableStatus(statusCode) && !failoverOnAnyHTTPError(ctx, s.cfg, statusCode) {
+// poolModeSkippedFailoverError 池模式账号命中 ErrorPolicySkipped 时构造 failover 错误：
+// 可 failover 的状态码返回 UpstreamFailoverError，并按 pool_mode_retry_status_codes
+// （未配置沿用本地默认列表与 2 次同账号重试）判定 RetryableOnSameAccount 交给 handler 层统一计数；
+// 管理员显式排除的状态码在未开启 failover_on_any_error 时返回 nil 维持原直接写出语义。
+func (s *GeminiMessagesCompatService) poolModeSkippedFailoverError(ctx context.Context, c *gin.Context, account *Account, statusCode int, respBody []byte, upstreamRequestID string) *UpstreamFailoverError {
+	if account == nil || !account.IsPoolMode() {
 		return nil
 	}
+	if account.GetPoolModeRetryStatusCodes() != nil && !account.IsPoolModeRetryableStatus(statusCode) && !failoverOnAnyHTTPError(ctx, s.cfg, statusCode) {
+		return nil
+	}
+	return s.buildSkippedFailoverError(ctx, c, account, statusCode, respBody, upstreamRequestID, account.IsPoolModeRetryableStatus(statusCode), GatewayFailureReasonPoolStatus)
+}
+
+// skippedErrorPolicyFailoverError 命中 ErrorPolicySkipped（池模式、或自定义错误码未命中）
+// 时构造 failover 错误：池模式委派 poolModeSkippedFailoverError 携带同账号重试判定；
+// 非池模式（自定义错误码未命中）可 failover 状态码直接换号。Skipped 只豁免账号状态标记，
+// 不豁免换号，与 OpenAI 网关路径一致。
+func (s *GeminiMessagesCompatService) skippedErrorPolicyFailoverError(ctx context.Context, c *gin.Context, account *Account, statusCode int, respBody []byte, upstreamRequestID string) *UpstreamFailoverError {
+	if account != nil && account.IsPoolMode() {
+		return s.poolModeSkippedFailoverError(ctx, c, account, statusCode, respBody, upstreamRequestID)
+	}
+	return s.buildSkippedFailoverError(ctx, c, account, statusCode, respBody, upstreamRequestID, false, "")
+}
+
+func (s *GeminiMessagesCompatService) buildSkippedFailoverError(ctx context.Context, c *gin.Context, account *Account, statusCode int, respBody []byte, upstreamRequestID string, retryableOnSameAccount bool, reason GatewayFailureReason) *UpstreamFailoverError {
 	if !s.shouldFailoverGeminiUpstreamError(ctx, statusCode) {
 		return nil
 	}
 	upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
 	upstreamDetail := s.upstreamErrorDetail(respBody)
-	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-		ProxyID:            opsUpstreamProxyID(account),
-		ProxyName:          opsUpstreamProxyName(account),
+	event := OpsUpstreamErrorEvent{
 		Platform:           account.Platform,
 		AccountID:          account.ID,
 		AccountName:        account.Name,
@@ -2213,11 +2214,14 @@ func (s *GeminiMessagesCompatService) skippedErrorPolicyFailoverError(ctx contex
 		Kind:               "failover",
 		Message:            upstreamMsg,
 		Detail:             upstreamDetail,
-	})
+	}
+	event.ProxyID, event.ProxyName = opsUpstreamProxyAttribution(account)
+	appendOpsUpstreamError(c, event)
 	return &UpstreamFailoverError{
 		StatusCode:             statusCode,
 		ResponseBody:           respBody,
-		RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode),
+		Reason:                 reason,
+		RetryableOnSameAccount: retryableOnSameAccount,
 	}
 }
 
