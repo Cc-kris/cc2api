@@ -433,6 +433,22 @@ func (c *concurrencyCache) refreshActiveIndex(ctx context.Context, spec slotInde
 	if load.slotCount == 0 && load.waitCount <= 0 {
 		if err := c.rdb.ZRem(ctx, spec.indexKey, member).Err(); err != nil {
 			logger.LegacyPrintf("repository.concurrency", "Warning: remove active index member %s from %s failed: %v", member, spec.indexKey, err)
+			return
+		}
+		// Dekker 二次复核：防并发占槽/入队在首次读负载与 ZREM 之间写入后被误删。
+		recheck, recheckErr := c.readActiveLoadForKey(ctx, id, spec.slotKey(id), spec.waitKey(id), now)
+		if recheckErr != nil {
+			logger.LegacyPrintf("repository.concurrency", "Warning: recheck active index %s for %d failed: %v", spec.indexKey, id, recheckErr)
+			return
+		}
+		if recheck.slotCount > 0 || recheck.waitCount > 0 {
+			if ttlSeconds := c.activeIndexTTL(recheck.slotCount, recheck.waitCount); ttlSeconds > 0 {
+				recheckNow := now
+				if t, tErr := c.redisUnixSeconds(ctx); tErr == nil && t > recheckNow {
+					recheckNow = t
+				}
+				c.touchActiveIndexAt(ctx, spec.indexKey, id, recheckNow+int64(ttlSeconds))
+			}
 		}
 		return
 	}
@@ -1030,10 +1046,12 @@ func (c *concurrencyCache) reconcileExpiredIndexCandidates(ctx context.Context, 
 		return err
 	}
 	refreshed := make([]redis.Z, 0, len(loads))
+	removedValidMembers := make([]string, 0)
 	for _, load := range loads {
 		if load.slotCount == 0 && load.waitCount <= 0 {
 			// 真实槽位和等待数都为空，说明这个索引 member 已经完成使命。
 			staleMembers = append(staleMembers, load.member)
+			removedValidMembers = append(removedValidMembers, load.member)
 			continue
 		}
 		refreshed = append(refreshed, redis.Z{
@@ -1047,6 +1065,33 @@ func (c *concurrencyCache) reconcileExpiredIndexCandidates(ctx context.Context, 
 		}
 	}
 	c.removeActiveIndexMembers(ctx, spec.indexKey, staleMembers)
+	// Dekker 二次复核：若批量 ZREM 窗口内有并发占槽/入队写入，立即恢复其活跃索引。
+	if len(removedValidMembers) > 0 {
+		recheckNow := now
+		if t, tErr := c.redisUnixSeconds(ctx); tErr == nil && t > recheckNow {
+			recheckNow = t
+		}
+		if recheckLoads, _, rErr := c.readIndexLoads(ctx, spec, removedValidMembers, recheckNow); rErr != nil {
+			logger.LegacyPrintf("repository.concurrency", "Warning: recheck %d removed active index members in %s failed: %v", len(removedValidMembers), spec.indexKey, rErr)
+		} else {
+			restored := make([]redis.Z, 0)
+			for _, load := range recheckLoads {
+				if load.slotCount > 0 || load.waitCount > 0 {
+					if ttlSeconds := c.activeIndexTTL(load.slotCount, load.waitCount); ttlSeconds > 0 {
+						restored = append(restored, redis.Z{
+							Score:  float64(recheckNow + int64(ttlSeconds)),
+							Member: load.member,
+						})
+					}
+				}
+			}
+			if len(restored) > 0 {
+				if err := c.rdb.ZAdd(ctx, spec.indexKey, restored...).Err(); err != nil {
+					logger.LegacyPrintf("repository.concurrency", "Warning: restore %d concurrently activated index members in %s failed: %v", len(restored), spec.indexKey, err)
+				}
+			}
+		}
+	}
 	return nil
 }
 
