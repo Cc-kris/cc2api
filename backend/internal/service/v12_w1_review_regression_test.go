@@ -141,11 +141,12 @@ func (r *w1FixRepo) SetModelRateLimitWithReason(ctx context.Context, id int64, s
 		cloned.Extra = map[string]any{modelRateLimitsKey: limitsCopy}
 		snapshotToSync = &cloned
 	}
-	r.mu.Unlock()
-
 	if snapshotToSync != nil {
+		// Serialize snapshot publication while holding r.mu to mirror production
+		// accountRepository.syncSchedulerAccountSnapshot (per-account lock + DB re-read).
 		_ = r.syncCache.SetAccount(ctx, snapshotToSync)
 	}
+	r.mu.Unlock()
 	return nil
 }
 
