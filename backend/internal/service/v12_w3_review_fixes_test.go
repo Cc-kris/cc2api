@@ -620,3 +620,223 @@ func TestV12W3_OpsUnsafeProxyName_RedactedInEventsAndQueue(t *testing.T) {
 		require.Contains(t, normalized, `"proxy_name":"[REDACTED]"`)
 	})
 }
+
+func TestV12W3_PreSerializedUpstreamErrorsJSON_SanitizedOrDiscarded(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid_preserialized_json_runs_full_sanitization_pipeline", func(t *testing.T) {
+		svc := &OpsService{opsRepo: &opsRepoMock{}}
+		preSerialized := `[{"platform":"openai","proxy_id":42,"proxy_name":"http://bob:pw999@bad.proxy:8080?api_key=k999","upstream_status_code":502,"upstream_url":"https://alice:hunter2@api.openai.com:443/v1/responses?token=qsSecret#frag","message":"attempt failed secret=example#suffix Bearer sk-live-secret123456789","upstream_response_body":"{\"token\":\"bodyTok999\",\"l1\":{\"l2\":{\"l3\":{\"l4\":{\"l5\":{\"l6\":{\"deep\":\"bodyDeepSecret\"}}}}}}}","detail":"{\"l1\":{\"l2\":{\"l3\":{\"l4\":{\"l5\":{\"l6\":{\"deep\":\"detailDeepSecret\"}}}}}}}","kind":"http_error","unknown_secret":"rawLeakShouldDrop999"},{"platform":"openai","upstream_status_code":502,"upstream_url":"javascript://example.com/path","message":"bad scheme"},{"platform":"openai","upstream_status_code":502,"upstream_url":"https://example.com:99999/path","message":"bad port"}]`
+		entry := &OpsInsertErrorLogInput{
+			ErrorMessage:       "upstream failed",
+			UpstreamErrorsJSON: &preSerialized,
+		}
+
+		prepared, ok, err := svc.prepareErrorLogInput(context.Background(), entry)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.NotNil(t, prepared)
+		require.Nil(t, prepared.UpstreamErrors)
+		require.NotNil(t, prepared.UpstreamErrorsJSON)
+		require.True(t, json.Valid([]byte(*prepared.UpstreamErrorsJSON)))
+
+		for _, leak := range []string{
+			"bob", "pw999", "bad.proxy", "k999",
+			"alice", "hunter2", "qsSecret", "frag",
+			"example#suffix", "suffix", "sk-live-secret123456789",
+			"bodyTok999", "bodyDeepSecret", "detailDeepSecret",
+			"rawLeakShouldDrop999", "javascript://", ":99999",
+		} {
+			require.NotContains(t, *prepared.UpstreamErrorsJSON, leak)
+		}
+
+		parsed, err := ParseOpsUpstreamErrors(*prepared.UpstreamErrorsJSON)
+		require.NoError(t, err)
+		require.Len(t, parsed, 3)
+
+		require.NotNil(t, parsed[0].ProxyID)
+		require.Equal(t, int64(42), *parsed[0].ProxyID)
+		require.Equal(t, redactedProxyNameValue, parsed[0].ProxyName)
+		require.Equal(t, "https://api.openai.com:443/v1/responses", parsed[0].UpstreamURL)
+		require.Contains(t, parsed[0].Message, "secret=[REDACTED]")
+		require.Equal(t, opsRedactedMaxDepthPlaceholder, gjson.Get(parsed[0].UpstreamResponseBody, "l1.l2.l3.l4.l5.l6").String())
+		require.Equal(t, opsRedactedMaxDepthPlaceholder, gjson.Get(parsed[0].Detail, "l1.l2.l3.l4.l5.l6").String())
+
+		require.Equal(t, "", parsed[1].UpstreamURL)
+		require.Equal(t, "", parsed[2].UpstreamURL)
+	})
+
+	t.Run("malformed_or_non_array_preserialized_json_is_discarded", func(t *testing.T) {
+		svc := &OpsService{opsRepo: &opsRepoMock{}}
+		cases := []struct {
+			name string
+			raw  string
+		}{
+			{name: "raw_text_with_secret", raw: "not-json token=rawSecret123"},
+			{name: "truncated_json_array", raw: `[{"message":"Bearer sk-trunc-secret123456789`},
+			{name: "json_object_not_array", raw: `{"token":"objSecret123","upstream_url":"https://u:p@host"}`},
+			{name: "whitespace_only", raw: "   \t\n  "},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := tc.raw
+				entry := &OpsInsertErrorLogInput{
+					ErrorMessage:       "upstream failed",
+					UpstreamErrorsJSON: &raw,
+				}
+				prepared, ok, err := svc.prepareErrorLogInput(context.Background(), entry)
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.NotNil(t, prepared)
+				require.Nil(t, prepared.UpstreamErrorsJSON)
+
+				directRaw := tc.raw
+				directEntry := &OpsInsertErrorLogInput{UpstreamErrorsJSON: &directRaw}
+				require.NoError(t, sanitizeOpsUpstreamErrors(directEntry))
+				require.Nil(t, directEntry.UpstreamErrorsJSON)
+			})
+		}
+	})
+}
+
+func TestV12W3_PlainTextAndQuerySecretRedaction_DelimiterSeparation(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "free_text_secret_with_hash_redacted_completely",
+			input: "secret=example#suffix",
+			want:  "secret=[REDACTED]",
+		},
+		{
+			name:  "free_text_password_with_ampersand_redacted_completely",
+			input: "password=example&suffix",
+			want:  "password=[REDACTED]",
+		},
+		{
+			name:  "free_text_token_stops_at_comma_but_eats_hash_and_ampersand",
+			input: "token=abc#def&ghi, status=502",
+			want:  "token=[REDACTED], status=502",
+		},
+		{
+			name:  "free_text_api_key_stops_at_semicolon_but_eats_ampersand_and_hash",
+			input: "api_key=k1&k2#k3; request_id=req-9",
+			want:  "api_key=[REDACTED]; request_id=req-9",
+		},
+		{
+			name:  "url_query_preserves_subsequent_params_and_fragment",
+			input: "https://api.example.com/v1?token=abc&foo=bar#frag",
+			want:  "https://api.example.com/v1?token=[REDACTED]&foo=bar#frag",
+		},
+		{
+			name:  "bare_query_preserves_next_param",
+			input: "?token=abc&foo=bar",
+			want:  "?token=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "max_tokens_budget_field_unchanged",
+			input: "max_tokens=4096",
+			want:  "max_tokens=4096",
+		},
+		{
+			name:  "combined_free_text_query_and_max_tokens",
+			input: "err secret=example#suffix password=example&suffix url=https://api.example.com/v1?token=abc&foo=bar max_tokens=4096",
+			want:  "err secret=[REDACTED] password=[REDACTED] url=https://api.example.com/v1?token=[REDACTED]&foo=bar max_tokens=4096",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeOpsErrorText(tc.input)
+			require.Equal(t, tc.want, got)
+			// Redaction must be idempotent across write-time and read-time passes.
+			require.Equal(t, tc.want, SanitizeOpsErrorText(got))
+		})
+	}
+}
+
+func TestV12W3_SafeUpstreamURL_SchemeAllowlistAndPortValidation(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "rejects_javascript_scheme",
+			input: "javascript://example.com/path",
+			want:  "",
+		},
+		{
+			name:  "rejects_file_scheme",
+			input: "file://localhost/etc/passwd",
+			want:  "",
+		},
+		{
+			name:  "rejects_ftp_scheme",
+			input: "ftp://example.com/resource",
+			want:  "",
+		},
+		{
+			name:  "rejects_out_of_range_port_99999",
+			input: "https://example.com:99999/path",
+			want:  "",
+		},
+		{
+			name:  "rejects_port_65536",
+			input: "https://example.com:65536/path",
+			want:  "",
+		},
+		{
+			name:  "rejects_port_0",
+			input: "https://example.com:0/path",
+			want:  "",
+		},
+		{
+			name:  "rejects_empty_trailing_colon_port",
+			input: "https://example.com:/path",
+			want:  "",
+		},
+		{
+			name:  "rejects_non_numeric_port",
+			input: "https://example.com:abc/path",
+			want:  "",
+		},
+		{
+			name:  "accepts_https_with_explicit_valid_port",
+			input: "https://api.openai.com:443/v1/responses",
+			want:  "https://api.openai.com:443/v1/responses",
+		},
+		{
+			name:  "accepts_wss_realtime_url",
+			input: "wss://api.openai.com/v1/realtime",
+			want:  "wss://api.openai.com/v1/realtime",
+		},
+		{
+			name:  "lowercases_uppercase_supported_schemes",
+			input: "HTTPS://api.openai.com:443/v1/responses?token=secret#frag",
+			want:  "https://api.openai.com:443/v1/responses",
+		},
+		{
+			name:  "accepts_ws_and_http_boundary_ports",
+			input: "WS://127.0.0.1:65535/v1/realtime?auth=secret",
+			want:  "ws://127.0.0.1:65535/v1/realtime",
+		},
+		{
+			name:  "accepts_http_port_1",
+			input: "http://example.com:1/health",
+			want:  "http://example.com:1/health",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, safeUpstreamURL(tc.input))
+		})
+	}
+}

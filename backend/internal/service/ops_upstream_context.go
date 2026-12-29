@@ -771,8 +771,9 @@ func SanitizeOpsErrorBodyForQueue(raw string) (string, bool) {
 
 // safeUpstreamURL parses and rebuilds a persisted upstream URL keeping only
 // scheme, host, and path while stripping userinfo, query parameters, and
-// fragments. Unparseable or malformed credential-bearing URLs are rejected so
-// secrets cannot leak into Ops logs.
+// fragments. Only http/https/ws/wss schemes and valid TCP ports [1, 65535] are
+// accepted; unparseable, unsupported, or malformed credential-bearing URLs are
+// rejected so secrets cannot leak into Ops logs.
 func safeUpstreamURL(rawURL string) string {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" || strings.ContainsAny(rawURL, "\r\n\x00") {
@@ -785,9 +786,27 @@ func safeUpstreamURL(rawURL string) string {
 	if u.Opaque != "" || u.Scheme == "" || u.Host == "" || strings.TrimSpace(u.Hostname()) == "" {
 		return ""
 	}
-	if strings.ContainsAny(u.Host, "@\\ \t") {
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "http", "https", "ws", "wss":
+	default:
 		return ""
 	}
+	if strings.ContainsAny(u.Host, "@\\ \t") || strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+	if port := u.Port(); port != "" {
+		for i := 0; i < len(port); i++ {
+			if port[i] < '0' || port[i] > '9' {
+				return ""
+			}
+		}
+		portNum, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || portNum == 0 {
+			return ""
+		}
+	}
+	u.Scheme = scheme
 	u.User = nil
 	u.RawQuery = ""
 	u.ForceQuery = false

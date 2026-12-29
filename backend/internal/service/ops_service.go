@@ -377,12 +377,30 @@ const (
 )
 
 func sanitizeOpsUpstreamErrors(entry *OpsInsertErrorLogInput) error {
-	if entry == nil || len(entry.UpstreamErrors) == 0 {
+	if entry == nil {
 		return nil
 	}
 
-	events := make([]*OpsUpstreamErrorEvent, 0, len(entry.UpstreamErrors))
-	for _, ev := range entry.UpstreamErrors {
+	sourceEvents := entry.UpstreamErrors
+	if len(sourceEvents) == 0 {
+		if entry.UpstreamErrorsJSON == nil {
+			return nil
+		}
+		raw := strings.TrimSpace(*entry.UpstreamErrorsJSON)
+		if raw == "" {
+			entry.UpstreamErrorsJSON = nil
+			return nil
+		}
+		var decoded []*OpsUpstreamErrorEvent
+		if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+			entry.UpstreamErrorsJSON = nil
+			return nil
+		}
+		sourceEvents = decoded
+	}
+
+	events := make([]*OpsUpstreamErrorEvent, 0, len(sourceEvents))
+	for _, ev := range sourceEvents {
 		if ev != nil {
 			events = append(events, ev)
 		}
