@@ -975,3 +975,117 @@ func TestV12W3_QueryAndPlainSecretKeyAlignment_AndHyphenatedNoOverlap(t *testing
 		})
 	}
 }
+
+func TestV12W3_HyphenPrefixedCredentialRedaction_AndURLQueryBoundaries(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "cli_flag_double_hyphen_password",
+			input: "--password=example",
+			want:  "--password=[REDACTED]",
+		},
+		{
+			name:  "cli_flag_double_hyphen_password_with_ampersand",
+			input: "--password=example&suffix",
+			want:  "--password=[REDACTED]",
+		},
+		{
+			name:  "header_x_access_token",
+			input: "X-Access-Token: example",
+			want:  "X-Access-Token: [REDACTED]",
+		},
+		{
+			name:  "header_x_client_secret",
+			input: "X-Client-Secret: example",
+			want:  "X-Client-Secret: [REDACTED]",
+		},
+		{
+			name:  "header_x_proxy_authorization",
+			input: "X-Proxy-Authorization: Bearer tok123",
+			want:  "X-Proxy-Authorization: [REDACTED]",
+		},
+		{
+			name:  "query_access_token_preserves_following_param",
+			input: "?access-token=abc&foo=bar",
+			want:  "?access-token=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_x_api_key_preserves_following_param",
+			input: "?x-api-key=abc&foo=bar",
+			want:  "?x-api-key=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_custom_secret_preserves_following_param",
+			input: "?custom-secret=abc&foo=bar",
+			want:  "?custom-secret=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_custom_secret_preserves_fragment",
+			input: "?custom-secret=abc#frag",
+			want:  "?custom-secret=[REDACTED]#frag",
+		},
+		{
+			name:  "query_custom_authorization_preserves_following_param",
+			input: "?custom-authorization=abc&foo=bar",
+			want:  "?custom-authorization=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_multiple_hyphenated_and_custom_secrets_all_redacted",
+			input: "?access-token=abc&custom-secret=def&other-secret=ghi&foo=bar",
+			want:  "?access-token=[REDACTED]&custom-secret=[REDACTED]&other-secret=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_empty_hyphenated_followed_by_custom_secret",
+			input: "?access-token=&custom-secret=abc&foo=bar",
+			want:  "?access-token=&custom-secret=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_private_key_preserves_following_param",
+			input: "?private_key=abc&foo=bar",
+			want:  "?private_key=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_secret_key_preserves_following_param",
+			input: "?secret_key=abc&foo=bar",
+			want:  "?secret_key=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "query_passphrase_preserves_following_param",
+			input: "?passphrase=abc&foo=bar",
+			want:  "?passphrase=[REDACTED]&foo=bar",
+		},
+		{
+			name:  "free_text_secret_with_hash",
+			input: "secret=example#suffix",
+			want:  "secret=[REDACTED]",
+		},
+		{
+			name:  "free_text_password_with_ampersand",
+			input: "password=example&suffix",
+			want:  "password=[REDACTED]",
+		},
+		{
+			name:  "max_tokens_unchanged",
+			input: "max_tokens=4096",
+			want:  "max_tokens=4096",
+		},
+		{
+			name:  "combined_cli_url_headers_and_free_text",
+			input: "cmd --url=https://api.example.com/v1?custom-secret=abc&foo=bar#frag --password=example&suffix X-Access-Token: tok1 X-Client-Secret: sec2 max_tokens=4096",
+			want:  "cmd --url=https://api.example.com/v1?custom-secret=[REDACTED]&foo=bar#frag --password=[REDACTED] X-Access-Token: [REDACTED] X-Client-Secret: [REDACTED] max_tokens=4096",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeOpsErrorText(tc.input)
+			require.Equal(t, tc.want, got)
+			require.Equal(t, tc.want, SanitizeOpsErrorText(got))
+		})
+	}
+}

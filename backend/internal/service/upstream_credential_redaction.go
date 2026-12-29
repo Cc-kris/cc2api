@@ -34,17 +34,17 @@ const (
 
 var (
 	opsSecretGOCSPXPattern         = regexp.MustCompile(`GOCSPX-[0-9A-Za-z_-]{24,}`)
-	opsSecretAuthHeaderPattern     = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_?&-])((?:proxy[_-])?authorization)\s*[:=]\s*(?:(?:bearer|basic|token|digest|apikey)\s+)?[^\s,"';\r\n\}]+`)
+	opsSecretAuthHeaderPattern     = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_?&])((?:proxy[_-])?authorization\s*[:=]\s*)((?:(?:bearer|basic|token|digest|apikey)\s+)?[^\s,"';\r\n\}]+)`)
 	opsSecretBearerPattern         = regexp.MustCompile(`(?i)\bbearer\s+[^\s,"';\r\n\}]+`)
 	opsSecretCookieHeaderPattern   = regexp.MustCompile(`(?i)\b((?:set-)?cookie)\s*:\s*[^\r\n"]+`)
-	opsSecretAPIKeyHeaderPattern   = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_?&-])(x[_-]api[_-]key|x[_-]goog[_-]api[_-]key|api-key|x[_-]auth[_-]token)\s*[:=]\s*[^\s,"';\r\n\}]+`)
+	opsSecretAPIKeyHeaderPattern   = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_?&])((?:x[_-]api[_-]key|x[_-]goog[_-]api[_-]key|api-key|x[_-]auth[_-]token)\s*[:=]\s*)([^\s,"';\r\n\}]+)`)
 	opsSecretTokenPrefixPattern    = regexp.MustCompile(`(?i)\b(?:sk|ak|pk|rk|ya29|ghp|gho|ghu|ghs|github_pat|xox[baprs])[-_.A-Za-z0-9]{8,}\b`)
 	opsSecretAWSKeyPattern         = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
 	opsSecretJWTPattern            = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{5,})?\b`)
 	opsSecretURLUserinfoPattern    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@"'<>]+@)`)
 	opsSecretQueryParamPattern     = regexp.MustCompile(`(?i)([?&](?:` + opsSecretQueryKeyNames + `)=)([^&#\s,"'<>]+)`)
 	opsSecretKeyValueQuotedPattern = regexp.MustCompile(`(?i)("(?:` + opsSecretQuotedKeyNames + `)"\s*:\s*")([^"]*)(")`)
-	opsSecretKeyValuePlainPattern  = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_?&-])(` + opsSecretPlainKeyNames + `)\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,"';\r\n\}]+)`)
+	opsSecretKeyValuePlainPattern  = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_?&])((?:` + opsSecretPlainKeyNames + `)\b\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,"';\r\n\}]+)`)
 	proxyNameCredentialPattern     = regexp.MustCompile(`(?i)\b(?:user(?:name)?|pass(?:word|wd)?|pwd|auth|cred(?:ential)?|secret|token|api[_-]?key|cookie)\s*[:=]`)
 )
 
@@ -126,6 +126,84 @@ func hasUnsafeControlBytes(s string) bool {
 	return false
 }
 
+// isInsideURLQueryParamKey reports whether keyStart falls within a URL query
+// parameter name (e.g. "token" in "?access-token=..." or "secret" in
+// "&custom-secret=...") by walking backwards over key characters [A-Za-z0-9_.-]
+// and checking if the immediately preceding byte is '?' or '&'.
+func isInsideURLQueryParamKey(s string, keyStart int) bool {
+	if keyStart <= 0 || keyStart > len(s) {
+		return false
+	}
+	i := keyStart
+	for i > 0 {
+		b := s[i-1]
+		if (b >= 'a' && b <= 'z') ||
+			(b >= 'A' && b <= 'Z') ||
+			(b >= '0' && b <= '9') ||
+			b == '_' || b == '.' || b == '-' {
+			i--
+			continue
+		}
+		return b == '?' || b == '&'
+	}
+	return false
+}
+
+// replaceSecretWithQueryBoundary redacts matches of re where:
+//   - group 1: leading boundary prefix
+//   - group 2: key and separator (e.g. "password=" or "Authorization: ")
+//   - group 3: matched credential value
+//
+// When the matched key sits inside a URL query parameter name, redaction stops
+// at the first '&' or '#' (leaving empty values intact and resuming scanning at
+// the delimiter so subsequent query secrets are also redacted). Outside URL
+// query keys (CLI flags, HTTP headers, free text), the entire matched value is
+// replaced with "[REDACTED]".
+func replaceSecretWithQueryBoundary(s string, re *regexp.Regexp) string {
+	loc := re.FindStringSubmatchIndex(s)
+	if loc == nil {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	pos := 0
+	for {
+		matchEnd := pos + loc[1]
+		keyStart := pos + loc[4]
+		keySepEnd := pos + loc[5]
+		valStart := pos + loc[6]
+		valEnd := pos + loc[7]
+
+		b.WriteString(s[pos:keySepEnd])
+
+		val := s[valStart:valEnd]
+		if isInsideURLQueryParamKey(s, keyStart) {
+			if delim := strings.IndexAny(val, "&#"); delim >= 0 {
+				if delim > 0 {
+					b.WriteString("[REDACTED]")
+				}
+				pos = valStart + delim
+			} else {
+				b.WriteString("[REDACTED]")
+				pos = matchEnd
+			}
+		} else {
+			b.WriteString("[REDACTED]")
+			pos = matchEnd
+		}
+
+		if pos >= len(s) {
+			break
+		}
+		loc = re.FindStringSubmatchIndex(s[pos:])
+		if loc == nil {
+			b.WriteString(s[pos:])
+			break
+		}
+	}
+	return b.String()
+}
+
 func redactOpsSecretStrings(value string) string {
 	if value == "" {
 		return value
@@ -135,11 +213,11 @@ func redactOpsSecretStrings(value string) string {
 	value = opsSecretURLUserinfoPattern.ReplaceAllString(value, `$1[REDACTED]@`)
 	value = opsSecretQueryParamPattern.ReplaceAllString(value, `${1}[REDACTED]`)
 	value = opsSecretCookieHeaderPattern.ReplaceAllString(value, `$1: [REDACTED]`)
-	value = opsSecretAuthHeaderPattern.ReplaceAllString(value, `${1}${2}: [REDACTED]`)
-	value = opsSecretAPIKeyHeaderPattern.ReplaceAllString(value, `${1}${2}: [REDACTED]`)
+	value = replaceSecretWithQueryBoundary(value, opsSecretAuthHeaderPattern)
+	value = replaceSecretWithQueryBoundary(value, opsSecretAPIKeyHeaderPattern)
 	value = opsSecretBearerPattern.ReplaceAllString(value, `Bearer [REDACTED]`)
 	value = opsSecretKeyValueQuotedPattern.ReplaceAllString(value, `$1[REDACTED]$3`)
-	value = opsSecretKeyValuePlainPattern.ReplaceAllString(value, `${1}${2}${3}[REDACTED]`)
+	value = replaceSecretWithQueryBoundary(value, opsSecretKeyValuePlainPattern)
 	value = opsSecretJWTPattern.ReplaceAllString(value, `[REDACTED]`)
 	value = opsSecretAWSKeyPattern.ReplaceAllString(value, `[REDACTED]`)
 	value = opsSecretTokenPrefixPattern.ReplaceAllString(value, `[REDACTED]`)
