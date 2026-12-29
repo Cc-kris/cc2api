@@ -889,6 +889,9 @@ func IsOpenCodeGoUsageAccount(account *Account) bool {
 	if account == nil || account.Type != AccountTypeAPIKey {
 		return false
 	}
+	if account.Credentials == nil && account.OpenCodeGoUsageEligible != nil {
+		return *account.OpenCodeGoUsageEligible
+	}
 	if account.IsOpenCodeGo() {
 		return account.IsOpenCodeGoPlan()
 	}
