@@ -783,7 +783,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 			msg, _ := errObj["message"].(string)
 			setOpsUpstreamError(c, http.StatusBadRequest, msg, "")
 			writeChatContentRejection(c, errObj)
-			return fmt.Errorf("upstream context window exceeded (request_id=%s): %s", requestID, msg)
+			return wrapOpenAIContextWindowError(fmt.Errorf("upstream context window exceeded (request_id=%s): %s", requestID, msg))
 		}
 		if errObj := chatContentRejectionBody(payload); errObj != nil {
 			writeChatContentRejection(c, errObj)
@@ -1027,7 +1027,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				setOpsUpstreamError(c, http.StatusBadRequest, msg, "")
 				contentRejectedBeforeOutput = !clientOutputStarted
 				writeChatContentRejection(c, errObj)
-				matchedFailure = fmt.Errorf("upstream context window exceeded (request_id=%s): %s", requestID, msg)
+				matchedFailure = wrapOpenAIContextWindowError(fmt.Errorf("upstream context window exceeded (request_id=%s): %s", requestID, msg))
 				return true
 			}
 			// Content-policy rejections are returned to the client, never failed over.
@@ -1203,7 +1203,35 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		if clientDisconnected || !shouldClassifyOpenAIUpstreamStreamReadError(err, requestCtx) {
 			return fmt.Errorf("stream usage incomplete: %w", err)
 		}
-		return newOpenAIUpstreamStreamReadError(err)
+		classifiedErr := newOpenAIUpstreamStreamReadError(err)
+		if c != nil {
+			if code, message, ok := OpenAIUpstreamStreamReadErrorDetails(classifiedErr); ok {
+				platform := PlatformOpenAI
+				accountID := int64(0)
+				accountName := ""
+				if account != nil {
+					platform = account.Platform
+					accountID = account.ID
+					accountName = account.Name
+				}
+				setOpsUpstreamError(c, http.StatusBadGateway, message, "")
+				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+					ProxyID:            opsUpstreamProxyID(account),
+					ProxyName:          opsUpstreamProxyName(account),
+					Platform:           platform,
+					AccountID:          accountID,
+					AccountName:        accountName,
+					UpstreamStatusCode: http.StatusBadGateway,
+					UpstreamRequestID:  strings.TrimSpace(requestID),
+					Kind:               "http_error",
+					Message:            message,
+				})
+				if clientOutputStarted || (c.Writer != nil && c.Writer.Written()) {
+					MarkOpsStreamFailure(c, "upstream_error", code, message, http.StatusBadGateway)
+				}
+			}
+		}
+		return classifiedErr
 	}
 	missingTerminalErr := func() (*OpenAIForwardResult, error) {
 		if requireUsage && !hasBillableGrokChatUsage(usage) {

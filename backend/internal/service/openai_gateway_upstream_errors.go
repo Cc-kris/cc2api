@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -168,6 +169,46 @@ const (
 // account-specific HTTP 413 request body limit rejection.
 func (e *UpstreamFailoverError) IsOpenAIRequestBodyTooLarge() bool {
 	return e != nil && e.Reason == openAIRequestBodyTooLargeReason
+}
+
+// openAIContextWindowError wraps deterministic upstream context-window
+// rejections (HTTP or SSE) so callers can recognize them via
+// IsOpenAIContextWindowRejection and keep scheduler account health neutral.
+type openAIContextWindowError struct {
+	cause error
+}
+
+func (e *openAIContextWindowError) Error() string {
+	if e == nil || e.cause == nil {
+		return "upstream context window exceeded"
+	}
+	return e.cause.Error()
+}
+
+func (e *openAIContextWindowError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+func wrapOpenAIContextWindowError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var existing *openAIContextWindowError
+	if errors.As(err, &existing) {
+		return err
+	}
+	return &openAIContextWindowError{cause: err}
+}
+
+// IsOpenAIContextWindowRejection reports whether err represents a deterministic
+// upstream context-window rejection (HTTP or SSE) caused by the caller's prompt
+// rather than account health.
+func IsOpenAIContextWindowRejection(err error) bool {
+	var target *openAIContextWindowError
+	return errors.As(err, &target) && target != nil
 }
 
 // isOpenAIContextWindowError reports whether an upstream error deterministically

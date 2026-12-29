@@ -17,11 +17,13 @@ const openAIRawStreamTruncatedUpstreamMessage = "Upstream Chat Completions strea
 // 终止信号（[DONE] / usage object / 非空 finish_reason）。
 type openAIRawStreamTerminalState struct {
 	// sawDataLine 表示上游至少发过一行 `data:`，即响应确实是 SSE 语义流。
-	// 非 SSE 响应体（上游对 stream 请求返回裸 JSON）不参与截断判定，保持既有透传行为。
-	sawDataLine     bool
-	sawDone         bool
-	sawUsage        bool
-	sawFinishReason bool
+	sawDataLine bool
+	// sawNonSSEContent 表示上游发过非空、非 SSE 注释/控制字段的原始载荷（如裸 JSON 透传），
+	// 独立于 clientOutputStarted 追踪，避免在 silent-refusal detector 缓冲期间误判为截断 SSE。
+	sawNonSSEContent bool
+	sawDone          bool
+	sawUsage         bool
+	sawFinishReason  bool
 }
 
 // ObserveDataLine 从单行 SSE `data:` 载荷中提取终止信号。payload 需已 TrimSpace。
@@ -34,6 +36,9 @@ func (t *openAIRawStreamTerminalState) ObserveDataLine(payload string) {
 		t.sawDone = true
 		return
 	}
+	if !gjson.Valid(payload) {
+		return
+	}
 	if usage := gjson.Get(payload, "usage"); usage.Exists() && usage.IsObject() {
 		t.sawUsage = true
 	}
@@ -41,12 +46,29 @@ func (t *openAIRawStreamTerminalState) ObserveDataLine(payload string) {
 		return
 	}
 	for _, choice := range gjson.Get(payload, "choices").Array() {
-		// finish_reason 为 null 时 String() 返回空串，不算终止。
-		if strings.TrimSpace(choice.Get("finish_reason").String()) != "" {
+		// 仅接受非空字符串类型的 finish_reason；null、数字、布尔、对象等均不算终止。
+		finishReason := choice.Get("finish_reason")
+		if finishReason.Type == gjson.String && strings.TrimSpace(finishReason.String()) != "" {
 			t.sawFinishReason = true
 			return
 		}
 	}
+}
+
+// ObserveNonDataLine 记录非 `data:` 行，区分裸 JSON 透传与空响应/纯注释或纯控制字段 SSE。
+func (t *openAIRawStreamTerminalState) ObserveNonDataLine(line string) {
+	if t == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, ":") {
+		return
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "event:") || strings.HasPrefix(lower, "id:") || strings.HasPrefix(lower, "retry:") {
+		return
+	}
+	t.sawNonSSEContent = true
 }
 
 // Terminated 表示上游给出过终止信号。
@@ -54,13 +76,17 @@ func (t *openAIRawStreamTerminalState) Terminated() bool {
 	return t != nil && (t.sawDone || t.sawUsage || t.sawFinishReason)
 }
 
-// IsTruncated 判定上游是否在任何终止信号之前结束。clientOutputStarted 用于放行
-// 非 SSE 响应体：那类响应本就没有 data: 行，既有行为是原样透传；但空 200 依然算截断。
-func (t *openAIRawStreamTerminalState) IsTruncated(clientOutputStarted bool) bool {
+// IsTruncated 判定上游是否在任何终止信号之前结束。
+// 纯非 SSE 响应体（如上游对 stream 请求返回裸 JSON）不参与截断判定，即使行仍暂存在
+// pendingLines 中；空 200、纯注释/控制字段 SSE、以及无终止块的 SSE 均判定为截断。
+func (t *openAIRawStreamTerminalState) IsTruncated() bool {
 	if t == nil || t.Terminated() {
 		return false
 	}
-	return t.sawDataLine || !clientOutputStarted
+	if t.sawDataLine {
+		return true
+	}
+	return !t.sawNonSSEContent
 }
 
 // newOpenAIRawStreamTruncatedFailoverError 处理"上游截断且尚未向客户端写出任何

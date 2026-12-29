@@ -3013,7 +3013,10 @@ const (
 	openAICodexSparkRateLimitReason     = "openai_codex_spark_rate_limit"
 )
 
-var openAIImageTryAgainPattern = regexp.MustCompile(`(?i)try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes)`)
+var (
+	openAIImageTryAgainPattern        = regexp.MustCompile(`(?i)try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes)`)
+	openAIImageModelRateLimitPattern  = regexp.MustCompile(`(?i)(?:gpt-image[a-z0-9._-]*\s+(?:rate[\s_-]*limit|limit\s+(?:reached|exceeded))|(?:rate[\s_-]*limit|limit)\s+(?:reached\s+|exceeded\s+)?(?:for\s+(?:limit\s+|model\s+)?)?[` + "`" + `"']?gpt-image)`)
+)
 
 // HandleOpenAIImageRateLimit isolates OpenAI image generation 429s to the
 // dedicated openai:image_generation scope so text requests keep using the account.
@@ -3048,18 +3051,107 @@ func isOpenAIImageRateLimitError(statusCode int, body []byte) bool {
 	if statusCode != http.StatusTooManyRequests || len(body) == 0 {
 		return false
 	}
-	lower := strings.ToLower(string(body))
+	if gjson.ValidBytes(body) {
+		codes := collectOpenAIImageErrorJSONStrings(body, "error.code", "response.error.code", "code")
+		errTypes := collectOpenAIImageErrorJSONStrings(body, "error.type", "response.error.type", "type")
+		messages := collectOpenAIImageErrorJSONStrings(body, "error.message", "response.error.message", "message")
+		if len(codes) == 0 && len(errTypes) == 0 && len(messages) == 0 {
+			return false
+		}
+		hasRateLimitSignal := false
+		for _, field := range append(codes, errTypes...) {
+			if isOpenAIImageRateLimitCodeOrType(field) {
+				return true
+			}
+			if isOpenAIRateLimitCodeOrType(field) {
+				hasRateLimitSignal = true
+			}
+		}
+		for _, msg := range messages {
+			if matchesOpenAIImageRateLimitMessage(msg, hasRateLimitSignal) {
+				return true
+			}
+		}
+		return false
+	}
+	// Non-JSON plain-text fallback: require explicit rate-limit AND image-limit
+	// wording so bare echoed prompts never trigger image_generation cooldown.
+	return matchesOpenAIImageRateLimitMessage(string(body), false)
+}
+
+func collectOpenAIImageErrorJSONStrings(body []byte, paths ...string) []string {
+	var out []string
+	for _, path := range paths {
+		res := gjson.GetBytes(body, path)
+		if res.Type != gjson.String {
+			continue
+		}
+		if v := strings.ToLower(strings.TrimSpace(res.String())); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func isOpenAIRateLimitCodeOrType(val string) bool {
+	return strings.Contains(val, "rate_limit") ||
+		strings.Contains(val, "ratelimit") ||
+		strings.Contains(val, "too_many_requests")
+}
+
+func isOpenAIImageRateLimitCodeOrType(val string) bool {
+	hasImage := strings.Contains(val, "gpt-image") ||
+		strings.Contains(val, "gpt_image") ||
+		strings.Contains(val, "image_generation") ||
+		strings.Contains(val, "input_images") ||
+		strings.Contains(val, "image_rate_limit")
+	if !hasImage {
+		return false
+	}
+	return isOpenAIRateLimitCodeOrType(val) ||
+		strings.Contains(val, "limit_exceeded") ||
+		strings.Contains(val, "limit_reached")
+}
+
+func matchesOpenAIImageRateLimitMessage(raw string, hasStructuredRateLimit bool) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return false
+	}
+	hasRateLimitPhrase := hasStructuredRateLimit ||
+		strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "rate_limit") ||
+		strings.Contains(lower, "too many requests") ||
+		strings.Contains(lower, "limit reached") ||
+		strings.Contains(lower, "limit exceeded") ||
+		strings.Contains(lower, "for limit ") ||
+		strings.Contains(lower, "input-images per min") ||
+		strings.Contains(lower, "images per min") ||
+		strings.Contains(lower, "images per minute")
+	if !hasRateLimitPhrase {
+		return false
+	}
 	for _, marker := range []string{
 		"for limit gpt-image",
 		"input-images per min",
+		"images per min",
+		"images per minute",
+		"for gpt-image",
+		"for model gpt-image",
+		"for model `gpt-image",
+		`for model "gpt-image`,
+		"for model 'gpt-image",
 		"gpt-image-2-codex",
-		"gpt-image",
+		"image generation rate limit",
+		"image_generation rate limit",
+		"image generation limit",
+		"image_generation limit",
 	} {
 		if strings.Contains(lower, marker) {
 			return true
 		}
 	}
-	return false
+	return openAIImageModelRateLimitPattern.MatchString(lower)
 }
 
 func openAIImageRateLimitResetAt(headers http.Header, body []byte) time.Time {
@@ -3085,24 +3177,37 @@ func parseOpenAIImageTryAgainCooldown(body []byte) time.Duration {
 	if len(body) == 0 {
 		return 0
 	}
-	match := openAIImageTryAgainPattern.FindSubmatch(body)
-	if len(match) != 3 {
-		return 0
+	var candidates []string
+	if gjson.ValidBytes(body) {
+		for _, path := range []string{"error.message", "response.error.message", "message"} {
+			if res := gjson.GetBytes(body, path); res.Type == gjson.String {
+				if msg := strings.TrimSpace(res.String()); msg != "" {
+					candidates = append(candidates, msg)
+				}
+			}
+		}
+	} else {
+		candidates = append(candidates, string(body))
 	}
-	value, err := strconv.ParseFloat(string(match[1]), 64)
-	if err != nil || value <= 0 {
-		return 0
+	for _, candidate := range candidates {
+		match := openAIImageTryAgainPattern.FindStringSubmatch(candidate)
+		if len(match) != 3 {
+			continue
+		}
+		value, err := strconv.ParseFloat(match[1], 64)
+		if err != nil || value <= 0 {
+			continue
+		}
+		switch strings.ToLower(match[2]) {
+		case "ms":
+			return time.Duration(value * float64(time.Millisecond))
+		case "s", "sec", "secs", "second", "seconds":
+			return time.Duration(value * float64(time.Second))
+		case "m", "min", "mins", "minute", "minutes":
+			return time.Duration(value * float64(time.Minute))
+		}
 	}
-	switch strings.ToLower(string(match[2])) {
-	case "ms":
-		return time.Duration(value * float64(time.Millisecond))
-	case "s", "sec", "secs", "second", "seconds":
-		return time.Duration(value * float64(time.Second))
-	case "m", "min", "mins", "minute", "minutes":
-		return time.Duration(value * float64(time.Minute))
-	default:
-		return 0
-	}
+	return 0
 }
 
 // HandleOpenAICodexSparkRateLimit keeps gpt-5.3-codex-spark 429 cooldowns

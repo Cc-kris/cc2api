@@ -89,7 +89,11 @@ func writeOpenAIResponseFailedRule(c *gin.Context, account *Account, passthrough
 		MarkResponseCommitted(c)
 		c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 		write(c, match.status, match.kind, match.message)
-		return match.err()
+		err := match.err()
+		if isOpenAIContextWindowError("", payload) {
+			return wrapOpenAIContextWindowError(err)
+		}
+		return err
 	}
 	return nil
 }
@@ -117,5 +121,9 @@ func writeOpenAICompatResponseFailedRule(c *gin.Context, account *Account, reque
 	if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", encoded); err == nil {
 		c.Writer.Flush()
 	}
-	return match.err()
+	err := match.err()
+	if isOpenAIContextWindowError("", payload) {
+		return wrapOpenAIContextWindowError(err)
+	}
+	return err
 }

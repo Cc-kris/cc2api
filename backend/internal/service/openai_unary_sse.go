@@ -130,9 +130,13 @@ func (s *OpenAIGatewayService) handleOpenAIUnarySSETerminalFailure(c *gin.Contex
 	if passthrough && isOpenAIContextWindowError(message, terminal.payload) {
 		setOpsUpstreamError(c, http.StatusBadGateway, message, "")
 		writeOpenAIPassthroughErrorEnvelope(c, http.StatusBadGateway, resp.Header, message)
-		return fmt.Errorf("non-streaming openai protocol error: %s", message)
+		return wrapOpenAIContextWindowError(fmt.Errorf("non-streaming openai protocol error: %s", message))
 	}
-	return s.writeOpenAINonStreamingProtocolError(resp, c, message)
+	err := s.writeOpenAINonStreamingProtocolError(resp, c, message)
+	if isOpenAIContextWindowError(message, terminal.payload) {
+		return wrapOpenAIContextWindowError(err)
+	}
+	return err
 }
 
 // A bare error is not authoritative; only explicit transient evidence warrants

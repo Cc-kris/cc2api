@@ -307,17 +307,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 			})
 			s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.StatusCode, resp.Header, respBody)
 			if s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
-				retryable, retryDelay, retryDeadline, _, retryReason := grokSameAccountRetryMetadata(account, resp.StatusCode, respBody)
-				return nil, &UpstreamFailoverError{
-					StatusCode:               resp.StatusCode,
-					ResponseBody:             respBody,
-					ResponseHeaders:          resp.Header.Clone(),
-					RetryableOnSameAccount:   retryable,
-					RequestScopedTransient:   retryable && resp.StatusCode == http.StatusTooManyRequests,
-					Reason:                   retryReason,
-					SameAccountRetryDelay:    retryDelay,
-					SameAccountRetryDeadline: retryDeadline,
-				}
+				return nil, newGrokUpstreamFailoverError(account, resp.StatusCode, resp.Header, respBody)
 			}
 			return s.handleChatCompletionsErrorResponse(resp, c, account)
 		}
@@ -508,6 +498,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 					firstTokenMs = &elapsed
 				}
 			}
+		} else {
+			terminal.ObserveNonDataLine(line)
 		}
 		refusalDetector.ObserveSSELine(line)
 
@@ -563,7 +555,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		errors.Is(scanErr, context.DeadlineExceeded) ||
 		(reqCtx != nil && reqCtx.Err() != nil)
 
-	if !clientAborted && terminal.IsTruncated(clientOutputStarted) {
+	if !clientAborted && (terminal.IsTruncated() || (scanErr != nil && !terminal.Terminated())) {
 		cause := scanErr
 		if cause == nil {
 			cause = ErrOpenAIUpstreamStreamTruncated
@@ -574,13 +566,20 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			zap.Int64("account_id", account.ID),
 			zap.String("upstream_model", upstreamModel),
 			zap.Bool("saw_sse_data", terminal.sawDataLine),
+			zap.Bool("saw_non_sse_content", terminal.sawNonSSEContent),
 			zap.Bool("client_output_started", clientOutputStarted),
 		)
 		if !clientOutputStarted {
 			return nil, newOpenAIRawStreamTruncatedFailoverError(c, account, requestID, cause)
 		}
+		classifiedErr := newOpenAIUpstreamStreamReadError(cause)
 		recordOpenAIRawStreamTruncation(c, account, requestID, cause, "http_error")
-		return resultWithUsage(), newOpenAIUpstreamStreamReadError(cause)
+		if c != nil {
+			if code, message, ok := OpenAIUpstreamStreamReadErrorDetails(classifiedErr); ok {
+				MarkOpsStreamFailure(c, "upstream_error", code, message, http.StatusBadGateway)
+			}
+		}
+		return resultWithUsage(), classifiedErr
 	}
 
 	if scanErr == nil && !clientDisconnected && !clientOutputStarted {

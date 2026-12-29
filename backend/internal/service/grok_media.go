@@ -1113,17 +1113,7 @@ func (s *OpenAIGatewayService) handleGrokMediaErrorResponse(
 		}
 	}
 	if kind == "failover" {
-		retryable, retryDelay, retryDeadline, _, retryReason := grokSameAccountRetryMetadata(account, resp.StatusCode, body)
-		return nil, &UpstreamFailoverError{
-			StatusCode:               resp.StatusCode,
-			ResponseBody:             body,
-			ResponseHeaders:          resp.Header.Clone(),
-			RetryableOnSameAccount:   retryable,
-			RequestScopedTransient:   retryable && resp.StatusCode == http.StatusTooManyRequests,
-			Reason:                   retryReason,
-			SameAccountRetryDelay:    retryDelay,
-			SameAccountRetryDeadline: retryDeadline,
-		}
+		return nil, newGrokUpstreamFailoverError(account, resp.StatusCode, resp.Header, body)
 	}
 
 	MarkResponseCommitted(c)

@@ -69,6 +69,23 @@ func grokSameAccountRetryMetadata(account *Account, statusCode int, responseBody
 	return true, 500 * time.Millisecond, time.Now().Add(30 * time.Second), 1, GrokModelCapacityFailureReason
 }
 
+// newGrokUpstreamFailoverError builds a Grok failover error while ensuring
+// RequestScopedTransient is set ONLY for narrowly classified model-capacity
+// shedding, never for ordinary pool-mode 429s.
+func newGrokUpstreamFailoverError(account *Account, statusCode int, headers http.Header, responseBody []byte) *UpstreamFailoverError {
+	retryable, retryDelay, retryDeadline, _, retryReason := grokSameAccountRetryMetadata(account, statusCode, responseBody)
+	return &UpstreamFailoverError{
+		StatusCode:               statusCode,
+		ResponseBody:             responseBody,
+		ResponseHeaders:          headers.Clone(),
+		RetryableOnSameAccount:   retryable,
+		RequestScopedTransient:   retryReason == GrokModelCapacityFailureReason,
+		Reason:                   retryReason,
+		SameAccountRetryDelay:    retryDelay,
+		SameAccountRetryDeadline: retryDeadline,
+	}
+}
+
 // isGrokModelCapacityRejection reports whether a Grok upstream response is
 // concurrency/capacity pressure rather than quota, entitlement, billing or
 // requests that the client can fix. Classification is deliberately narrow:

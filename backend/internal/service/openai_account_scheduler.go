@@ -1832,6 +1832,13 @@ func (s *OpenAIGatewayService) isOpenAIAccountTransportCompatible(account *Accou
 	return s.getOpenAIWSProtocolResolver().Resolve(account).Transport == requiredTransport
 }
 
+// ShouldSkipOpenAISchedulerFailureReport reports whether an attempt failure is
+// deterministic to the caller's request (such as exceeding the model's context
+// window) and must not penalize OpenAI account scheduler health.
+func ShouldSkipOpenAISchedulerFailureReport(err error) bool {
+	return IsOpenAIContextWindowRejection(err)
+}
+
 func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(accountID int64, success bool, firstTokenMs *int) {
 	if success {
 		s.openaiOAuth429RetryStartedAt.Delete(accountID)
@@ -1850,6 +1857,9 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(accountID int64
 // account is an eligible pool API-key account. Each attempt must call this once.
 func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResultForAccount(account *Account, success bool, firstTokenMs *int, observedErr ...error) bool {
 	if account == nil {
+		return false
+	}
+	if !success && len(observedErr) > 0 && ShouldSkipOpenAISchedulerFailureReport(observedErr[0]) {
 		return false
 	}
 	healthTripped := false

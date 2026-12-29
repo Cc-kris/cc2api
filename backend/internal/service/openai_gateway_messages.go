@@ -512,7 +512,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			// still gets exactly one replay, with no continuation attached.
 			return s.ForwardAsAnthropic(context.WithValue(ctx, openAIMessagesFullReplayKey{}, true), c, account, body, promptCacheKey, defaultMappedModel)
 		}
-		if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) {
+		if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) && !isOpenAIContextWindowError(upstreamMsg, respBody) && !isOpenAIRequestBodyTooLargeError(resp.StatusCode, upstreamMsg, respBody) {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			return nil, poolModeStatusFailover(resp, account)
 		}
@@ -546,12 +546,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 				Message:            upstreamMsg,
 				Detail:             upstreamDetail,
 			})
-			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
-			return nil, &UpstreamFailoverError{
-				StatusCode:             resp.StatusCode,
-				ResponseBody:           respBody,
-				RetryableOnSameAccount: account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody),
-			}
+			shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, upstreamModel)
+			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody))
+			return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, shouldDisable, retryableOnSameAccount)
 		}
 		// Non-failover error: return Anthropic-formatted error to client
 		return s.handleAnthropicErrorResponse(resp, c, account)
@@ -686,13 +683,14 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeMessages(ctx context.Con
 	if resp.StatusCode >= http.StatusBadRequest {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		upstreamMsg := sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(respBody))
-		if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) {
+		if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) && !isOpenAIContextWindowError(upstreamMsg, respBody) && !isOpenAIRequestBodyTooLargeError(resp.StatusCode, upstreamMsg, respBody) {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			return nil, poolModeStatusFailover(resp, account)
 		}
 		if s.shouldFailoverOpenAIUpstreamResponse(ctx, resp.StatusCode, upstreamMsg, respBody) {
-			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
-			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, ResponseHeaders: resp.Header.Clone()}
+			shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, upstreamModel)
+			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody))
+			return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, shouldDisable, retryableOnSameAccount)
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 		return s.handleAnthropicErrorResponse(resp, c, account)
@@ -955,7 +953,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	if resp.StatusCode >= http.StatusBadRequest {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		upstreamMsg := sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(respBody))
-		if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) {
+		if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) && !isOpenAIContextWindowError(upstreamMsg, respBody) && !isOpenAIRequestBodyTooLargeError(resp.StatusCode, upstreamMsg, respBody) {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			return nil, poolModeStatusFailover(resp, account)
 		}
@@ -971,8 +969,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 				Kind:               "failover",
 				Message:            upstreamMsg,
 			})
-			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
-			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, ResponseHeaders: resp.Header.Clone()}
+			shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, upstreamModel)
+			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody))
+			return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, shouldDisable, retryableOnSameAccount)
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 		return s.handleAnthropicErrorResponse(resp, c, account)
@@ -1234,6 +1233,11 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	terminal, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", requestID, func(payload []byte) error {
 		if err := writeOpenAIResponseFailedRule(c, account, false, requestID, payload, writeAnthropicError); err != nil {
 			return err
+		}
+		if msg, ok := anthropicContextWindowRejectionMessage(payload); ok {
+			setOpsUpstreamError(c, http.StatusBadRequest, msg, "")
+			writeAnthropicContextWindowRejection(c, msg)
+			return wrapOpenAIContextWindowError(fmt.Errorf("upstream context window exceeded (request_id=%s): %s", requestID, msg))
 		}
 		// No custom rule matched: an ordinary failed terminal must not become an Anthropic success.
 		return s.chatTerminalFailedFailover(c, account, requestID, payload, resp.Header)
@@ -1587,6 +1591,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	}
 
 	var matchedFailure error
+	var contextWindowRejectedBeforeCommit bool
 	// processDataLine handles a single "data: ..." SSE line from upstream.
 	processDataLine := func(payload string) bool {
 		if firstChunk {
@@ -1622,6 +1627,14 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		if event.Type == "response.failed" && !clientDisconnected {
 			matchedFailure = writeOpenAICompatResponseFailedRule(c, account, requestID, []byte(payload), true, writeAnthropicError)
 			if matchedFailure != nil {
+				return true
+			}
+			// Context window rejections are deterministic client errors, never failed over.
+			if msg, ok := anthropicContextWindowRejectionMessage([]byte(payload)); ok {
+				setOpsUpstreamError(c, http.StatusBadRequest, msg, "")
+				contextWindowRejectedBeforeCommit = c == nil || c.Writer == nil || !c.Writer.Written()
+				writeAnthropicContextWindowRejection(c, msg)
+				matchedFailure = wrapOpenAIContextWindowError(fmt.Errorf("upstream context window exceeded (request_id=%s): %s", requestID, msg))
 				return true
 			}
 			// No custom rule matched: stop before converting the failed terminal
@@ -1683,7 +1696,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	// finalizeStream sends any remaining Anthropic events and returns the result.
 	finalizeStream := func() (*OpenAIForwardResult, error) {
 		if matchedFailure != nil {
-			if !c.Writer.Written() {
+			if !c.Writer.Written() || contextWindowRejectedBeforeCommit {
 				return nil, matchedFailure
 			}
 			return resultWithUsage(), matchedFailure
@@ -1927,6 +1940,48 @@ func writeAnthropicError(c *gin.Context, statusCode int, errType, message string
 	})
 	if !wasWritten {
 		MarkResponseCommitted(c)
+	}
+}
+
+func anthropicContextWindowRejectionMessage(payload []byte) (string, bool) {
+	msg := extractOpenAISSEErrorMessage(payload)
+	if !isOpenAIContextWindowError(msg, payload) {
+		return "", false
+	}
+	if msg == "" {
+		msg = "The input exceeds the context window"
+	}
+	return msg, true
+}
+
+// writeAnthropicContextWindowRejection writes a deterministic context-window
+// error in Anthropic format and marks the response committed. Before any byte
+// is written it returns HTTP 400 JSON; after SSE headers/output have started
+// it emits a single protocol-correct Anthropic SSE error event.
+func writeAnthropicContextWindowRejection(c *gin.Context, message string) {
+	if c == nil || c.Writer == nil {
+		return
+	}
+	MarkResponseCommitted(c)
+	if !c.Writer.Written() {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"type": "error",
+			"error": gin.H{
+				"type":    "invalid_request_error",
+				"message": message,
+			},
+		})
+		return
+	}
+	encoded, _ := json.Marshal(gin.H{
+		"type": "error",
+		"error": gin.H{
+			"type":    "invalid_request_error",
+			"message": message,
+		},
+	})
+	if _, err := fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", encoded); err == nil {
+		c.Writer.Flush()
 	}
 }
 

@@ -4802,14 +4802,19 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				continue
 			}
 		}
+		var errBodyReadErr error
+		isCompactPreCommit := isExplicitOpenAICompactRequest(c, body) && !openAIUnarySSEAlreadyCommitted(c) && (c == nil || c.Writer == nil || !c.Writer.Written())
 		if resp.StatusCode == http.StatusBadRequest || (resp.StatusCode == http.StatusNotFound &&
 			s.resolveOpenAICompactFallbackTarget(c, account, reqModel, body, compactRetried) != "") {
 			errBody, readErr := s.readUpstreamErrorBodyWithError(resp)
 			_ = resp.Body.Close()
+			if readErr != nil {
+				errBodyReadErr = readErr
+			}
 			if readErr == nil && retryCompact(resp, resp.StatusCode, errBody) {
 				continue
 			}
-			if readErr != nil && resp.StatusCode == http.StatusBadRequest && !requestRecoveryRetried {
+			if readErr != nil && (isCompactPreCommit || (resp.StatusCode == http.StatusBadRequest && !requestRecoveryRetried)) {
 				return nil, readErr
 			}
 			resp.Body = io.NopCloser(bytes.NewReader(errBody))
@@ -4852,6 +4857,12 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			// error body for existing passthrough policy when no code matched.
 			errBody, readErr := s.readUpstreamErrorBodyWithError(resp)
 			_ = resp.Body.Close()
+			if readErr != nil {
+				errBodyReadErr = readErr
+				if isCompactPreCommit {
+					return nil, readErr
+				}
+			}
 			if readErr == nil {
 				if accessErr := s.handleOpenAIHTTPAccessState(ctx, c, account, resp, errBody, true); accessErr != nil {
 					return nil, accessErr
@@ -4881,6 +4892,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 					// Keep the 400 and the actionable context-window explanation without
 					// exposing provider-supplied text to the caller.
 					writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, resp.Header, "The input exceeds the context window")
+					return nil, wrapOpenAIContextWindowError(fmt.Errorf("upstream rejected request: %d", resp.StatusCode))
 				} else if !writeOpenAICompactSSEBridge(c, resp.StatusCode, errBody) {
 					// Every other non-failover 400 here is a deterministic client fault:
 					// structured and message-only bodies both collapse into the generic
@@ -4895,8 +4907,14 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			resp.Body = io.NopCloser(bytes.NewReader(errBody))
 		}
 		if resp.StatusCode >= 400 {
-			errBody, _ := s.readUpstreamErrorBodyWithError(resp)
+			errBody, readErr := s.readUpstreamErrorBodyWithError(resp)
 			_ = resp.Body.Close()
+			if readErr == nil {
+				readErr = errBodyReadErr
+			}
+			if readErr != nil && isExplicitOpenAICompactRequest(c, body) && !openAIUnarySSEAlreadyCommitted(c) && (c == nil || c.Writer == nil || !c.Writer.Written()) {
+				return nil, readErr
+			}
 			resp.Body = io.NopCloser(bytes.NewReader(errBody))
 			if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(errBody) && !isOpenAIContextWindowError("", errBody) && !isOpenAIRequestBodyTooLargeError(resp.StatusCode, "", errBody) {
 				return nil, poolModeStatusFailover(resp, account)
@@ -5363,7 +5381,11 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	})
 
 	writeSanitizedOpenAIPassthroughError(c, resp.StatusCode, resp.Header)
-	return fmt.Errorf("upstream error: %d (client response sanitized)", resp.StatusCode)
+	err := fmt.Errorf("upstream error: %d (client response sanitized)", resp.StatusCode)
+	if isOpenAIContextWindowError(upstreamMsg, body) {
+		return wrapOpenAIContextWindowError(err)
+	}
+	return err
 }
 
 func isOpenAIPassthroughAllowedRequestHeader(lowerKey string, allowTimeoutHeaders bool) bool {
@@ -5927,6 +5949,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	terminalEventType := ""
 	var billingPayload []byte
 	sawFailedEvent := false
+	sawContextWindowFailure := false
 	failedMessage := ""
 	clientOutputStarted := false
 	responseID := ""
@@ -6124,6 +6147,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					continue
 				}
 				failedMessage = extractOpenAISSEErrorMessage(dataBytes)
+				if isOpenAIContextWindowError(failedMessage, dataBytes) {
+					sawContextWindowFailure = true
+				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
 				if !outputStarted {
 					// Account access state is an account-level fact and outranks a
@@ -6151,6 +6177,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			}
 			if eventType == "error" && !sawFailedEvent {
 				message := extractOpenAISSEErrorMessage(dataBytes)
+				if isOpenAIContextWindowError(message, dataBytes) {
+					sawContextWindowFailure = true
+				}
 				if !openAIStreamClientOutputStarted(c, clientOutputStarted) && !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, message) {
 					return resultWithUsage(), s.newOpenAIStreamFailoverErrorWithModel(c, account, true, upstreamRequestID, dataBytes, message, mappedModel, resp.Header)
 				}
@@ -6251,7 +6280,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		if clientOutputStarted && !clientDisconnected {
 			MarkResponseCommitted(c)
 		}
-		return resultWithUsage(), errors.New("upstream stream ended after an error event")
+		err := errors.New("upstream stream ended after an error event")
+		if sawContextWindowFailure {
+			err = wrapOpenAIContextWindowError(err)
+		}
+		return resultWithUsage(), err
 	}
 	if err := documentScanner.Err(); err != nil {
 		if (sawDone || sawTerminalEvent) && !sawFailedEvent {
@@ -6259,7 +6292,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			return resultWithUsage(), nil
 		}
 		if sawFailedEvent {
-			return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
+			failErr := fmt.Errorf("upstream response failed: %s", failedMessage)
+			if sawContextWindowFailure {
+				failErr = wrapOpenAIContextWindowError(failErr)
+			}
+			return resultWithUsage(), failErr
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
@@ -6295,7 +6332,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		return resultWithUsage(), fmt.Errorf("stream read error: %w", err)
 	}
 	if sawFailedEvent {
-		return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
+		failErr := fmt.Errorf("upstream response failed: %s", failedMessage)
+		if sawContextWindowFailure {
+			failErr = wrapOpenAIContextWindowError(failErr)
+		}
+		return resultWithUsage(), failErr
 	}
 	if len(bareErrorPayload) > 0 && !isOpenAIStreamAccountAccessState(account, bareErrorPayload) {
 		// The bare error never became an authoritative terminal. Apply the
@@ -6329,7 +6370,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 		flushPendingOutput()
 		sawFailedEvent = true
-		return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
+		failErr := fmt.Errorf("upstream response failed: %s", failedMessage)
+		if sawContextWindowFailure {
+			failErr = wrapOpenAIContextWindowError(failErr)
+		}
+		return resultWithUsage(), failErr
 	}
 	if !clientDisconnected && !sawDone && !sawTerminalEvent && ctx.Err() == nil {
 		logger.FromContext(ctx).With(
@@ -6941,10 +6986,16 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		if upstreamMsg == "" {
 			upstreamMsg = errMsg
 		}
+		var err error
 		if upstreamMsg == "" {
-			return nil, fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
+			err = fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
+		} else {
+			err = fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, upstreamMsg)
 		}
-		return nil, fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, upstreamMsg)
+		if isOpenAIContextWindowError(upstreamMsg, body) {
+			return nil, wrapOpenAIContextWindowError(err)
+		}
+		return nil, err
 	}
 
 	// Check custom error codes
@@ -6968,10 +7019,16 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 				"message": "Upstream gateway error",
 			},
 		})
+		var err error
 		if upstreamMsg == "" {
-			return nil, fmt.Errorf("upstream error: %d (not in custom error codes)", resp.StatusCode)
+			err = fmt.Errorf("upstream error: %d (not in custom error codes)", resp.StatusCode)
+		} else {
+			err = fmt.Errorf("upstream error: %d (not in custom error codes) message=%s", resp.StatusCode, upstreamMsg)
 		}
-		return nil, fmt.Errorf("upstream error: %d (not in custom error codes) message=%s", resp.StatusCode, upstreamMsg)
+		if isOpenAIContextWindowError(upstreamMsg, body) {
+			return nil, wrapOpenAIContextWindowError(err)
+		}
+		return nil, err
 	}
 
 	// Handle upstream error (mark account status)
@@ -7015,7 +7072,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 				},
 			})
 		}
-		return nil, fmt.Errorf("upstream rejected request: %d", resp.StatusCode)
+		return nil, wrapOpenAIContextWindowError(fmt.Errorf("upstream rejected request: %d", resp.StatusCode))
 	}
 	if isOpenAIDeterministicClientError(resp.StatusCode) {
 		if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
@@ -7124,10 +7181,16 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		if upstreamMsg == "" {
 			upstreamMsg = errMsg
 		}
+		var err error
 		if upstreamMsg == "" {
-			return nil, fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
+			err = fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
+		} else {
+			err = fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, upstreamMsg)
 		}
-		return nil, fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, upstreamMsg)
+		if isOpenAIContextWindowError(upstreamMsg, body) {
+			return nil, wrapOpenAIContextWindowError(err)
+		}
+		return nil, err
 	}
 
 	// Check custom error codes — if the account does not handle this status,
@@ -7147,10 +7210,16 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		})
 		MarkResponseCommitted(c)
 		writeError(c, http.StatusInternalServerError, "api_error", "Upstream gateway error")
+		var err error
 		if upstreamMsg == "" {
-			return nil, fmt.Errorf("upstream error: %d (not in custom error codes)", resp.StatusCode)
+			err = fmt.Errorf("upstream error: %d (not in custom error codes)", resp.StatusCode)
+		} else {
+			err = fmt.Errorf("upstream error: %d (not in custom error codes) message=%s", resp.StatusCode, upstreamMsg)
 		}
-		return nil, fmt.Errorf("upstream error: %d (not in custom error codes) message=%s", resp.StatusCode, upstreamMsg)
+		if isOpenAIContextWindowError(upstreamMsg, body) {
+			return nil, wrapOpenAIContextWindowError(err)
+		}
+		return nil, err
 	}
 
 	// Track rate limits and decide whether to trigger secondary failover.
@@ -7179,6 +7248,11 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 			ResponseBody:           body,
 			RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 		}
+	}
+
+	if isOpenAIContextWindowError(upstreamMsg, body) {
+		writeError(c, resp.StatusCode, "invalid_request_error", upstreamMsg)
+		return nil, wrapOpenAIContextWindowError(fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg))
 	}
 
 	// Map status code to error type and write response
@@ -7326,6 +7400,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	terminalEventType := ""
 	var billingPayload []byte
 	sawFailedEvent := false
+	sawContextWindowFailure := false
 	failedMessage := ""
 	clientOutputStarted := false
 	synthesizeBareError := account.IsOpenAIOAuthLike()
@@ -7485,7 +7560,11 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			if clientOutputStarted && !clientDisconnected {
 				MarkResponseCommitted(c)
 			}
-			return resultWithUsage(), errors.New("upstream stream ended after an error event")
+			err := errors.New("upstream stream ended after an error event")
+			if sawContextWindowFailure {
+				err = wrapOpenAIContextWindowError(err)
+			}
+			return resultWithUsage(), err
 		}
 		if sawTerminalEvent && !sawFailedEvent {
 			s.clearOpenAIProxyStreamDisconnect(account)
@@ -7517,7 +7596,11 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
 		}
 		if sawFailedEvent {
-			return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
+			failErr := fmt.Errorf("upstream response failed: %s", failedMessage)
+			if sawContextWindowFailure {
+				failErr = wrapOpenAIContextWindowError(failErr)
+			}
+			return resultWithUsage(), failErr
 		}
 		logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, terminalEventType, clientDisconnected)
 		return resultWithUsage(), nil
@@ -7762,6 +7845,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			}
 			if eventType == "error" && !sawFailedEvent {
 				message := extractOpenAISSEErrorMessage(dataBytes)
+				if isOpenAIContextWindowError(message, dataBytes) {
+					sawContextWindowFailure = true
+				}
 				if !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, message) {
 					if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
 						streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, dataBytes, message, mappedModel, resp.Header)
@@ -7791,6 +7877,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				bareErrorPayload = nil
 				bareErrorSideEffectsPending = false
 				failedMessage = extractOpenAISSEErrorMessage(dataBytes)
+				if isOpenAIContextWindowError(failedMessage, dataBytes) {
+					sawContextWindowFailure = true
+				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
 				if !outputStarted {
 					// Account access state is an account-level fact and outranks a

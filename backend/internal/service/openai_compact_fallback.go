@@ -251,7 +251,11 @@ func (s *OpenAIGatewayService) finishOpenAICompactFallbackSignal(c *gin.Context,
 	writeOpenAIJSONResponse(c, http.StatusBadRequest, gin.H{"error": gin.H{
 		"type": openAIUpstreamClientErrorFallbackType, "code": code, "message": clientMessage,
 	}})
-	return errors.New(clientMessage)
+	err := errors.New(clientMessage)
+	if code == "context_length_exceeded" || isOpenAIContextWindowError(clientMessage, signal.payload) {
+		return wrapOpenAIContextWindowError(err)
+	}
+	return err
 }
 
 // Use only recognized structured reasons. Do not echo upstream messages, params,
