@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -544,11 +545,11 @@ func appendOpsUpstreamError(c *gin.Context, ev OpsUpstreamErrorEvent) {
 	ev.UpstreamRequestID = strings.TrimSpace(ev.UpstreamRequestID)
 	ev.UpstreamResponseBody = strings.TrimSpace(ev.UpstreamResponseBody)
 	ev.Kind = strings.TrimSpace(ev.Kind)
-	ev.UpstreamURL = strings.TrimSpace(ev.UpstreamURL)
+	ev.UpstreamURL = safeUpstreamURL(ev.UpstreamURL)
 	ev.Message = strings.TrimSpace(ev.Message)
 	ev.Detail = strings.TrimSpace(ev.Detail)
 	if ev.Message != "" {
-		ev.Message = sanitizeUpstreamErrorMessage(ev.Message)
+		ev.Message = SanitizeOpsErrorText(ev.Message)
 	}
 
 	var existing []*OpsUpstreamErrorEvent
@@ -588,7 +589,7 @@ func opsUpstreamProxyAttribution(account *Account) (*int64, string) {
 		return nil, opsProxyNameUnknown
 	}
 	proxyID := account.Proxy.ID
-	name := strings.TrimSpace(account.Proxy.Name)
+	name := SanitizeProxyNameForLog(account.Proxy.Name)
 	if name == "" {
 		name = opsProxyNameUnnamed
 	}
@@ -644,6 +645,7 @@ func normalizeOpsUpstreamProxyAttribution(ev *OpsUpstreamErrorEvent) {
 	}
 	ev.ProxyName = strings.TrimSpace(ev.ProxyName)
 	if ev.ProxyID != nil {
+		ev.ProxyName = SanitizeProxyNameForLog(ev.ProxyName)
 		if ev.ProxyName == "" {
 			ev.ProxyName = opsProxyNameUnnamed
 		}
@@ -742,6 +744,8 @@ func normalizeOpsUpstreamErrorsJSON(raw string) (string, error) {
 		case hasValidID:
 			if proxyName == "" {
 				out, err = sjson.Set(out, prefix+"proxy_name", opsProxyNameUnnamed)
+			} else if sanitized := SanitizeProxyNameForLog(proxyName); sanitized != proxyName {
+				out, err = sjson.Set(out, prefix+"proxy_name", sanitized)
 			}
 		case proxyName == opsProxyNameDirect:
 			if !proxyID.Exists() || proxyID.Type != gjson.Null {
@@ -765,18 +769,29 @@ func SanitizeOpsErrorBodyForQueue(raw string) (string, bool) {
 	return sanitizeErrorBodyForStorage(raw, OpsErrorLogQueueBodyMaxBytes)
 }
 
-// safeUpstreamURL returns scheme + host + path from a URL, stripping query/fragment
-// to avoid leaking sensitive query parameters (e.g. OAuth tokens).
+// safeUpstreamURL parses and rebuilds a persisted upstream URL keeping only
+// scheme, host, and path while stripping userinfo, query parameters, and
+// fragments. Unparseable or malformed credential-bearing URLs are rejected so
+// secrets cannot leak into Ops logs.
 func safeUpstreamURL(rawURL string) string {
 	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
+	if rawURL == "" || strings.ContainsAny(rawURL, "\r\n\x00") {
 		return ""
 	}
-	if idx := strings.IndexByte(rawURL, '?'); idx >= 0 {
-		rawURL = rawURL[:idx]
+	u, err := url.Parse(rawURL)
+	if err != nil || u == nil {
+		return ""
 	}
-	if idx := strings.IndexByte(rawURL, '#'); idx >= 0 {
-		rawURL = rawURL[:idx]
+	if u.Opaque != "" || u.Scheme == "" || u.Host == "" || strings.TrimSpace(u.Hostname()) == "" {
+		return ""
 	}
-	return rawURL
+	if strings.ContainsAny(u.Host, "@\\ \t") {
+		return ""
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
 }

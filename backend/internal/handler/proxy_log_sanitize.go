@@ -3,19 +3,13 @@ package handler
 import (
 	"net"
 	"net/url"
-	"regexp"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"go.uber.org/zap"
 )
 
-const (
-	maxSanitizedProxyNameLen = 128
-	redactedProxyNameValue   = "[REDACTED]"
-)
-
-var proxyNameCredentialPattern = regexp.MustCompile(`(?i)\b(?:user(?:name)?|pass(?:word|wd)?|pwd|auth|cred(?:ential)?|secret|token|api[_-]?key|cookie)\s*[:=]`)
+const redactedProxyNameValue = "[REDACTED]"
 
 // appendSanitizedProxyLogFields appends credential-free proxy location fields
 // to structured failover/error logs. It extracts and validates only a clean
@@ -116,19 +110,9 @@ func isValidProxyLogHostname(host string) bool {
 // sanitizeProxyNameForLog preserves ordinary human-readable proxy labels while
 // redacting names that embed URLs, userinfo, headers, tokens, or credentials.
 func sanitizeProxyNameForLog(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	name := service.SanitizeProxyNameForLog(raw)
+	if name == "" {
 		return "", false
 	}
-	if strings.Contains(trimmed, "://") ||
-		strings.ContainsAny(trimmed, "@\r\n\x00") ||
-		(strings.Contains(trimmed, "?") && strings.Contains(trimmed, "=")) ||
-		proxyNameCredentialPattern.MatchString(trimmed) ||
-		service.SanitizeOpsErrorText(trimmed) != trimmed {
-		return redactedProxyNameValue, true
-	}
-	if len(trimmed) > maxSanitizedProxyNameLen {
-		return truncateString(trimmed, maxSanitizedProxyNameLen), true
-	}
-	return trimmed, true
+	return name, true
 }

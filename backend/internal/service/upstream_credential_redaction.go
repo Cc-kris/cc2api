@@ -10,7 +10,12 @@ import (
 
 const maxGeminiCredentialJSONDepth = 6
 
-const opsRedactedNonJSONPlaceholder = "[REDACTED_NON_JSON_PAYLOAD]"
+const (
+	opsRedactedNonJSONPlaceholder  = "[REDACTED_NON_JSON_PAYLOAD]"
+	opsRedactedMaxDepthPlaceholder = "[REDACTED_MAX_DEPTH]"
+	maxSanitizedProxyNameLen       = 128
+	redactedProxyNameValue         = "[REDACTED]"
+)
 
 var geminiCredentialPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`AQ\.Ab[0-9A-Za-z_-]{40,}`),
@@ -18,19 +23,42 @@ var geminiCredentialPatterns = []*regexp.Regexp{
 }
 
 var (
-	opsSecretGOCSPXPattern          = regexp.MustCompile(`GOCSPX-[0-9A-Za-z_-]{24,}`)
-	opsSecretAuthHeaderPattern      = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization)\s*[:=]\s*(?:(?:bearer|basic|token|digest|apikey)\s+)?[^\s,"';\r\n\}]+`)
-	opsSecretBearerPattern          = regexp.MustCompile(`(?i)\bbearer\s+[^\s,"';\r\n\}]+`)
-	opsSecretCookieHeaderPattern    = regexp.MustCompile(`(?i)\b((?:set-)?cookie)\s*:\s*[^\r\n"]+`)
-	opsSecretAPIKeyHeaderPattern    = regexp.MustCompile(`(?i)\b(x-api-key|x-goog-api-key|api-key|x-auth-token)\s*[:=]\s*[^\s,"';\r\n\}]+`)
-	opsSecretTokenPrefixPattern     = regexp.MustCompile(`(?i)\b(?:sk|ak|pk|rk|ya29|ghp|gho|ghu|ghs|github_pat|xox[baprs])[-_.A-Za-z0-9]{8,}\b`)
-	opsSecretAWSKeyPattern          = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
-	opsSecretJWTPattern             = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{5,})?\b`)
-	opsSecretURLUserinfoPattern     = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@"'<>]+@)`)
-	opsSecretQueryParamPattern      = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|secret|client[_-]?secret|password|passwd|auth|authorization|sig|signature|session(?:[_-]?id|[_-]?token)?|cookie)=)([^&#\s,"']+)`)
-	opsSecretKeyValueQuotedPattern  = regexp.MustCompile(`(?i)("(?:api_key|apikey|access_token|refresh_token|id_token|session_token|client_secret|private_key|password|passwd|passphrase|secret_key|authorization|proxy-authorization|x-api-key|x-goog-api-key|cookie|set-cookie)"\s*:\s*")([^"]*)(")`)
-	opsSecretKeyValuePlainPattern   = regexp.MustCompile(`(?i)\b(api_key|apikey|access_token|refresh_token|id_token|session_token|client_secret|private_key|password|passwd|passphrase|secret_key|cookie)\b(\s*[:=]\s*)([^\s,"';\r\n\}]+)`)
+	opsSecretGOCSPXPattern         = regexp.MustCompile(`GOCSPX-[0-9A-Za-z_-]{24,}`)
+	opsSecretAuthHeaderPattern     = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization)\s*[:=]\s*(?:(?:bearer|basic|token|digest|apikey)\s+)?[^\s,"';\r\n\}]+`)
+	opsSecretBearerPattern         = regexp.MustCompile(`(?i)\bbearer\s+[^\s,"';\r\n\}]+`)
+	opsSecretCookieHeaderPattern   = regexp.MustCompile(`(?i)\b((?:set-)?cookie)\s*:\s*[^\r\n"]+`)
+	opsSecretAPIKeyHeaderPattern   = regexp.MustCompile(`(?i)\b(x-api-key|x-goog-api-key|api-key|x-auth-token)\s*[:=]\s*[^\s,"';\r\n\}]+`)
+	opsSecretTokenPrefixPattern    = regexp.MustCompile(`(?i)\b(?:sk|ak|pk|rk|ya29|ghp|gho|ghu|ghs|github_pat|xox[baprs])[-_.A-Za-z0-9]{8,}\b`)
+	opsSecretAWSKeyPattern         = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
+	opsSecretJWTPattern            = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{5,})?\b`)
+	opsSecretURLUserinfoPattern    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@"'<>]+@)`)
+	opsSecretQueryParamPattern     = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|secret|client[_-]?secret|password|passwd|auth|authorization|sig|signature|session(?:[_-]?id|[_-]?token)?|cookie)=)([^&#\s,"']+)`)
+	opsSecretKeyValueQuotedPattern = regexp.MustCompile(`(?i)("(?:api_key|apikey|token|access_token|refresh_token|id_token|session_token|secret|client_secret|private_key|password|passwd|passphrase|secret_key|authorization|proxy-authorization|x-api-key|x-goog-api-key|cookie|set-cookie)"\s*:\s*")([^"]*)(")`)
+	opsSecretKeyValuePlainPattern  = regexp.MustCompile(`(?i)\b(api_key|apikey|token|access_token|refresh_token|id_token|session_token|secret|client_secret|private_key|password|passwd|passphrase|secret_key|cookie)\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,"';\r\n\}&#]+)`)
+	proxyNameCredentialPattern     = regexp.MustCompile(`(?i)\b(?:user(?:name)?|pass(?:word|wd)?|pwd|auth|cred(?:ential)?|secret|token|api[_-]?key|cookie)\s*[:=]`)
 )
+
+// SanitizeProxyNameForLog preserves ordinary human-readable proxy labels while
+// redacting names that embed URLs, userinfo, headers, tokens, or credentials.
+// Returns "" for empty or whitespace-only inputs.
+func SanitizeProxyNameForLog(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") ||
+		strings.ContainsAny(trimmed, "@\r\n\x00") ||
+		hasUnsafeControlBytes(trimmed) ||
+		(strings.Contains(trimmed, "?") && strings.Contains(trimmed, "=")) ||
+		proxyNameCredentialPattern.MatchString(trimmed) ||
+		SanitizeOpsErrorText(trimmed) != trimmed {
+		return redactedProxyNameValue
+	}
+	if len(trimmed) > maxSanitizedProxyNameLen {
+		return truncateString(trimmed, maxSanitizedProxyNameLen)
+	}
+	return trimmed
+}
 
 // SanitizeOpsErrorText redacts credentials, Bearer tokens, API keys, auth/cookie
 // headers, URL userinfo, and query secrets from Ops error messages and free text
@@ -111,20 +139,21 @@ func redactOpsSecretStrings(value string) string {
 func redactOpsCredentialJSON(value any, depth int) any {
 	switch typed := value.(type) {
 	case string:
-		if depth < maxGeminiCredentialJSONDepth {
-			if nested, ok := decodeGeminiCredentialJSON(strings.TrimSpace(typed)); ok {
-				switch nested.(type) {
-				case map[string]any, []any:
-					if encoded, err := json.Marshal(redactOpsCredentialJSON(nested, depth+1)); err == nil {
-						typed = string(encoded)
-					}
+		if nested, ok := decodeGeminiCredentialJSON(strings.TrimSpace(typed)); ok {
+			switch nested.(type) {
+			case map[string]any, []any:
+				if depth >= maxGeminiCredentialJSONDepth {
+					return opsRedactedMaxDepthPlaceholder
+				}
+				if encoded, err := json.Marshal(redactOpsCredentialJSON(nested, depth+1)); err == nil {
+					typed = string(encoded)
 				}
 			}
 		}
 		return redactOpsSecretStrings(typed)
 	case []any:
 		if depth >= maxGeminiCredentialJSONDepth {
-			return typed
+			return opsRedactedMaxDepthPlaceholder
 		}
 		out := make([]any, len(typed))
 		for i, item := range typed {
@@ -133,7 +162,7 @@ func redactOpsCredentialJSON(value any, depth int) any {
 		return out
 	case map[string]any:
 		if depth >= maxGeminiCredentialJSONDepth {
-			return typed
+			return opsRedactedMaxDepthPlaceholder
 		}
 		out := make(map[string]any, len(typed))
 		for key, item := range typed {
@@ -179,20 +208,21 @@ func redactGeminiCredentialText(raw string) string {
 func redactGeminiCredentialJSON(value any, depth int) any {
 	switch typed := value.(type) {
 	case string:
-		if depth < maxGeminiCredentialJSONDepth {
-			if nested, ok := decodeGeminiCredentialJSON(strings.TrimSpace(typed)); ok {
-				switch nested.(type) {
-				case map[string]any, []any:
-					if encoded, err := json.Marshal(redactGeminiCredentialJSON(nested, depth+1)); err == nil {
-						typed = string(encoded)
-					}
+		if nested, ok := decodeGeminiCredentialJSON(strings.TrimSpace(typed)); ok {
+			switch nested.(type) {
+			case map[string]any, []any:
+				if depth >= maxGeminiCredentialJSONDepth {
+					return opsRedactedMaxDepthPlaceholder
+				}
+				if encoded, err := json.Marshal(redactGeminiCredentialJSON(nested, depth+1)); err == nil {
+					typed = string(encoded)
 				}
 			}
 		}
 		return redactGeminiCredentialStrings(typed)
 	case []any:
 		if depth >= maxGeminiCredentialJSONDepth {
-			return typed
+			return opsRedactedMaxDepthPlaceholder
 		}
 		out := make([]any, len(typed))
 		for i, item := range typed {
@@ -201,7 +231,7 @@ func redactGeminiCredentialJSON(value any, depth int) any {
 		return out
 	case map[string]any:
 		if depth >= maxGeminiCredentialJSONDepth {
-			return typed
+			return opsRedactedMaxDepthPlaceholder
 		}
 		out := make(map[string]any, len(typed))
 		for key, item := range typed {

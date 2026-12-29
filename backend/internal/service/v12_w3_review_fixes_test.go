@@ -305,3 +305,318 @@ func TestV12W3_CompactSSEFailureWriter_PreservesExplicitCodeAndFallsBackWhenEmpt
 		})
 	}
 }
+
+func TestV12W3_OpsServiceQueueBoundary_RedactsTokenInEventAndTopLevelMessages(t *testing.T) {
+	t.Parallel()
+
+	var captured *OpsInsertErrorLogInput
+	svc := &OpsService{
+		opsRepo: &opsRepoMock{
+			InsertErrorLogFn: func(_ context.Context, input *OpsInsertErrorLogInput) (int64, error) {
+				captured = input
+				return 1, nil
+			},
+		},
+	}
+
+	topUpstreamMsg := "upstream rejected token=upTopSecret456 Bearer bearerTop789 status=401"
+	status := http.StatusUnauthorized
+	err := svc.RecordError(context.Background(), &OpsInsertErrorLogInput{
+		ErrorMessage:         "request failed token=topSecretTok123 max_tokens=1024 request_id=req-top",
+		UpstreamStatusCode:   &status,
+		UpstreamErrorMessage: &topUpstreamMsg,
+		UpstreamErrors: []*OpsUpstreamErrorEvent{
+			{
+				Platform:           PlatformOpenAI,
+				UpstreamStatusCode: http.StatusBadGateway,
+				Kind:               "http_error",
+				Message:            "attempt failed token=evSecret789 Authorization: Bearer evBearer111 status=502",
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, captured)
+	require.NotNil(t, captured.UpstreamErrorMessage)
+	require.NotNil(t, captured.UpstreamErrorsJSON)
+
+	for _, leak := range []string{"topSecretTok123", "upTopSecret456", "bearerTop789", "evSecret789", "evBearer111"} {
+		require.NotContains(t, captured.ErrorMessage, leak)
+		require.NotContains(t, *captured.UpstreamErrorMessage, leak)
+		require.NotContains(t, *captured.UpstreamErrorsJSON, leak)
+	}
+	require.Contains(t, captured.ErrorMessage, "token=[REDACTED]")
+	require.Contains(t, captured.ErrorMessage, "max_tokens=1024")
+	require.Contains(t, captured.ErrorMessage, "request_id=req-top")
+	require.Contains(t, *captured.UpstreamErrorMessage, "token=[REDACTED]")
+	require.Contains(t, *captured.UpstreamErrorMessage, "status=401")
+
+	parsed, err := ParseOpsUpstreamErrors(*captured.UpstreamErrorsJSON)
+	require.NoError(t, err)
+	require.Len(t, parsed, 1)
+	require.Contains(t, parsed[0].Message, "token=[REDACTED]")
+	require.Contains(t, parsed[0].Message, "status=502")
+}
+
+func TestV12W3_JSONCredentialSanitizer_FailsClosedAtMaxDepth(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nested_object_exceeding_max_depth_fails_closed", func(t *testing.T) {
+		raw := `{"l1":{"l2":{"l3":{"l4":{"l5":{"l6":{"note":"deep-nested-secret-obj","token":"deep-tok-999"}}}}}}}`
+		gotText := SanitizeOpsErrorText(raw)
+		require.True(t, json.Valid([]byte(gotText)), "got: %s", gotText)
+		require.NotContains(t, gotText, "deep-nested-secret-obj")
+		require.NotContains(t, gotText, "deep-tok-999")
+		require.Equal(t, opsRedactedMaxDepthPlaceholder, gjson.Get(gotText, "l1.l2.l3.l4.l5.l6").String())
+
+		gotBody, _ := SanitizeOpsErrorBodyForQueue(raw)
+		require.True(t, json.Valid([]byte(gotBody)), "got: %s", gotBody)
+		require.NotContains(t, gotBody, "deep-nested-secret-obj")
+		require.NotContains(t, gotBody, "deep-tok-999")
+		require.Equal(t, opsRedactedMaxDepthPlaceholder, gjson.Get(gotBody, "l1.l2.l3.l4.l5.l6").String())
+
+		gotGemini := redactGeminiCredentialText(raw)
+		require.True(t, json.Valid([]byte(gotGemini)), "got: %s", gotGemini)
+		require.NotContains(t, gotGemini, "deep-nested-secret-obj")
+		require.Equal(t, opsRedactedMaxDepthPlaceholder, gjson.Get(gotGemini, "l1.l2.l3.l4.l5.l6").String())
+	})
+
+	t.Run("nested_array_exceeding_max_depth_fails_closed", func(t *testing.T) {
+		raw := `[[[[[[["deep-nested-secret-arr"]]]]]]]`
+		got := SanitizeOpsErrorText(raw)
+		require.True(t, json.Valid([]byte(got)), "got: %s", got)
+		require.NotContains(t, got, "deep-nested-secret-arr")
+		require.Contains(t, got, opsRedactedMaxDepthPlaceholder)
+	})
+
+	t.Run("nested_json_string_at_max_depth_fails_closed", func(t *testing.T) {
+		raw := `{"l1":{"l2":{"l3":{"l4":{"l5":{"payload":"{\"signature\":\"deep-json-str-secret\"}"}}}}}}`
+		got := SanitizeOpsErrorText(raw)
+		require.True(t, json.Valid([]byte(got)), "got: %s", got)
+		require.NotContains(t, got, "deep-json-str-secret")
+		require.Equal(t, opsRedactedMaxDepthPlaceholder, gjson.Get(got, "l1.l2.l3.l4.l5.payload").String())
+	})
+}
+
+func TestV12W3_SafeUpstreamURL_AndOpsServiceQueue_StripsUserinfoQueryFragment(t *testing.T) {
+	t.Parallel()
+
+	t.Run("safeUpstreamURL_rebuilds_clean_url_and_rejects_malformed_credentials", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			input string
+			want  string
+		}{
+			{
+				name:  "strips_userinfo_query_and_fragment",
+				input: "https://user:pass@host/path?key=secret#frag",
+				want:  "https://host/path",
+			},
+			{
+				name:  "preserves_port_and_strips_credentials",
+				input: "https://alice:hunter2@api.example.com:8443/v1/messages?api_key=k1&token=t2#top",
+				want:  "https://api.example.com:8443/v1/messages",
+			},
+			{
+				name:  "handles_websocket_and_ipv6_urls",
+				input: "wss://u:p@[2001:db8::1]:8443/v1/realtime?model=gpt-5#frag",
+				want:  "wss://[2001:db8::1]:8443/v1/realtime",
+			},
+			{
+				name:  "strips_trailing_empty_query",
+				input: "https://host/path?",
+				want:  "https://host/path",
+			},
+			{
+				name:  "rejects_unparseable_credential_bearing_url",
+				input: "https://user:pass@host:badport/path?key=secret#frag",
+				want:  "",
+			},
+			{
+				name:  "rejects_opaque_credential_bearing_url",
+				input: "https:user:pass@host/path?key=secret",
+				want:  "",
+			},
+			{
+				name:  "rejects_schemeless_userinfo_url",
+				input: "//user:pass@host/path?key=secret",
+				want:  "",
+			},
+			{
+				name:  "rejects_invalid_escape_userinfo_url",
+				input: "https://user:p%ZZ@host/path?token=xyz",
+				want:  "",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := safeUpstreamURL(tc.input)
+				require.Equal(t, tc.want, got)
+				for _, leak := range []string{"user", "pass", "alice", "hunter2", "secret", "frag", "xyz"} {
+					require.NotContains(t, got, leak)
+				}
+			})
+		}
+	})
+
+	t.Run("ops_service_queue_strips_url_credentials_and_rejects_malformed_url", func(t *testing.T) {
+		var captured *OpsInsertErrorLogInput
+		svc := &OpsService{
+			opsRepo: &opsRepoMock{
+				InsertErrorLogFn: func(_ context.Context, input *OpsInsertErrorLogInput) (int64, error) {
+					captured = input
+					return 1, nil
+				},
+			},
+		}
+
+		err := svc.RecordError(context.Background(), &OpsInsertErrorLogInput{
+			ErrorMessage: "upstream failed",
+			UpstreamErrors: []*OpsUpstreamErrorEvent{
+				{
+					Platform:           PlatformAnthropic,
+					UpstreamStatusCode: http.StatusBadGateway,
+					Kind:               "http_error",
+					UpstreamURL:        "https://user:pass@host/path?key=secret#frag",
+					Message:            "first attempt",
+				},
+				{
+					Platform:           PlatformAnthropic,
+					UpstreamStatusCode: http.StatusBadGateway,
+					Kind:               "http_error",
+					UpstreamURL:        "https://alice:hunter2@host:badport/v1?token=leak999#frag2",
+					Message:            "second attempt",
+				},
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, captured)
+		require.NotNil(t, captured.UpstreamErrorsJSON)
+
+		for _, leak := range []string{"user", "pass", "key=secret", "frag", "alice", "hunter2", "leak999"} {
+			require.NotContains(t, *captured.UpstreamErrorsJSON, leak)
+		}
+
+		parsed, err := ParseOpsUpstreamErrors(*captured.UpstreamErrorsJSON)
+		require.NoError(t, err)
+		require.Len(t, parsed, 2)
+		require.Equal(t, "https://host/path", parsed[0].UpstreamURL)
+		require.Equal(t, "", parsed[1].UpstreamURL)
+	})
+}
+
+func TestV12W3_OpsUnsafeProxyName_RedactedInEventsAndQueue(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+
+	t.Run("attribution_and_append_redact_unsafe_proxy_names", func(t *testing.T) {
+		pid := int64(55)
+		unsafeNames := []string{
+			"socks5://alice:hunter2@proxy.internal:1080/path?token=tok999",
+			"egress token=secretTok123",
+			"edge Bearer sk-live-secret123456789",
+			"user:pass@proxy.internal",
+		}
+		for _, unsafe := range unsafeNames {
+			acc := &Account{
+				ID:      1,
+				ProxyID: &pid,
+				Proxy:   &Proxy{ID: pid, Name: unsafe},
+			}
+			gotID, gotName := opsUpstreamProxyAttribution(acc)
+			require.NotNil(t, gotID)
+			require.Equal(t, pid, *gotID)
+			require.Equal(t, redactedProxyNameValue, gotName, "unsafe name %q must be redacted", unsafe)
+
+			wsID, wsName := OpsUpstreamWSProxyAttribution(acc)
+			require.NotNil(t, wsID)
+			require.Equal(t, pid, *wsID)
+			require.Equal(t, redactedProxyNameValue, wsName, "WS unsafe name %q must be redacted", unsafe)
+		}
+
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		AppendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+			Platform:           PlatformOpenAI,
+			ProxyID:            &pid,
+			ProxyName:          "http://bob:pw999@egress.internal?api_key=k999",
+			UpstreamStatusCode: http.StatusBadGateway,
+			UpstreamURL:        "https://user:pass@host/path?key=secret#frag",
+			Kind:               "http_error",
+			Message:            "upstream error token=ctxSecret123",
+		})
+		rawEvents, ok := c.Get(OpsUpstreamErrorsKey)
+		require.True(t, ok)
+		events, ok := rawEvents.([]*OpsUpstreamErrorEvent)
+		require.True(t, ok)
+		require.Len(t, events, 1)
+		require.Equal(t, redactedProxyNameValue, events[0].ProxyName)
+		require.Equal(t, "https://host/path", events[0].UpstreamURL)
+		require.NotContains(t, events[0].Message, "ctxSecret123")
+	})
+
+	t.Run("ops_service_queue_redacts_unsafe_proxy_name_and_preserves_safe_names", func(t *testing.T) {
+		var captured *OpsInsertErrorLogInput
+		svc := &OpsService{
+			opsRepo: &opsRepoMock{
+				InsertErrorLogFn: func(_ context.Context, input *OpsInsertErrorLogInput) (int64, error) {
+					captured = input
+					return 1, nil
+				},
+			},
+		}
+		pid1 := int64(101)
+		pid2 := int64(102)
+		err := svc.RecordError(context.Background(), &OpsInsertErrorLogInput{
+			ErrorMessage: "failover exhausted",
+			UpstreamErrors: []*OpsUpstreamErrorEvent{
+				{
+					Platform:           PlatformOpenAI,
+					ProxyID:            &pid1,
+					ProxyName:          "socks5://alice:hunter2@proxy.bad:1080?token=proxySecret999",
+					UpstreamStatusCode: http.StatusServiceUnavailable,
+					Kind:               "failover",
+					Message:            "attempt 1",
+				},
+				{
+					Platform:           PlatformOpenAI,
+					ProxyID:            &pid2,
+					ProxyName:          "jp-tokyo-01",
+					UpstreamStatusCode: http.StatusBadGateway,
+					Kind:               "http_error",
+					Message:            "attempt 2",
+				},
+				{
+					Platform:           PlatformOpenAI,
+					ProxyID:            nil,
+					ProxyName:          opsProxyNameDirect,
+					UpstreamStatusCode: http.StatusBadGateway,
+					Kind:               "http_error",
+					Message:            "attempt 3",
+				},
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, captured)
+		require.NotNil(t, captured.UpstreamErrorsJSON)
+
+		for _, leak := range []string{"alice", "hunter2", "proxy.bad", "proxySecret999"} {
+			require.NotContains(t, *captured.UpstreamErrorsJSON, leak)
+		}
+
+		parsed, err := ParseOpsUpstreamErrors(*captured.UpstreamErrorsJSON)
+		require.NoError(t, err)
+		require.Len(t, parsed, 3)
+		require.Equal(t, redactedProxyNameValue, parsed[0].ProxyName)
+		require.Equal(t, "jp-tokyo-01", parsed[1].ProxyName)
+		require.Equal(t, opsProxyNameDirect, parsed[2].ProxyName)
+	})
+
+	t.Run("legacy_json_readback_also_redacts_unsafe_proxy_name", func(t *testing.T) {
+		legacy := `[{"platform":"openai","proxy_id":7,"proxy_name":"http://u:secretpw@bad.proxy/path?token=t1"}]`
+		normalized, err := normalizeOpsUpstreamErrorsJSON(legacy)
+		require.NoError(t, err)
+		for _, leak := range []string{"secretpw", "bad.proxy", "token=t1"} {
+			require.NotContains(t, normalized, leak)
+		}
+		require.Contains(t, normalized, `"proxy_name":"[REDACTED]"`)
+	})
+}
