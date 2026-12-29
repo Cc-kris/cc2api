@@ -186,4 +186,90 @@ func TestUsageBillingCommand_PreservesLegacyDedupRequestIDBounds(t *testing.T) {
 		require.Equal(t, normID, cmd.RequestID)
 		require.Equal(t, "client:"+rawClientID, cmd.LegacyRequestID)
 	})
+
+	t.Run("reusing normalized UsageBillingCommand with different RequestID or SkipIfAppliedRequestID discards stale legacy keys", func(t *testing.T) {
+		rawReq1 := "client:" + strings.Repeat("legacy-one-", 7)     // 84 runes
+		rawSkip1 := "gcache:create:" + strings.Repeat("skip1-", 12) // 86 runes
+		rawReq2 := "client:" + strings.Repeat("legacy-two-", 7)     // 84 runes
+		rawSkip2 := "gcache:create:" + strings.Repeat("skip2-", 12) // 86 runes
+		normReq1, legacyReq1 := NormalizeUsageBillingRequestID(rawReq1)
+		normSkip1, legacySkip1 := NormalizeUsageBillingRequestID(rawSkip1)
+		normReq2, legacyReq2 := NormalizeUsageBillingRequestID(rawReq2)
+		normSkip2, legacySkip2 := NormalizeUsageBillingRequestID(rawSkip2)
+		require.Equal(t, rawReq1, legacyReq1)
+		require.Equal(t, rawSkip1, legacySkip1)
+		require.Equal(t, rawReq2, legacyReq2)
+		require.Equal(t, rawSkip2, legacySkip2)
+		require.NotEqual(t, normReq1, normReq2)
+		require.NotEqual(t, normSkip1, normSkip2)
+
+		// Case 1: Reuse normalized command with different short IDs -> stale legacy keys must be discarded.
+		cmd := &UsageBillingCommand{
+			RequestID:              rawReq1,
+			SkipIfAppliedRequestID: rawSkip1,
+			APIKeyID:               7,
+		}
+		cmd.Normalize()
+		require.Equal(t, normReq1, cmd.RequestID)
+		require.Equal(t, rawReq1, cmd.LegacyRequestID)
+		require.Equal(t, normSkip1, cmd.SkipIfAppliedRequestID)
+		require.Equal(t, rawSkip1, cmd.LegacySkipIfAppliedRequestID)
+
+		cmd.RequestID = "req-reused-short"
+		cmd.SkipIfAppliedRequestID = "skip-reused-short"
+		cmd.Normalize()
+		require.Equal(t, "req-reused-short", cmd.RequestID)
+		require.Empty(t, cmd.LegacyRequestID)
+		require.Equal(t, "skip-reused-short", cmd.SkipIfAppliedRequestID)
+		require.Empty(t, cmd.LegacySkipIfAppliedRequestID)
+
+		// Case 2: Reuse normalized command with different pre-normalized 64-rune IDs -> stale legacy keys must be discarded.
+		cmd2 := &UsageBillingCommand{
+			RequestID:              rawReq1,
+			SkipIfAppliedRequestID: rawSkip1,
+			APIKeyID:               7,
+		}
+		cmd2.Normalize()
+		cmd2.RequestID = normReq2
+		cmd2.SkipIfAppliedRequestID = normSkip2
+		cmd2.Normalize()
+		require.Equal(t, normReq2, cmd2.RequestID)
+		require.Empty(t, cmd2.LegacyRequestID)
+		require.Equal(t, normSkip2, cmd2.SkipIfAppliedRequestID)
+		require.Empty(t, cmd2.LegacySkipIfAppliedRequestID)
+
+		// Case 3: Reuse normalized command with different >255-rune IDs -> stale legacy keys must be discarded.
+		cmd3 := &UsageBillingCommand{
+			RequestID:              rawReq1,
+			SkipIfAppliedRequestID: rawSkip1,
+			APIKeyID:               7,
+		}
+		cmd3.Normalize()
+		overReq := strings.Repeat("x", 260)
+		overSkip := strings.Repeat("y", 260)
+		cmd3.RequestID = overReq
+		cmd3.SkipIfAppliedRequestID = overSkip
+		cmd3.Normalize()
+		require.Equal(t, NormalizeUsageLogRequestID(overReq, MaxUsageLogRequestIDRunes), cmd3.RequestID)
+		require.Empty(t, cmd3.LegacyRequestID)
+		require.Equal(t, NormalizeUsageLogRequestID(overSkip, MaxUsageLogRequestIDRunes), cmd3.SkipIfAppliedRequestID)
+		require.Empty(t, cmd3.LegacySkipIfAppliedRequestID)
+
+		// Case 4: Direct pair validation retains only matching 65..255-rune legacy keys.
+		gotCanonical, gotLegacy := normalizeUsageBillingKeyPair(normReq1, "  "+rawReq1+"  ")
+		require.Equal(t, normReq1, gotCanonical)
+		require.Equal(t, rawReq1, gotLegacy)
+
+		gotCanonical, gotLegacy = normalizeUsageBillingKeyPair(normReq1, rawReq2)
+		require.Equal(t, normReq1, gotCanonical)
+		require.Empty(t, gotLegacy)
+
+		gotCanonical, gotLegacy = normalizeUsageBillingKeyPair("short-canonical", "other-short")
+		require.Equal(t, "short-canonical", gotCanonical)
+		require.Empty(t, gotLegacy)
+
+		gotCanonical, gotLegacy = normalizeUsageBillingKeyPair(normReq1, strings.Repeat("z", 256))
+		require.Equal(t, normReq1, gotCanonical)
+		require.Empty(t, gotLegacy)
+	})
 }

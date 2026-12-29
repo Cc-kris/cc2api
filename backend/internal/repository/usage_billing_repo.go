@@ -140,28 +140,45 @@ func (r *usageBillingRepository) claimUsageBillingKey(ctx context.Context, tx *s
 	// 升级前可能已按 65..255 rune 原始键落账。在写入 64-rune 规范键前先于同事务查重，
 	// 命中规范键或旧键均按幂等/冲突语义返回，避免重试双扣且不写入冗余行。
 	if cmd.LegacyRequestID != "" && cmd.LegacyRequestID != cmd.RequestID {
-		var existingFingerprint string
-		err := tx.QueryRowContext(ctx, `
+		rows, err := tx.QueryContext(ctx, `
 			SELECT request_fingerprint
-			FROM (
-				SELECT request_fingerprint
-				FROM usage_billing_dedup
-				WHERE (request_id = $1 OR request_id = $3) AND api_key_id = $2
-				UNION ALL
-				SELECT request_fingerprint
-				FROM usage_billing_dedup_archive
-				WHERE (request_id = $1 OR request_id = $3) AND api_key_id = $2
-			) existing
-			LIMIT 1
-		`, cmd.RequestID, cmd.APIKeyID, cmd.LegacyRequestID).Scan(&existingFingerprint)
-		if err == nil {
-			if strings.TrimSpace(existingFingerprint) != strings.TrimSpace(cmd.RequestFingerprint) {
-				return false, service.ErrUsageBillingRequestConflict
-			}
-			return false, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+			FROM usage_billing_dedup
+			WHERE (request_id = $1 OR request_id = $3) AND api_key_id = $2
+			UNION ALL
+			SELECT request_fingerprint
+			FROM usage_billing_dedup_archive
+			WHERE (request_id = $1 OR request_id = $3) AND api_key_id = $2
+		`, cmd.RequestID, cmd.APIKeyID, cmd.LegacyRequestID)
+		if err != nil {
 			return false, err
+		}
+		incomingFP := strings.TrimSpace(cmd.RequestFingerprint)
+		matched := false
+		conflict := false
+		for rows.Next() {
+			var existingFP string
+			if err := rows.Scan(&existingFP); err != nil {
+				_ = rows.Close()
+				return false, err
+			}
+			matched = true
+			if strings.TrimSpace(existingFP) != incomingFP {
+				conflict = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		// 必须在后续 SQL 执行前显式关闭 rows，避免 pq 驱动同连接复用报错。
+		if err := rows.Close(); err != nil {
+			return false, err
+		}
+		if conflict {
+			return false, service.ErrUsageBillingRequestConflict
+		}
+		if matched {
+			return false, nil
 		}
 	}
 

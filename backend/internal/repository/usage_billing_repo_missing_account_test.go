@@ -333,6 +333,7 @@ func TestUsageBillingRepository_LegacyDedupLookup(t *testing.T) {
 	require.Equal(t, raw80, legacy80)
 
 	const legacyLookupSQLPattern = `(?s)FROM usage_billing_dedup\s+WHERE \(request_id = \$1 OR request_id = \$3\) AND api_key_id = \$2.*UNION ALL.*FROM usage_billing_dedup_archive\s+WHERE \(request_id = \$1 OR request_id = \$3\) AND api_key_id = \$2`
+	const legacyLookupExactSQLPattern = `(?s)^\s*SELECT request_fingerprint\s+FROM usage_billing_dedup\s+WHERE \(request_id = \$1 OR request_id = \$3\) AND api_key_id = \$2\s+UNION ALL\s+SELECT request_fingerprint\s+FROM usage_billing_dedup_archive\s+WHERE \(request_id = \$1 OR request_id = \$3\) AND api_key_id = \$2\s*$`
 
 	t.Run("Apply skips charge when legacy 80-rune key already exists in active or archive dedup table", func(t *testing.T) {
 		for _, preNormalize := range []bool{false, true} {
@@ -398,6 +399,102 @@ func TestUsageBillingRepository_LegacyDedupLookup(t *testing.T) {
 		res, err := r.Apply(context.Background(), cmd)
 		require.ErrorIs(t, err, service.ErrUsageBillingRequestConflict)
 		require.Nil(t, res)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("Apply checks all active and archive rows and returns conflict when any fingerprint differs", func(t *testing.T) {
+		cmdBase := service.UsageBillingCommand{
+			RequestID:   raw80,
+			APIKeyID:    7,
+			UserID:      3,
+			AccountID:   99,
+			BalanceCost: 4.5,
+		}
+		expected := cmdBase
+		expected.Normalize()
+		conflictFP := strings.Repeat("e", 64)
+		require.NotEqual(t, expected.RequestFingerprint, conflictFP)
+
+		cases := []struct {
+			name         string
+			fingerprints []string
+		}{
+			{
+				name:         "active_canonical_matches_but_archive_legacy_conflicts",
+				fingerprints: []string{expected.RequestFingerprint, conflictFP},
+			},
+			{
+				name:         "active_legacy_conflicts_and_archive_canonical_matches",
+				fingerprints: []string{conflictFP, expected.RequestFingerprint},
+			},
+			{
+				name:         "multiple_matching_rows_before_conflicting_archive_row",
+				fingerprints: []string{expected.RequestFingerprint, expected.RequestFingerprint, conflictFP},
+			},
+			{
+				name:         "matching_row_paired_with_empty_fingerprint_row",
+				fingerprints: []string{expected.RequestFingerprint, ""},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				db, mock, err := sqlmock.New()
+				require.NoError(t, err)
+				defer func() { _ = db.Close() }()
+
+				rows := sqlmock.NewRows([]string{"request_fingerprint"})
+				for _, fp := range tc.fingerprints {
+					rows.AddRow(fp)
+				}
+
+				mock.ExpectBegin()
+				mock.ExpectQuery(legacyLookupExactSQLPattern).
+					WithArgs(norm64, int64(7), raw80).
+					WillReturnRows(rows)
+				mock.ExpectRollback()
+
+				cmd := cmdBase
+				r := &usageBillingRepository{db: db}
+				res, err := r.Apply(context.Background(), &cmd)
+				require.ErrorIs(t, err, service.ErrUsageBillingRequestConflict)
+				require.Nil(t, res)
+				require.NoError(t, mock.ExpectationsWereMet())
+			})
+		}
+	})
+
+	t.Run("Apply returns idempotent Duplicate when all active and archive rows match fingerprint", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		cmd := &service.UsageBillingCommand{
+			RequestID:   raw80,
+			APIKeyID:    7,
+			UserID:      3,
+			AccountID:   99,
+			BalanceCost: 4.5,
+		}
+		expected := *cmd
+		expected.Normalize()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(legacyLookupExactSQLPattern).
+			WithArgs(norm64, int64(7), raw80).
+			WillReturnRows(
+				sqlmock.NewRows([]string{"request_fingerprint"}).
+					AddRow(expected.RequestFingerprint).
+					AddRow(expected.RequestFingerprint),
+			)
+		mock.ExpectRollback()
+
+		r := &usageBillingRepository{db: db}
+		res, err := r.Apply(context.Background(), cmd)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.False(t, res.Applied)
+		require.True(t, res.Duplicate)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 

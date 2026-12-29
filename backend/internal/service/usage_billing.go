@@ -62,19 +62,22 @@ func NormalizeUsageBillingRequestID(raw string) (normalized, legacy string) {
 	return normalized, ""
 }
 
-func normalizeUsageBillingKeyPair(rawOrNormalized, existingLegacy string) (string, string) {
-	normalized, legacy := NormalizeUsageBillingRequestID(rawOrNormalized)
-	if normalized == "" {
+func normalizeUsageBillingKeyPair(raw, existingLegacy string) (canonical, legacy string) {
+	canonical, legacy = NormalizeUsageBillingRequestID(raw)
+	if canonical == "" {
 		return "", ""
 	}
 	if legacy != "" {
-		return normalized, legacy
+		return canonical, legacy
 	}
 	legacy = strings.TrimSpace(existingLegacy)
-	if legacy == "" || legacy == normalized || utf8.RuneCountInString(legacy) > MaxUsageBillingDedupLegacyRequestIDRunes {
-		return normalized, ""
+	if legacy == "" ||
+		legacy == canonical ||
+		utf8.RuneCountInString(legacy) > MaxUsageBillingDedupLegacyRequestIDRunes ||
+		NormalizeUsageLogRequestID(legacy, MaxUsageLogRequestIDRunes) != canonical {
+		return canonical, ""
 	}
-	return normalized, legacy
+	return canonical, legacy
 }
 
 var ErrUsageBillingRequestIDRequired = errors.New("usage billing request_id is required")
