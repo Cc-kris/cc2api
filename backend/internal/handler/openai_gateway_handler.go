@@ -3984,16 +3984,15 @@ func closeGrokWSCredentialFailure(c *gin.Context, conn *coderws.Conn) {
 }
 
 func closeOpenAIWSFailoverExhausted(c *gin.Context, conn *coderws.Conn, failoverErr *service.UpstreamFailoverError) {
+	const errorCode = "upstream_ws_failover_exhausted"
 	intendedStatus := http.StatusBadGateway
 	errorType := "upstream_error"
-	errorCode := "upstream_ws_failover_exhausted"
 	message := "upstream websocket proxy failed"
 	closeStatus := coderws.StatusInternalError
+	failoverReason := ""
 
 	if failoverErr != nil {
-		if reason := strings.TrimSpace(string(failoverErr.Reason)); reason != "" {
-			errorCode = reason
-		}
+		failoverReason = strings.TrimSpace(string(failoverErr.Reason))
 		if failoverErr.Stage == service.GatewayFailureStageAccountAuth {
 			intendedStatus = http.StatusServiceUnavailable
 			errorType = "api_error"
@@ -4019,6 +4018,15 @@ func closeOpenAIWSFailoverExhausted(c *gin.Context, conn *coderws.Conn, failover
 		}
 	}
 
+	if failoverReason != "" {
+		requestLogger(c, "handler.openai_gateway.responses").Warn(
+			"openai.websocket_failover_exhausted",
+			zap.String("error_code", errorCode),
+			zap.String("error_type", errorType),
+			zap.Int("intended_status", intendedStatus),
+			zap.String("failover_reason", failoverReason),
+		)
+	}
 	service.MarkOpsStreamFailure(c, errorType, errorCode, message, intendedStatus)
 	closeOpenAIClientWS(conn, closeStatus, message)
 }

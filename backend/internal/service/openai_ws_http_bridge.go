@@ -52,6 +52,10 @@ func setOpenAIWSHTTPBridgeToolState(c *gin.Context, state openAIWSHTTPBridgeTool
 	c.Set(openAIWSHTTPBridgeToolStateContextKey, state)
 }
 
+func hasResponsesClientToolMapping(mapping apicompat.ResponsesClientToolMapping) bool {
+	return len(mapping.CustomTools) > 0 || mapping.ToolSearch || len(mapping.NamespaceTools) > 0
+}
+
 // ResolveOpenAIWSClientFirstMessageTimeout returns the effective client ingress deadline.
 func ResolveOpenAIWSClientFirstMessageTimeout(cfg *config.Config) time.Duration {
 	seconds := config.DefaultOpenAIWSClientFirstMessageTimeoutSeconds
@@ -753,7 +757,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFailover(
 	preludeBytes := 0
 	const grokPreludeLimit = 64 << 10
 	var toolRestorer *apicompat.ResponsesClientToolStreamRestorer
-	if isGrok && hasGrokResponsesClientToolMapping(clientToolMapping) {
+	if hasResponsesClientToolMapping(clientToolMapping) {
 		toolRestorer = apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
 	}
 	mappedModel := ""
@@ -916,7 +920,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFailover(
 		if toolRestorer != nil {
 			restored, changed, restoreErr := toolRestorer.RestoreEvent(upstreamMessage)
 			if restoreErr != nil {
-				return nil, fmt.Errorf("restore Grok WS HTTP bridge client tools: %w", restoreErr)
+				return nil, fmt.Errorf("restore OpenAI WS HTTP bridge client tools: %w", restoreErr)
 			}
 			if changed {
 				messages = restored
