@@ -125,11 +125,17 @@ func TestHaiku55StrictSamplingMatrix(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(`{"model":"claude-haiku-5-5","messages":[]` + tc.extra + `}`)
-			_, err := validateNativeAnthropicIngress(body)
+			_, parseErr := ParseGatewayRequest(body, domain.PlatformAnthropic)
+			directErr := ValidateHaiku55Request(body, "claude-haiku-5-5")
+			_, ingressErr := validateNativeAnthropicIngress(body)
 			if tc.wantErr == "" {
-				require.NoError(t, err)
+				require.NoError(t, parseErr)
+				require.NoError(t, directErr)
+				require.NoError(t, ingressErr)
 			} else {
-				require.ErrorContains(t, err, tc.wantErr)
+				require.ErrorContains(t, parseErr, tc.wantErr)
+				require.ErrorContains(t, directErr, tc.wantErr)
+				require.ErrorContains(t, ingressErr, tc.wantErr)
 			}
 		})
 	}
@@ -178,8 +184,10 @@ func TestHaiku55SamplingOrderBoundary_StripConflictDoesNotBypassIngressValidatio
 
 	for _, tc := range rejectedBodies {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := validateNativeAnthropicIngress([]byte(tc.body))
-			require.ErrorContains(t, err, tc.wantErr)
+			_, parseErr := ParseGatewayRequest([]byte(tc.body), domain.PlatformAnthropic)
+			require.ErrorContains(t, parseErr, tc.wantErr)
+			_, ingressErr := validateNativeAnthropicIngress([]byte(tc.body))
+			require.ErrorContains(t, ingressErr, tc.wantErr)
 		})
 	}
 
@@ -206,6 +214,7 @@ func TestHaiku55VsSonnet55SamplingRangeAndOAuthPreserved(t *testing.T) {
 	for _, topP := range []string{"0.99", "0.995", "1"} {
 		t.Run("top_p="+topP, func(t *testing.T) {
 			body := []byte(`{"model":"claude-sonnet-5-5","top_p":` + topP + `,"messages":[]}`)
+			require.NoError(t, ValidateHaiku55Request(body, "claude-sonnet-5-5"))
 			parsed, err := validateNativeAnthropicIngress(body)
 			require.NoError(t, err)
 			oauthOut, _ := normalizeClaudeOAuthRequestBody(parsed.Body, parsed.Model, claudeOAuthNormalizeOptions{})

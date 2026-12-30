@@ -23,6 +23,9 @@ func TestValidateHaiku55RequestRegressionMatrix(t *testing.T) {
 		{"minimal effort", `{"thinking":{"type":"adaptive"},"output_config":{"effort":"minimal"}}`, "effort"},
 		{"temperature", `{"temperature":0.2}`, "temperature"},
 		{"top_p", `{"top_p":0.3}`, "top_p"},
+		{"top_p 0.995", `{"top_p":0.995}`, "non-default top_p"},
+		{"top_p 1", `{"top_p":1}`, "non-default top_p"},
+		{"top_p string", `{"top_p":"0.99"}`, "non-default top_p"},
 		{"both", `{"temperature":1,"top_p":0.99}`, "together"},
 		{"default temperature", `{"temperature":1}`, ""},
 		{"default top_p", `{"top_p":0.99}`, ""},
@@ -36,6 +39,9 @@ func TestValidateHaiku55RequestRegressionMatrix(t *testing.T) {
 				require.ErrorContains(t, err, tc.match)
 			}
 		})
+	}
+	for _, body := range []string{`{"top_p":0.99}`, `{"top_p":0.995}`, `{"top_p":1}`} {
+		require.NoError(t, ValidateHaiku55Request([]byte(body), "claude-sonnet-5-5"), body)
 	}
 	require.NoError(t, ValidateHaiku55Request([]byte(`{"thinking":{"type":"disabled"},"output_config":{"effort":"max"},"temperature":0.2}`), "claude-sonnet-4-5"))
 }
