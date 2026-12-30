@@ -48,7 +48,7 @@ func ValidateHaiku55Request(body []byte, model string) error {
 	if temperature.Exists() && (temperature.Type != gjson.Number || temperature.Float() != 1) {
 		return fmt.Errorf("claude-haiku-5-5 does not support non-default temperature")
 	}
-	if topP.Exists() && (topP.Type != gjson.Number || topP.Float() < 0.99 || topP.Float() > 1) {
+	if topP.Exists() && (topP.Type != gjson.Number || topP.Float() != 0.99) {
 		return fmt.Errorf("claude-haiku-5-5 does not support non-default top_p")
 	}
 	return nil

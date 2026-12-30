@@ -70,18 +70,9 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 	}
 
 	// Haiku 5.5 uses adaptive thinking at every reasoning effort. Unlike Opus
-	// and Sonnet 5.5, it accepts forced tool_choice. V05 requires default
-	// sampling only; this deliberately does not import V06 sampling policy.
+	// and Sonnet 5.5, it accepts forced tool_choice. Sampling parameters are
+	// already validated strictly at entry (temperature=1 or top_p=0.99, never both).
 	if isHaiku55 {
-		if req.Temperature != nil && req.TopP != nil {
-			return nil, fmt.Errorf("claude-haiku-5-5 does not allow temperature and top_p together; omit both")
-		}
-		if req.Temperature != nil && *req.Temperature != 1 {
-			return nil, fmt.Errorf("claude-haiku-5-5 does not support non-default temperature")
-		}
-		if req.TopP != nil && (*req.TopP < 0.99 || *req.TopP > 1) {
-			return nil, fmt.Errorf("claude-haiku-5-5 does not support non-default top_p")
-		}
 		effort := "medium"
 		if req.Reasoning != nil && req.Reasoning.Effort != "" {
 			effort = req.Reasoning.Effort
