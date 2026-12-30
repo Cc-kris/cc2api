@@ -68,8 +68,8 @@ func TestOAuthInputInternalMetadataCompatibility(t *testing.T) {
 			require.False(t, normalizeOpenAIOAuthResponsesCompatibilityFields(req))
 		})
 	}
-	// Legacy prompt aliases and later-turn payloads use the same boundary.
-	body := []byte(`{"prompt":[{"role":"user","content":"hello","internal_chat_message_metadata_passthrough":{}}],"previous_response_id":"resp_123"}`)
+	// Later-turn array inputs strip internal metadata using an explicit type check.
+	body := []byte(`{"input":[{"role":"user","content":"hello","internal_chat_message_metadata_passthrough":{}}],"previous_response_id":"resp_123"}`)
 	out, changed, err := normalizeOpenAIOAuthResponsesCompatibilityBody(body)
 	require.NoError(t, err)
 	require.True(t, changed)
@@ -78,5 +78,42 @@ func TestOAuthInputInternalMetadataCompatibility(t *testing.T) {
 	var req map[string]any
 	require.NoError(t, json.Unmarshal(body, &req))
 	require.True(t, normalizeOpenAIOAuthResponsesCompatibilityFields(req))
-	require.NotContains(t, req["input"].([]any)[0], "internal_chat_message_metadata_passthrough")
+	input, ok := req["input"].([]any)
+	require.True(t, ok)
+	require.NotContains(t, input[0], "internal_chat_message_metadata_passthrough")
+
+	// Legacy string prompt alias migrates to string input (not an array).
+	stringPromptBody := []byte(`{"prompt":"hello","previous_response_id":"resp_123"}`)
+	out, changed, err = normalizeOpenAIOAuthResponsesCompatibilityBody(stringPromptBody)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, "hello", gjson.GetBytes(out, "input").String())
+	require.False(t, gjson.GetBytes(out, "prompt").Exists())
+	require.Equal(t, "resp_123", gjson.GetBytes(out, "previous_response_id").String())
+	var strReq map[string]any
+	require.NoError(t, json.Unmarshal(stringPromptBody, &strReq))
+	require.True(t, normalizeOpenAIOAuthResponsesCompatibilityFields(strReq))
+	_, isSlice := strReq["input"].([]any)
+	require.False(t, isSlice)
+	inputStr, ok := strReq["input"].(string)
+	require.True(t, ok)
+	require.Equal(t, "hello", inputStr)
+
+	// Reusable prompt template objects and non-string prompts stay untouched in prompt.
+	for _, nonStringPromptBody := range []string{
+		`{"prompt":{"id":"pmpt_abc","version":"7","variables":{"topic":"ownership"}},"previous_response_id":"resp_123"}`,
+		`{"prompt":[{"role":"user","content":"hello","internal_chat_message_metadata_passthrough":{}}],"previous_response_id":"resp_123"}`,
+	} {
+		out, changed, err = normalizeOpenAIOAuthResponsesCompatibilityBody([]byte(nonStringPromptBody))
+		require.NoError(t, err)
+		require.False(t, changed)
+		require.Equal(t, nonStringPromptBody, string(out))
+		var objReq map[string]any
+		require.NoError(t, json.Unmarshal([]byte(nonStringPromptBody), &objReq))
+		require.False(t, normalizeOpenAIOAuthResponsesCompatibilityFields(objReq))
+		_, hasInput := objReq["input"]
+		require.False(t, hasInput)
+		_, hasPrompt := objReq["prompt"]
+		require.True(t, hasPrompt)
+	}
 }

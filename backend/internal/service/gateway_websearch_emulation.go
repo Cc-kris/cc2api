@@ -114,6 +114,11 @@ func shouldEmulateWebSearchFor(ctx context.Context, setting *SettingService, cha
 	if activeSearcher == nil || account == nil || setting == nil || !isOnlyWebSearchToolInBody(body) || !setting.IsWebSearchEmulationEnabled(ctx) {
 		return false
 	}
+	// OpenAI OAuth/setup-token accounts retain native search regardless of
+	// channel configuration. Only API key accounts opt into emulation.
+	if account.Platform == PlatformOpenAI && account.Type != AccountTypeAPIKey {
+		return false
+	}
 	switch account.GetWebSearchEmulationMode() {
 	case WebSearchModeEnabled:
 		return true
