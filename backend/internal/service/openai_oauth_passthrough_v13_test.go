@@ -226,7 +226,7 @@ func TestOpenAIGatewayService_APIKeyPassthrough_CompactErrorBeforeKeepaliveIsSin
 		require.NotContains(t, rec.Body.String(), "secret-upstream.example")
 	})
 
-	t.Run("client-stream compact before keepalive preserves 400 with sanitized failed SSE and no keepalive", func(t *testing.T) {
+	t.Run("client-stream compact before keepalive emits sanitized failed SSE without keepalive", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/compact", bytes.NewReader(nil))
@@ -237,9 +237,9 @@ func TestOpenAIGatewayService_APIKeyPassthrough_CompactErrorBeforeKeepaliveIsSin
 		svc := &OpenAIGatewayService{
 			cfg: &config.Config{Gateway: config.GatewayConfig{ForceCodexCLI: false}},
 			httpUpstream: &httpUpstreamRecorder{resp: &http.Response{
-				StatusCode: http.StatusBadRequest,
+				StatusCode: http.StatusForbidden,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"secret-upstream.example invalid request"}}`)),
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"secret-upstream.example access denied"}}`)),
 			}},
 		}
 		account := &Account{
@@ -251,15 +251,17 @@ func TestOpenAIGatewayService_APIKeyPassthrough_CompactErrorBeforeKeepaliveIsSin
 		_, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.2","input":"hello"}`))
 
 		require.Error(t, err)
-		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Equal(t, http.StatusBadGateway, rec.Code)
+		require.Contains(t, rec.Result().Header.Get("Content-Type"), "text/event-stream")
 		require.NotContains(t, rec.Body.String(), ": keepalive")
 		events := parseCompactBridgeSSE(t, rec.Body.String())
 		require.Len(t, events, 1)
 		require.Equal(t, "response.failed", events[0][0])
 		require.Equal(t, "failed", gjson.Get(events[0][1], "response.status").String())
 		require.Equal(t, "upstream_error", gjson.Get(events[0][1], "response.error.code").String())
-		require.Equal(t, "Upstream request failed", gjson.Get(events[0][1], "response.error.message").String())
+		require.Equal(t, "Upstream access denied", gjson.Get(events[0][1], "response.error.message").String())
 		require.NotContains(t, rec.Body.String(), "secret-upstream.example")
+		require.NotContains(t, err.Error(), "secret-upstream.example")
 	})
 }
 
@@ -276,9 +278,9 @@ func TestOpenAIGatewayService_APIKeyPassthrough_CompactErrorAfterKeepaliveIsFail
 	svc := &OpenAIGatewayService{
 		cfg: &config.Config{Gateway: config.GatewayConfig{ForceCodexCLI: false}},
 		httpUpstream: &httpUpstreamRecorder{resp: &http.Response{
-			StatusCode: http.StatusBadRequest,
+			StatusCode: http.StatusForbidden,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"secret-upstream.example invalid request"}}`)),
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"secret-upstream.example access denied"}}`)),
 		}},
 	}
 	account := &Account{
@@ -297,6 +299,7 @@ func TestOpenAIGatewayService_APIKeyPassthrough_CompactErrorAfterKeepaliveIsFail
 	require.Equal(t, "response.failed", events[0][0])
 	require.Equal(t, "failed", gjson.Get(events[0][1], "response.status").String())
 	require.Equal(t, "upstream_error", gjson.Get(events[0][1], "response.error.code").String())
-	require.Equal(t, "Upstream request failed", gjson.Get(events[0][1], "response.error.message").String())
+	require.Equal(t, "Upstream access denied", gjson.Get(events[0][1], "response.error.message").String())
 	require.NotContains(t, rec.Body.String(), "secret-upstream.example")
+	require.NotContains(t, err.Error(), "secret-upstream.example")
 }
