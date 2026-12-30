@@ -2327,6 +2327,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 			closeOpenAIClientWS(wsConn, status, reason)
 		}
 	}
+	closeClientWSFailoverExhaustedOnce := func(failoverErr *service.UpstreamFailoverError) {
+		if clientWSClosed.CompareAndSwap(false, true) {
+			closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+		}
+	}
 	var releaseAccountSlotFn func()
 	// Centralized ingress control-plane abort classification (V12-R38 / R65 / R102):
 	// checks BOTH err and context.Cause(ctx) for preemption and lease loss BEFORE
@@ -2852,6 +2857,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 
 	preemptionArmed := false
 	grokCredentialFailurePending := false
+	var lastFailoverErr *service.UpstreamFailoverError
 	// A failed first-turn HTTP/SSE bridge is still buffered: the client has seen
 	// nothing yet. Keep one request-level OAuth 429 gate and the HTTP Responses
 	// switch budget so the loop can retry a different account without a second write.
@@ -2923,6 +2929,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 				closeGrokWSCredentialFailure(c, wsConn)
 				return
 			}
+			if lastFailoverErr != nil {
+				closeClientWSFailoverExhaustedOnce(lastFailoverErr)
+				return
+			}
 			closeClientWSOnce(coderws.StatusTryAgainLater, "no available account")
 			return
 		}
@@ -2937,6 +2947,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 			if wsTeamBlocked(c) {
 				writeOpenAITeamWorkspaceWSError(ctx, wsConn)
 				closeClientWSOnce(coderws.StatusTryAgainLater, "team_workspace_deactivated")
+				return
+			}
+			if lastFailoverErr != nil {
+				closeClientWSFailoverExhaustedOnce(lastFailoverErr)
 				return
 			}
 			closeClientWSOnce(coderws.StatusTryAgainLater, "no available account")
@@ -3576,6 +3590,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 
 			releaseAccountSlot()
 
+			var failoverErr *service.UpstreamFailoverError
+			if errors.As(err, &failoverErr) && failoverErr != nil {
+				lastFailoverErr = failoverErr
+			}
+
 			teamWorkspaceResolverEnabled := h.gatewayService.IsOpenAITeamLinkedResolverEnabled(c.Request.Context())
 			teamWorkspaceBlocked := isOpenAITeamWorkspaceFailoverForAccount(account, err, teamWorkspaceResolverEnabled)
 			teamSwitchAlreadyUsed := wsTeamBlocked(c)
@@ -3632,7 +3651,15 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 					return
 				}
 			}
+			if failoverErr != nil {
+				closeClientWSFailoverExhaustedOnce(failoverErr)
+				return
+			}
 			service.MarkOpenAIWSIngressRelayFailure(ctx, c, err)
+			if _, recorded := service.GetOpsStreamError(c); !recorded {
+				closeClientWSFailoverExhaustedOnce(nil)
+				return
+			}
 			closeClientWSOnce(coderws.StatusInternalError, "upstream websocket proxy failed")
 			return
 		}
@@ -3640,6 +3667,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 		return
 	}
 
+	if lastFailoverErr != nil {
+		closeClientWSFailoverExhaustedOnce(lastFailoverErr)
+		return
+	}
 	closeClientWSOnce(coderws.StatusTryAgainLater, "upstream websocket unavailable")
 }
 
@@ -3950,6 +3981,46 @@ func closeGrokWSCredentialFailure(c *gin.Context, conn *coderws.Conn) {
 	// failure without changing the close frame or counting a recovered retry twice.
 	service.MarkOpsStreamFailure(c, "upstream_error", "account_auth", service.GrokCredentialUnavailableClientMessage, http.StatusServiceUnavailable)
 	closeOpenAIClientWS(conn, coderws.StatusTryAgainLater, service.GrokCredentialUnavailableClientMessage)
+}
+
+func closeOpenAIWSFailoverExhausted(c *gin.Context, conn *coderws.Conn, failoverErr *service.UpstreamFailoverError) {
+	intendedStatus := http.StatusBadGateway
+	errorType := "upstream_error"
+	errorCode := "upstream_ws_failover_exhausted"
+	message := "upstream websocket proxy failed"
+	closeStatus := coderws.StatusInternalError
+
+	if failoverErr != nil {
+		if reason := strings.TrimSpace(string(failoverErr.Reason)); reason != "" {
+			errorCode = reason
+		}
+		if failoverErr.Stage == service.GatewayFailureStageAccountAuth {
+			intendedStatus = http.StatusServiceUnavailable
+			errorType = "api_error"
+			message = service.GrokCredentialUnavailableClientMessage
+			closeStatus = coderws.StatusTryAgainLater
+		} else {
+			switch failoverErr.StatusCode {
+			case http.StatusTooManyRequests:
+				intendedStatus = http.StatusTooManyRequests
+				errorType = "rate_limit_error"
+				message = "upstream rate limit exceeded, please retry later"
+				closeStatus = coderws.StatusTryAgainLater
+			case 529, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				intendedStatus = failoverErr.StatusCode
+				message = "upstream service temporarily unavailable"
+				closeStatus = coderws.StatusTryAgainLater
+			case http.StatusUnauthorized, http.StatusForbidden:
+				intendedStatus = failoverErr.StatusCode
+				errorType = "authentication_error"
+				message = "upstream websocket authentication failed"
+				closeStatus = coderws.StatusPolicyViolation
+			}
+		}
+	}
+
+	service.MarkOpsStreamFailure(c, errorType, errorCode, message, intendedStatus)
+	closeOpenAIClientWS(conn, closeStatus, message)
 }
 
 func shouldRetryGrokWSCredentialFailure(err error, attempt int, canMove bool) bool {
