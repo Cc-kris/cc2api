@@ -38,7 +38,7 @@ func TestV13R34_WSFailoverExhausted_MarksOpsStreamFailureByErrorClass(t *testing
 			wantCloseStatus: coderws.StatusInternalError,
 		},
 		{
-			name: "account_auth_records_503_and_reason",
+			name: "account_auth_records_503_with_fixed_exhausted_code",
 			failoverErr: &service.UpstreamFailoverError{
 				Stage:             service.GatewayFailureStageAccountAuth,
 				Scope:             service.GatewayFailureScopeAccount,
@@ -48,7 +48,7 @@ func TestV13R34_WSFailoverExhausted_MarksOpsStreamFailureByErrorClass(t *testing
 			},
 			wantStatus:      http.StatusServiceUnavailable,
 			wantErrType:     "api_error",
-			wantErrCode:     string(service.GrokCredentialReasonRevoked),
+			wantErrCode:     "upstream_ws_failover_exhausted",
 			wantMessage:     service.GrokCredentialUnavailableClientMessage,
 			wantCloseStatus: coderws.StatusTryAgainLater,
 		},
@@ -65,7 +65,7 @@ func TestV13R34_WSFailoverExhausted_MarksOpsStreamFailureByErrorClass(t *testing
 			wantCloseStatus: coderws.StatusTryAgainLater,
 		},
 		{
-			name: "upstream_503_records_503_temporarily_unavailable",
+			name: "upstream_503_records_503_temporarily_unavailable_without_overriding_code",
 			failoverErr: &service.UpstreamFailoverError{
 				StatusCode:   http.StatusServiceUnavailable,
 				Reason:       "upstream_overloaded",
@@ -73,7 +73,7 @@ func TestV13R34_WSFailoverExhausted_MarksOpsStreamFailureByErrorClass(t *testing
 			},
 			wantStatus:      http.StatusServiceUnavailable,
 			wantErrType:     "upstream_error",
-			wantErrCode:     "upstream_overloaded",
+			wantErrCode:     "upstream_ws_failover_exhausted",
 			wantMessage:     "upstream service temporarily unavailable",
 			wantCloseStatus: coderws.StatusTryAgainLater,
 		},
@@ -154,6 +154,7 @@ func TestV13R34_WSFailoverExhausted_MarksOpsStreamFailureByErrorClass(t *testing
 			require.True(t, capturedStreamErr.CountTowardsSLA)
 			require.Equal(t, tc.wantStatus, capturedStreamErr.IntendedStatus)
 			require.Equal(t, tc.wantErrType, capturedStreamErr.ErrType)
+			require.Equal(t, "upstream_ws_failover_exhausted", capturedStreamErr.Code)
 			require.Equal(t, tc.wantErrCode, capturedStreamErr.Code)
 			require.Equal(t, tc.wantMessage, capturedStreamErr.Message)
 		})
@@ -194,5 +195,6 @@ func TestV13R34_WSFailoverExhausted_OpsMiddlewareRecordsEntry(t *testing.T) {
 	job := <-opsErrorLogQueue
 	require.Equal(t, http.StatusServiceUnavailable, job.entry.StatusCode)
 	require.Equal(t, service.GrokCredentialUnavailableClientMessage, job.entry.ErrorMessage)
-	require.Contains(t, job.entry.ErrorBody, string(service.GrokCredentialReasonRevoked))
+	require.Contains(t, job.entry.ErrorBody, `"code":"upstream_ws_failover_exhausted"`)
+	require.NotContains(t, job.entry.ErrorBody, string(service.GrokCredentialReasonRevoked))
 }

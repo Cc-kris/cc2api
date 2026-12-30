@@ -1104,6 +1104,13 @@ func TestV13R26_HistoricalOrphanCallsAndWSBridgeToolsInheritance(t *testing.T) {
 
 		ev1 := sendAndRecv(`{"type":"response.create","model":"gpt-5.6-sol","stream":true,"tools":[{"type":"custom","name":"exec"}],"input":"run pwd"}`)
 		require.Equal(t, "response.completed", gjson.GetBytes(ev1, "type").String())
+		ev1Out := gjson.GetBytes(ev1, "response.output.0")
+		require.Equal(t, "custom_tool_call", ev1Out.Get("type").String())
+		require.Equal(t, "ctc_custom_1", ev1Out.Get("id").String())
+		require.Equal(t, "call_custom_1", ev1Out.Get("call_id").String())
+		require.Equal(t, "exec", ev1Out.Get("name").String())
+		require.Equal(t, "pwd", ev1Out.Get("input").String())
+		require.False(t, ev1Out.Get("arguments").Exists())
 		ev2 := sendAndRecv(`{"type":"response.create","model":"gpt-5.6-sol","stream":true,"previous_response_id":"resp_custom_first","input":[{"type":"custom_tool_call_output","id":"ctco_client_output_1","call_id":"call_custom_1","output":"ok"}]}`)
 		require.Equal(t, "response.completed", gjson.GetBytes(ev2, "type").String())
 
