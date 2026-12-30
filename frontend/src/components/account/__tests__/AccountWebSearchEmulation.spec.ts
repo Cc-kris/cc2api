@@ -90,7 +90,7 @@ describe('Messages web search account override', () => {
     expect(wrapper.get<HTMLSelectElement>(field).element.value).toBe(mode)
   })
 
-  it.each([['openai', 'oauth'], ['anthropic', 'setup-token'], ['gemini', 'apikey']] as const)('does not offer the override for %s %s', async (platform, type) => {
+  it.each([['openai', 'oauth'], ['openai', 'setup-token'], ['anthropic', 'setup-token'], ['gemini', 'apikey']] as const)('does not offer the override for %s %s', async (platform, type) => {
     const wrapper = edit({ ...account(), platform, type })
     await flushPromises()
     expect(wrapper.find(field).exists()).toBe(false)
