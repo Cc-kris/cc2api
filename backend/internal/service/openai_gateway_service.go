@@ -4942,12 +4942,13 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 					// exposing provider-supplied text to the caller.
 					writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, resp.Header, "The input exceeds the context window")
 					return nil, wrapOpenAIContextWindowError(fmt.Errorf("upstream rejected request: %d", resp.StatusCode))
-				} else {
+				} else if !writeOpenAICompactSSEBridge(c, resp.StatusCode, errBody) {
 					// Every other non-failover 400 here is a deterministic client fault:
 					// structured and message-only bodies both collapse into the generic
-					// sanitized envelope (including compact SSE bridge responses inside
-					// writeOpenAIPassthroughErrorEnvelope), so upstream type/code/param
-					// and provider text never reach the caller.
+					// sanitized envelope, so upstream type/code/param and provider text
+					// never reach the caller. The compact SSE termination above keeps its
+					// priority, and the envelope applies the passthrough header policy
+					// (no-store, filtered entity/auth headers, legal Retry-After only).
 					writeSanitizedOpenAIPassthroughError(c, resp.StatusCode, resp.Header)
 				}
 				return nil, fmt.Errorf("upstream rejected request: %d", resp.StatusCode)
