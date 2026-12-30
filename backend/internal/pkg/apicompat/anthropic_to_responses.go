@@ -483,11 +483,14 @@ func boolPtr(v bool) *bool {
 	return &v
 }
 
-// isReasoningModel reports whether a GPT generation does not support sampling
-// parameters via the Responses API. GPT-5 and later generations are reasoning-only.
+// isReasoningModel reports whether a GPT generation or local GPT-6 spelling
+// does not support sampling parameters via the Responses API. GPT-5 and later
+// generations are reasoning-only.
 func isReasoningModel(model string) bool {
 	major, ok := openAIModelGeneration(model)
-	return ok && major >= 5
+	return (ok && major >= 5) ||
+		openai.IsGPT61SolModelSpelling(model) ||
+		openai.IsGPT61TerraModelSpelling(model)
 }
 
 // openAIModelGeneration extracts the numeric major from a gpt-N model ID.
