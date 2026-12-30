@@ -314,4 +314,114 @@ func TestV13R26_OpenAIAPIKeyWSHTTPBridge_RestoresClientToolProtocol(t *testing.T
 		require.Equal(t, "lookup", completed.Get("response.output.1.name").String())
 		require.Equal(t, "observation", completed.Get("response.output.1.namespace").String())
 	})
+
+	t.Run("response.done terminal event restores custom tool_search and namespace output", func(t *testing.T) {
+		turn1SSE := strings.Join([]string{
+			`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_r26_done_1","model":"gpt-5.6-sol","status":"in_progress","output":[]}}`,
+			`data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"type":"function_call","id":"fc_done_custom_1","call_id":"call_done_custom_1","name":"exec","arguments":"","status":"in_progress"}}`,
+			`data: {"type":"response.function_call_arguments.delta","sequence_number":2,"output_index":0,"item_id":"fc_done_custom_1","delta":"{\"input\":\"pwd\"}"}`,
+			`data: {"type":"response.function_call_arguments.done","sequence_number":3,"output_index":0,"item_id":"fc_done_custom_1","call_id":"call_done_custom_1","name":"exec","arguments":"{\"input\":\"pwd\"}"}`,
+			`data: {"type":"response.output_item.done","sequence_number":4,"output_index":0,"item":{"type":"function_call","id":"fc_done_custom_1","call_id":"call_done_custom_1","name":"exec","arguments":"{\"input\":\"pwd\"}","status":"completed"}}`,
+			`data: {"type":"response.output_item.added","sequence_number":5,"output_index":1,"item":{"type":"function_call","id":"fc_done_search_1","call_id":"call_done_search_1","name":"tool_search","arguments":"","status":"in_progress"}}`,
+			`data: {"type":"response.function_call_arguments.done","sequence_number":6,"output_index":1,"item_id":"fc_done_search_1","call_id":"call_done_search_1","name":"tool_search","arguments":"{\"query\":\"lookup\"}"}`,
+			`data: {"type":"response.output_item.done","sequence_number":7,"output_index":1,"item":{"type":"function_call","id":"fc_done_search_1","call_id":"call_done_search_1","name":"tool_search","arguments":"{\"query\":\"lookup\"}","status":"completed"}}`,
+			`data: {"type":"response.done","sequence_number":8,"response":{"id":"resp_r26_done_1","model":"gpt-5.6-sol","status":"completed","output":[{"type":"function_call","id":"fc_done_custom_1","call_id":"call_done_custom_1","name":"exec","arguments":"{\"input\":\"pwd\"}","status":"completed"},{"type":"function_call","id":"fc_done_search_1","call_id":"call_done_search_1","name":"tool_search","arguments":"{\"query\":\"lookup\"}","status":"completed"},{"type":"function_call","id":"fc_done_ns_1","call_id":"call_done_ns_1","name":"observation__lookup","arguments":"{\"id\":7}","status":"completed"}],"usage":{"input_tokens":9,"output_tokens":5}}}`,
+		}, "\n\n") + "\n\n"
+		// Turn 2 emits response.done directly without prior output_item.* events,
+		// ensuring terminal-only response.done payloads also restore client tools.
+		turn2SSE := strings.Join([]string{
+			`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_r26_done_2","model":"gpt-5.6-sol","status":"in_progress","output":[]}}`,
+			`data: {"type":"response.done","sequence_number":1,"response":{"id":"resp_r26_done_2","model":"gpt-5.6-sol","status":"completed","output":[{"type":"function_call","id":"fc_done_custom_2","call_id":"call_done_custom_2","name":"exec","arguments":"{\"input\":\"ls\"}","status":"completed"}],"usage":{"input_tokens":5,"output_tokens":2}}}`,
+		}, "\n\n") + "\n\n"
+
+		upstream, clientConn, errCh, cleanup := newV13R26APIKeyWSBridgeHarness(t, []*http.Response{
+			{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(turn1SSE)),
+			},
+			{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(turn2SSE)),
+			},
+		})
+		defer cleanup()
+
+		turn1Events := sendAndCollectTurnEvents(
+			t,
+			clientConn,
+			`{"type":"response.create","model":"gpt-5.6-sol","stream":true,"tools":[{"type":"custom","name":"exec"},{"type":"tool_search"},{"type":"namespace","name":"observation","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}],"input":"run tools"}`,
+		)
+		require.Len(t, turn1Events, 8)
+		for i, ev := range turn1Events {
+			require.Equal(t, int64(i), gjson.GetBytes(ev, "sequence_number").Int(), "turn1 event %d sequence_number must stay continuous", i)
+		}
+
+		done1 := gjson.ParseBytes(turn1Events[len(turn1Events)-1])
+		require.Equal(t, "response.done", done1.Get("type").String())
+		require.Equal(t, "custom_tool_call", done1.Get("response.output.0.type").String())
+		require.Equal(t, "ctc_done_custom_1", done1.Get("response.output.0.id").String())
+		require.Equal(t, "call_done_custom_1", done1.Get("response.output.0.call_id").String())
+		require.Equal(t, "exec", done1.Get("response.output.0.name").String())
+		require.Equal(t, "pwd", done1.Get("response.output.0.input").String())
+		require.False(t, done1.Get("response.output.0.arguments").Exists())
+
+		require.Equal(t, "tool_search_call", done1.Get("response.output.1.type").String())
+		require.Equal(t, "tsc_done_search_1", done1.Get("response.output.1.id").String())
+		require.Equal(t, "call_done_search_1", done1.Get("response.output.1.call_id").String())
+		require.Equal(t, "client", done1.Get("response.output.1.execution").String())
+		require.Equal(t, "lookup", done1.Get("response.output.1.arguments.query").String())
+		require.False(t, done1.Get("response.output.1.name").Exists())
+
+		require.Equal(t, "function_call", done1.Get("response.output.2.type").String())
+		require.Equal(t, "fc_done_ns_1", done1.Get("response.output.2.id").String())
+		require.Equal(t, "call_done_ns_1", done1.Get("response.output.2.call_id").String())
+		require.Equal(t, "lookup", done1.Get("response.output.2.name").String())
+		require.Equal(t, "observation", done1.Get("response.output.2.namespace").String())
+
+		turn2Events := sendAndCollectTurnEvents(
+			t,
+			clientConn,
+			`{"type":"response.create","model":"gpt-5.6-sol","stream":true,"previous_response_id":"resp_r26_done_1","input":[{"type":"custom_tool_call_output","id":"ctco_done_1","call_id":"call_done_custom_1","output":"/workspace"},{"type":"tool_search_output","id":"tso_done_1","call_id":"call_done_search_1","output":{"tools":["lookup"]}},{"type":"function_call_output","call_id":"call_done_ns_1","output":"{\"ok\":true}"}]}`,
+		)
+		require.Len(t, turn2Events, 2)
+		done2 := gjson.ParseBytes(turn2Events[1])
+		require.Equal(t, "response.done", done2.Get("type").String())
+		require.Equal(t, int64(1), done2.Get("sequence_number").Int())
+		require.Equal(t, "custom_tool_call", done2.Get("response.output.0.type").String())
+		require.Equal(t, "ctc_done_custom_2", done2.Get("response.output.0.id").String())
+		require.Equal(t, "call_done_custom_2", done2.Get("response.output.0.call_id").String())
+		require.Equal(t, "exec", done2.Get("response.output.0.name").String())
+		require.Equal(t, "ls", done2.Get("response.output.0.input").String())
+		require.False(t, done2.Get("response.output.0.arguments").Exists())
+
+		require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "done"))
+		select {
+		case proxyErr := <-errCh:
+			require.NoError(t, proxyErr)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for bridge shutdown")
+		}
+
+		require.Len(t, upstream.bodies, 2)
+		// Verify turn 2 replayed turn 1's response.done items (including namespace
+		// call that appeared only in response.done) in lowered function form.
+		turn2Input := gjson.GetBytes(upstream.bodies[1], "input").Array()
+		require.Len(t, turn2Input, 7)
+		require.Equal(t, "function_call", turn2Input[1].Get("type").String())
+		require.Equal(t, "fc_done_custom_1", turn2Input[1].Get("id").String())
+		require.Equal(t, "function_call", turn2Input[2].Get("type").String())
+		require.Equal(t, "fc_done_search_1", turn2Input[2].Get("id").String())
+		require.Equal(t, "tool_search", turn2Input[2].Get("name").String())
+		require.Equal(t, "function_call", turn2Input[3].Get("type").String())
+		require.Equal(t, "fc_done_ns_1", turn2Input[3].Get("id").String())
+		require.Equal(t, "observation__lookup", turn2Input[3].Get("name").String())
+		require.Equal(t, "function_call_output", turn2Input[4].Get("type").String())
+		require.Equal(t, "call_done_custom_1", turn2Input[4].Get("call_id").String())
+		require.Equal(t, "function_call_output", turn2Input[5].Get("type").String())
+		require.Equal(t, "call_done_search_1", turn2Input[5].Get("call_id").String())
+		require.Equal(t, "function_call_output", turn2Input[6].Get("type").String())
+		require.Equal(t, "call_done_ns_1", turn2Input[6].Get("call_id").String())
+	})
 }
