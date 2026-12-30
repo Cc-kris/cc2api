@@ -1539,6 +1539,40 @@ export default {
         "oauthSchedulingRateMultiplier": "Эталонный коэффициент выбора OAuth",
         "oauthSchedulingRateMultiplierHint": "Оставьте пустым, чтобы использовать собственный коэффициент биллинга каждого OAuth-аккаунта. Явный 0 разрешён; отрицательные значения и NaN отклоняются. Используется строго как ориентир ранжирования в стандартном и расширенном планировании, но не как фактическая ставка биллинга.",
         "oauthSchedulingRateMultiplierInvalid": "Эталонный коэффициент выбора OAuth должен быть конечным неотрицательным числом (0 разрешён) или пустым для использования коэффициента аккаунта."
+      },
+      "webSearchEmulation": {
+        "title": "Эмуляция Web Search",
+        "description": "Добавляет поддержку веб-поиска для аккаунтов Anthropic API Key, не поддерживающих её нативно",
+        "enabled": "Включить эмуляцию Web Search",
+        "enabledHint": "Глобальный переключатель. При отключении эмуляция Web Search неактивна для всех каналов и аккаунтов.",
+        "providers": "Провайдеры поиска",
+        "addProvider": "Добавить провайдера",
+        "providerType": "Тип провайдера",
+        "apiKey": "API-ключ",
+        "apiKeyPlaceholder": "Введите API-ключ",
+        "apiKeyConfigured": "Настроен",
+        "showApiKey": "Показать",
+        "hideApiKey": "Скрыть",
+        "copyApiKey": "Копировать",
+        "copied": "Скопировано",
+        "quotaLimit": "Лимит квоты",
+        "quotaLimitHint": "Оставьте пустым для безлимита; если указано, должно быть > 0",
+        "quotaLimitMustBePositive": "Лимит квоты должен быть больше 0",
+        "subscribedAt": "Дата подписки",
+        "subscribedAtHint": "Квота сбрасывается ежемесячно с этой даты; оставьте пустым, чтобы отключить автосброс",
+        "quotaUsage": "Использование",
+        "resetUsage": "Сбросить",
+        "resetUsageConfirm": "Сбросить счётчик использования для этого провайдера?",
+        "resetUsageSuccess": "Счётчик использования сброшен",
+        "proxy": "Прокси",
+        "removeProvider": "Удалить",
+        "noProviders": "Провайдеры поиска не настроены",
+        "test": "Тест",
+        "testDefaultQuery": "Главные мировые события этого года",
+        "testing": "Поиск...",
+        "testResultTitle": "Результаты поиска",
+        "testResultProvider": "Провайдер",
+        "testNoResults": "Ничего не найдено"
       }
     },
     "ops": {
@@ -1713,6 +1747,13 @@ export default {
     },
     "accounts": {
       "vertexGeminiLabel": "Agent Platform (Vertex)",
+      "anthropic": {
+        "webSearchEmulation": "Эмуляция Web Search",
+        "webSearchEmulationDesc": "Выберите, как этот аккаунт API Key обрабатывает подходящие запросы Messages web_search. При включённой эмуляции шлюз использует настроенного провайдера поиска. При наследовании применяется настройка канала.",
+        "webSearchDefault": "Наследовать настройку канала",
+        "webSearchEnabled": "Включено",
+        "webSearchDisabled": "Отключено"
+      },
       "autoPause5hThreshold": "Порог использования 5h (%)",
       "autoPause7dThreshold": "Порог использования 7d (%)",
       "autoPauseThresholdHint": "Оставьте пустым или укажите 0 для использования глобального порога по умолчанию (в настройках Ops); конкретное значение переопределяет глобальный порог. При достижении порога аккаунт только пропускается планировщиком без изменения schedulable.",
@@ -1934,6 +1975,9 @@ export default {
         "cacheReadMultiplier": "Множитель чтения из кэша"
       },
       "form": {
+        "webSearchEmulation": "Эмуляция Web Search",
+        "webSearchEmulationHint": "⚠️ При включении все аккаунты в группах {platform} этого канала будут перехватывать запросы web_search. Используйте с осторожностью.",
+        "webSearchEmulationGlobalDisabled": "Сначала включите глобальный переключатель в разделе Настройки → Шлюз → Эмуляция Web Search",
         "timePricing": "Множители времени суток и уровня сервиса",
         "timePricingHint": "Интервалы замкнуты слева и открыты справа; при отсутствии совпадения множитель равен 1."
       }

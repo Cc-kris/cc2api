@@ -1539,6 +1539,40 @@ export default {
         "oauthSchedulingRateMultiplier": "OAuth-Referenzfaktor für die Auswahl",
         "oauthSchedulingRateMultiplierHint": "Leer lassen, um den eigenen Abrechnungsfaktor jedes OAuth-Kontos zu verwenden. Explizites 0 ist erlaubt; negative Werte und NaN werden abgelehnt. Dient ausschließlich als Ranking-Referenz im Standard- und erweiterten Scheduling – niemals als tatsächlicher Abrechnungsfaktor.",
         "oauthSchedulingRateMultiplierInvalid": "Der OAuth-Referenzfaktor muss eine endliche nicht-negative Zahl (0 erlaubt) oder leer sein, um den Kontofaktor zu verwenden."
+      },
+      "webSearchEmulation": {
+        "title": "Web Search-Emulation",
+        "description": "Websuchfunktionen für Anthropic-API-Key-Konten bereitstellen, die dies nicht nativ unterstützen",
+        "enabled": "Web Search-Emulation aktivieren",
+        "enabledHint": "Globaler Schalter. Wenn deaktiviert, ist die Web Search-Emulation für alle Kanäle und Konten inaktiv.",
+        "providers": "Suchanbieter",
+        "addProvider": "Anbieter hinzufügen",
+        "providerType": "Anbietertyp",
+        "apiKey": "API-Schlüssel",
+        "apiKeyPlaceholder": "API-Schlüssel eingeben",
+        "apiKeyConfigured": "Konfiguriert",
+        "showApiKey": "Anzeigen",
+        "hideApiKey": "Ausblenden",
+        "copyApiKey": "Kopieren",
+        "copied": "Kopiert",
+        "quotaLimit": "Kontingentlimit",
+        "quotaLimitHint": "Leer lassen für unbegrenzt; falls angegeben, muss der Wert > 0 sein",
+        "quotaLimitMustBePositive": "Das Kontingentlimit muss größer als 0 sein",
+        "subscribedAt": "Abonniert am",
+        "subscribedAtHint": "Das Kontingent wird monatlich ab diesem Datum zurückgesetzt; leer lassen, um den automatischen Reset zu deaktivieren",
+        "quotaUsage": "Nutzung",
+        "resetUsage": "Zurücksetzen",
+        "resetUsageConfirm": "Nutzungszähler für diesen Anbieter zurücksetzen?",
+        "resetUsageSuccess": "Nutzungszähler zurückgesetzt",
+        "proxy": "Proxy",
+        "removeProvider": "Entfernen",
+        "noProviders": "Keine Suchanbieter konfiguriert",
+        "test": "Testen",
+        "testDefaultQuery": "Wichtige Weltereignisse in diesem Jahr",
+        "testing": "Suche läuft...",
+        "testResultTitle": "Suchergebnisse",
+        "testResultProvider": "Anbieter",
+        "testNoResults": "Keine Ergebnisse gefunden"
       }
     },
     "ops": {
@@ -1713,6 +1747,13 @@ export default {
     },
     "accounts": {
       "vertexGeminiLabel": "Agent Platform (Vertex)",
+      "anthropic": {
+        "webSearchEmulation": "Web Search-Emulation",
+        "webSearchEmulationDesc": "Wählen Sie, wie dieses API-Key-Konto berechtigte Messages-web_search-Anfragen verarbeitet. Bei aktivierter Emulation verwendet das Gateway den konfigurierten Suchanbieter. Bei Vererbung gilt die Kanaleinstellung.",
+        "webSearchDefault": "Kanaleinstellung übernehmen",
+        "webSearchEnabled": "Aktiviert",
+        "webSearchDisabled": "Deaktiviert"
+      },
       "autoPause5hThreshold": "5h-Nutzungsschwellenwert (%)",
       "autoPause7dThreshold": "7d-Nutzungsschwellenwert (%)",
       "autoPauseThresholdHint": "Leer lassen oder 0 eingeben, um den globalen Standardschwellenwert (in den Ops-Einstellungen) zu verwenden; ein konkreter Wert überschreibt den Standard. Das Erreichen überspringt das Konto nur beim Scheduling und ändert schedulable nicht.",
@@ -1934,6 +1975,9 @@ export default {
         "cacheReadMultiplier": "Cache-Lese-Multiplikator"
       },
       "form": {
+        "webSearchEmulation": "Web Search-Emulation",
+        "webSearchEmulationHint": "⚠️ Wenn aktiviert, fangen alle Konten in den {platform}-Gruppen dieses Kanals web_search-Anfragen ab. Mit Vorsicht verwenden.",
+        "webSearchEmulationGlobalDisabled": "Bitte aktivieren Sie zuerst den globalen Schalter unter Einstellungen → Gateway → Web Search-Emulation",
         "timePricing": "Zeit- und Service-Tier-Multiplikatoren",
         "timePricingHint": "Intervalle sind links geschlossen und rechts offen; ohne Treffer gilt der Faktor 1."
       }
