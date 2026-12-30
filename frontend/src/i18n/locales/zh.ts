@@ -3403,7 +3403,7 @@ export default {
         defaultPerSecondPrice: '默认每秒价格',
         platformConfig: '平台配置',
         webSearchEmulation: 'Web Search 模拟',
-        webSearchEmulationHint: '⚠️ 开启后该渠道下所有 {platform} 分组的账号将自动拦截 web_search 请求，请谨慎操作',
+        webSearchEmulationHint: '⚠️ 开启后该渠道下对应 {platform} 分组的 API Key 账号将拦截 web_search 请求（不含 OAuth/setup-token，且账号级禁用优先），请谨慎操作',
         webSearchEmulationGlobalDisabled: '请先在系统设置 → 网关 → Web Search 模拟中启用全局开关',
         codexImageGenerationBridge: 'Codex 图片生成桥接',
         codexImageGenerationBridgeHint: '开启后，OpenAI 分组仅会为非 Responses Lite 的 Codex /responses 文本请求自动注入 hosted image_generation 工具。桥接不会为 Responses Lite 注入工具；本地 image_gen 的处理由客户端和账号策略决定。仅在路由账号支持图片生成时开启。',
@@ -8809,7 +8809,7 @@ export default {
       },
       webSearchEmulation: {
         title: 'Web Search 模拟',
-        description: '为不原生支持搜索的 Anthropic API Key 账号注入 web search 能力',
+        description: '通过第三方搜索引擎为不原生支持搜索的 Anthropic 和 OpenAI API Key 账号模拟 web_search 能力',
         enabled: '启用 Web Search 模拟',
         enabledHint: '全局开关。关闭后所有渠道和账号的 web search 模拟均不生效。',
         providers: '搜索服务商',
