@@ -4942,13 +4942,12 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 					// exposing provider-supplied text to the caller.
 					writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, resp.Header, "The input exceeds the context window")
 					return nil, wrapOpenAIContextWindowError(fmt.Errorf("upstream rejected request: %d", resp.StatusCode))
-				} else if !writeOpenAICompactSSEBridge(c, resp.StatusCode, errBody) {
+				} else {
 					// Every other non-failover 400 here is a deterministic client fault:
 					// structured and message-only bodies both collapse into the generic
-					// sanitized envelope, so upstream type/code/param and provider text
-					// never reach the caller. The compact SSE termination above keeps its
-					// priority, and the envelope applies the passthrough header policy
-					// (no-store, filtered entity/auth headers, legal Retry-After only).
+					// sanitized envelope (including compact SSE bridge responses inside
+					// writeOpenAIPassthroughErrorEnvelope), so upstream type/code/param
+					// and provider text never reach the caller.
 					writeSanitizedOpenAIPassthroughError(c, resp.StatusCode, resp.Header)
 				}
 				return nil, fmt.Errorf("upstream rejected request: %d", resp.StatusCode)
@@ -6263,7 +6262,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			if trimmedData != "[DONE]" {
 				billingPayload = appendFinanceBillingPayload(billingPayload, []byte("data: "+string(dataBytes)+"\n\n"))
 			}
-			if trimmedData == "[DONE]" || openAIStreamEventTypeIsTerminal(eventType) {
+			if openAIStreamEventIsTerminalWithType(trimmedData, eventType) {
 				sawTerminalEvent = true
 			}
 			if imageOutput, imageOK := extractImageGenerationOutputFromSSEData(dataBytes, streamSeenImages); imageOK {
@@ -7611,9 +7610,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 					rewritten, _ := streamCont.RewriteResponsesData(string(payload), true)
 					payload = []byte(rewritten)
 				}
-				if err := flushBuffered(); err != nil {
-					clientDisconnected = true
-				} else if _, err := fmt.Fprintf(bufferedWriter, "event: response.failed\ndata: %s\n\n", payload); err != nil {
+				if _, err := fmt.Fprintf(bufferedWriter, "event: response.failed\ndata: %s\n\n", payload); err != nil {
 					clientDisconnected = true
 				} else if deferredDone && !writeResponsesDataPayloads(bufferedWriter, [][]byte{[]byte("[DONE]")}) {
 					clientDisconnected = true
@@ -7853,12 +7850,12 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				billingPayload = appendFinanceBillingPayload(billingPayload, []byte("data: "+string(dataBytes)+"\n\n"))
 			}
 			if data == originalData {
-				sawTerminalEvent = sawTerminalEvent || originalDone || openAIStreamEventTypeIsTerminal(originalEventType)
+				sawTerminalEvent = sawTerminalEvent || openAIStreamEventIsTerminalWithType(originalData, originalEventType)
 			} else {
 				// A compatibility transform can reserialize an event. Read the
 				// final wire type anew rather than assuming identical semantics.
 				originalEventType = effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
-				sawTerminalEvent = sawTerminalEvent || strings.TrimSpace(data) == "[DONE]" || openAIStreamEventTypeIsTerminal(originalEventType)
+				sawTerminalEvent = sawTerminalEvent || openAIStreamEventIsTerminalWithType(data, originalEventType)
 			}
 			eventType := strings.TrimSpace(originalEventType)
 			if eventType == "" {
@@ -11154,8 +11151,11 @@ func normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody map[string]any) bo
 		return false
 	}
 	changed := false
-	if _, hasInput := reqBody["input"]; !hasInput {
-		if prompt, ok := reqBody["prompt"]; ok {
+	if input, hasInput := reqBody["input"]; !hasInput || input == nil {
+		// Only the legacy string alias maps to input; object prompt templates
+		// (e.g. {"id":"pmpt_...","variables":{...}}) and other shapes must be
+		// preserved untouched in reqBody["prompt"].
+		if prompt, ok := reqBody["prompt"].(string); ok {
 			reqBody["input"] = prompt
 			delete(reqBody, "prompt")
 			changed = true
