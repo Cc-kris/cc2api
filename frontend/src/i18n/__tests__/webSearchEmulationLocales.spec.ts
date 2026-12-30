@@ -71,4 +71,21 @@ describe('webSearchEmulation locale parity', () => {
       expect(getAtPath(messages as Dict, key), `${locale}:${key}`).not.toBe(getAtPath(en as Dict, key))
     }
   })
+
+  it.each([
+    ['en', en],
+    ['zh', zh],
+    ['de', de],
+    ['fr', fr],
+    ['ru', ru]
+  ] as const)('%s keeps webSearchEmulation contract wording aligned across platforms and account types', (locale, messages) => {
+    const desc = String(getAtPath(messages as Dict, 'admin.settings.webSearchEmulation.description'))
+    expect(desc, `${locale}:description mentions Anthropic`).toContain('Anthropic')
+    expect(desc, `${locale}:description mentions OpenAI`).toContain('OpenAI')
+    expect(desc, `${locale}:description mentions web_search`).toContain('web_search')
+
+    const hint = String(getAtPath(messages as Dict, 'admin.channels.form.webSearchEmulationHint'))
+    expect(hint, `${locale}:hint keeps {platform}`).toContain('{platform}')
+    expect(hint, `${locale}:hint mentions OAuth/setup-token`).toContain('OAuth/setup-token')
+  })
 })

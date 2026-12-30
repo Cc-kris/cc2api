@@ -1542,7 +1542,7 @@ export default {
       },
       "webSearchEmulation": {
         "title": "Émulation Web Search",
-        "description": "Injecter une capacité de recherche Web pour les comptes clé API Anthropic qui ne la prennent pas en charge nativement",
+        "description": "Émule web_search via des moteurs de recherche tiers pour les comptes clé API Anthropic et OpenAI qui ne le prennent pas en charge nativement",
         "enabled": "Activer l'émulation Web Search",
         "enabledHint": "Interrupteur global. Lorsqu'il est désactivé, l'émulation Web Search est inactive pour tous les canaux et comptes.",
         "providers": "Fournisseurs de recherche",
@@ -1976,7 +1976,7 @@ export default {
       },
       "form": {
         "webSearchEmulation": "Émulation Web Search",
-        "webSearchEmulationHint": "⚠️ Lorsqu'elle est activée, tous les comptes des groupes {platform} de ce canal intercepteront les requêtes web_search. À utiliser avec prudence.",
+        "webSearchEmulationHint": "⚠️ Lorsqu'elle est activée, les comptes clé API des groupes {platform} de ce canal intercepteront les requêtes web_search (hors OAuth/setup-token ; la désactivation au niveau du compte est prioritaire). À utiliser avec prudence.",
         "webSearchEmulationGlobalDisabled": "Veuillez d'abord activer l'interrupteur global dans Paramètres → Passerelle → Émulation Web Search",
         "timePricing": "Multiplicateurs de plage horaire et de niveau de service",
         "timePricingHint": "Les intervalles sont semi-ouverts à droite ; sans correspondance, le facteur est 1."

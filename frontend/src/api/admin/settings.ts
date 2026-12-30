@@ -1606,13 +1606,13 @@ export async function updateBetaPolicySettings(
 
 export interface WebSearchProviderConfig {
   type: "brave" | "tavily";
-  api_key: string;
+  api_key?: string;
   api_key_configured: boolean;
   quota_limit: number | null;
-  subscribed_at: number | null;
+  subscribed_at?: number | null;
   quota_used?: number;
   proxy_id: number | null;
-  expires_at: number | null;
+  expires_at?: number | null;
 }
 
 export interface WebSearchEmulationConfig {

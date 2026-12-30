@@ -1542,7 +1542,7 @@ export default {
       },
       "webSearchEmulation": {
         "title": "Эмуляция Web Search",
-        "description": "Добавляет поддержку веб-поиска для аккаунтов Anthropic API Key, не поддерживающих её нативно",
+        "description": "Эмулирует web_search через сторонние поисковые системы для аккаунтов Anthropic и OpenAI API Key, не поддерживающих его нативно",
         "enabled": "Включить эмуляцию Web Search",
         "enabledHint": "Глобальный переключатель. При отключении эмуляция Web Search неактивна для всех каналов и аккаунтов.",
         "providers": "Провайдеры поиска",
@@ -1976,7 +1976,7 @@ export default {
       },
       "form": {
         "webSearchEmulation": "Эмуляция Web Search",
-        "webSearchEmulationHint": "⚠️ При включении все аккаунты в группах {platform} этого канала будут перехватывать запросы web_search. Используйте с осторожностью.",
+        "webSearchEmulationHint": "⚠️ При включении аккаунты API Key в группах {platform} этого канала будут перехватывать запросы web_search (кроме OAuth/setup-token; отключение на уровне аккаунта имеет приоритет). Используйте с осторожностью.",
         "webSearchEmulationGlobalDisabled": "Сначала включите глобальный переключатель в разделе Настройки → Шлюз → Эмуляция Web Search",
         "timePricing": "Множители времени суток и уровня сервиса",
         "timePricingHint": "Интервалы замкнуты слева и открыты справа; при отсутствии совпадения множитель равен 1."

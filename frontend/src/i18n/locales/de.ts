@@ -1542,7 +1542,7 @@ export default {
       },
       "webSearchEmulation": {
         "title": "Web Search-Emulation",
-        "description": "Websuchfunktionen für Anthropic-API-Key-Konten bereitstellen, die dies nicht nativ unterstützen",
+        "description": "Simuliert web_search über Drittanbieter-Suchmaschinen für Anthropic- und OpenAI-API-Key-Konten, die dies nicht nativ unterstützen",
         "enabled": "Web Search-Emulation aktivieren",
         "enabledHint": "Globaler Schalter. Wenn deaktiviert, ist die Web Search-Emulation für alle Kanäle und Konten inaktiv.",
         "providers": "Suchanbieter",
@@ -1976,7 +1976,7 @@ export default {
       },
       "form": {
         "webSearchEmulation": "Web Search-Emulation",
-        "webSearchEmulationHint": "⚠️ Wenn aktiviert, fangen alle Konten in den {platform}-Gruppen dieses Kanals web_search-Anfragen ab. Mit Vorsicht verwenden.",
+        "webSearchEmulationHint": "⚠️ Wenn aktiviert, fangen API-Key-Konten in den {platform}-Gruppen dieses Kanals web_search-Anfragen ab (ohne OAuth/setup-token; die Deaktivierung auf Kontoebene hat Vorrang). Mit Vorsicht verwenden.",
         "webSearchEmulationGlobalDisabled": "Bitte aktivieren Sie zuerst den globalen Schalter unter Einstellungen → Gateway → Web Search-Emulation",
         "timePricing": "Zeit- und Service-Tier-Multiplikatoren",
         "timePricingHint": "Intervalle sind links geschlossen und rechts offen; ohne Treffer gilt der Faktor 1."
