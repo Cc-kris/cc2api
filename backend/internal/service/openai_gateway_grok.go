@@ -179,12 +179,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		errCtx := withGrokTeamRateLimitModel(ctx, upstreamModel)
 		s.handleGrokAccountUpstreamError(errCtx, account, resp.StatusCode, resp.Header, respBody)
 		if s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
-			return nil, &UpstreamFailoverError{
-				StatusCode:             resp.StatusCode,
-				ResponseBody:           respBody,
-				ResponseHeaders:        resp.Header.Clone(),
-				RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
-			}
+			return nil, newGrokUpstreamFailoverError(account, resp.StatusCode, resp.Header, respBody)
 		}
 		return s.handleErrorResponse(ctx, resp, c, account, patchedBody, upstreamModel)
 	}
@@ -198,6 +193,8 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	var usage *OpenAIUsage
 	var firstTokenMs *int
 	responseID := ""
+	clientDisconnect := false
+	upstreamTerminalEvent := ""
 	if reqStream {
 		maxLineSize := defaultMaxLineSize
 		if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
@@ -214,6 +211,8 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		usage = streamResult.usage
 		firstTokenMs = streamResult.firstTokenMs
 		responseID = strings.TrimSpace(streamResult.responseID)
+		clientDisconnect = streamResult.clientDisconnect
+		upstreamTerminalEvent = streamResult.upstreamTerminalEvent
 	} else {
 		nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
 		if err != nil {
@@ -238,6 +237,8 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		ReasoningEffort:       reasoningEffort,
 		Stream:                reqStream,
 		OpenAIWSMode:          false,
+		ClientDisconnect:      clientDisconnect,
+		UpstreamTerminalEvent: upstreamTerminalEvent,
 		ResponseHeaders:       resp.Header.Clone(),
 		Duration:              time.Since(startTime),
 		FirstTokenMs:          firstTokenMs,
@@ -984,12 +985,7 @@ func (s *OpenAIGatewayService) describeGrokComposerImage(
 		})
 		s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, grokComposerImageBridgeVisionModel), account, resp.StatusCode, resp.Header, respBody)
 		if s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
-			return "", OpenAIUsage{}, &UpstreamFailoverError{
-				StatusCode:             resp.StatusCode,
-				ResponseBody:           respBody,
-				ResponseHeaders:        resp.Header.Clone(),
-				RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
-			}
+			return "", OpenAIUsage{}, newGrokUpstreamFailoverError(account, resp.StatusCode, resp.Header, respBody)
 		}
 		return "", OpenAIUsage{}, fmt.Errorf("grok composer image bridge upstream error: %s", upstreamMsg)
 	}

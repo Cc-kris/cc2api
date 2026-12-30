@@ -58,3 +58,15 @@ func (l *openAIWSConnLease) initializedWithoutWebSearch() bool {
 	defer c.writeMu.Unlock()
 	return c.responseCreateSent && !c.initialWebSearch
 }
+
+// IsInitialized reports whether this upstream WebSocket connection has already
+// sent its initial response.create frame (V12-R06).
+func (l *openAIWSConnLease) IsInitialized() bool {
+	c, err := l.activeConn()
+	if err != nil {
+		return false
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.responseCreateSent
+}

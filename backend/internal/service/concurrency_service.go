@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"os"
 	"strconv"
 	"sync"
@@ -37,7 +38,7 @@ type ConcurrencyCache interface {
 	ReleaseUserSlot(ctx context.Context, userID int64, requestID string) error
 	GetUserConcurrency(ctx context.Context, userID int64) (int, error)
 
-	// 等待队列计数（只在首次创建时设置 TTL）
+	// 等待队列计数（每次入队都会刷新 TTL，避免长时间排队时计数提前过期）
 	IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error)
 	DecrementWaitCount(ctx context.Context, userID int64) error
 
@@ -47,6 +48,7 @@ type ConcurrencyCache interface {
 
 	// 清理过期槽位（后台任务）
 	CleanupExpiredAccountSlots(ctx context.Context, accountID int64) error
+	CleanupExpiredAccountSlotKeys(ctx context.Context) error
 
 	// 启动时清理旧进程遗留槽位与等待计数
 	CleanupStaleProcessSlots(ctx context.Context, activeRequestPrefix string) error
@@ -57,6 +59,45 @@ type APIKeyConcurrencyCache interface {
 	TrackAPIKeySlot(ctx context.Context, apiKeyID int64, requestID string) error
 	ReleaseAPIKeySlot(ctx context.Context, apiKeyID int64, requestID string) error
 	GetAPIKeyConcurrencyBatch(ctx context.Context, apiKeyIDs []int64) (map[int64]int, error)
+}
+
+// WSIngressConcurrencyCache defines optional per-API-key WebSocket ingress
+// capacity lease operations (V12-R65).
+type WSIngressConcurrencyCache interface {
+	AcquireWSIngressSlot(ctx context.Context, apiKeyID int64, maxConns int, leaseID string, ttlSeconds int) (bool, error)
+	RefreshWSIngressSlot(ctx context.Context, apiKeyID int64, leaseID string, ttlSeconds int) (bool, error)
+	ReleaseWSIngressSlot(ctx context.Context, apiKeyID int64, leaseID string) error
+}
+
+// ErrWSIngressLeaseUnsupported is returned when WS ingress capacity leasing is
+// enabled (maxConns > 0) but the configured concurrency cache does not support
+// WS ingress lease operations (fail closed).
+var ErrWSIngressLeaseUnsupported = errors.New("websocket ingress lease cache unsupported")
+
+var (
+	wsIngressLeaseTTL           = 60 * time.Second
+	wsIngressLeaseRenewInterval = 20 * time.Second
+	wsIngressLeaseOpTimeout     = 2 * time.Second
+)
+
+// SetWSIngressLeaseTimingForTest overrides WS ingress lease timing parameters
+// for cross-package tests and returns a cleanup function restoring prior values.
+func SetWSIngressLeaseTimingForTest(ttl, renewInterval, opTimeout time.Duration) func() {
+	origTTL, origRenew, origOp := wsIngressLeaseTTL, wsIngressLeaseRenewInterval, wsIngressLeaseOpTimeout
+	if ttl > 0 {
+		wsIngressLeaseTTL = ttl
+	}
+	if renewInterval > 0 {
+		wsIngressLeaseRenewInterval = renewInterval
+	}
+	if opTimeout > 0 {
+		wsIngressLeaseOpTimeout = opTimeout
+	}
+	return func() {
+		wsIngressLeaseTTL = origTTL
+		wsIngressLeaseRenewInterval = origRenew
+		wsIngressLeaseOpTimeout = origOp
+	}
 }
 
 var (
@@ -246,6 +287,124 @@ func (s *ConcurrencyService) AcquireUserSlot(ctx context.Context, userID int64, 
 	}, nil
 }
 
+// AcquireWSIngressLease acquires a per-API-key WebSocket ingress capacity lease
+// in Redis (60s TTL, renewed every 20s with 2s op timeout). When maxConns <= 0,
+// the limit is disabled and returns (ctx, no-op, true, nil). When enabled and
+// Redis fails or does not support WS ingress leases, it fails closed with an
+// error. On lease renewal loss, the returned leaseCtx is canceled with
+// ErrOpenAIWSIngressLeaseLost while leaving the caller's parent ctx untouched.
+// The returned release function is idempotent and releases the lease exactly
+// once after joining the background renewal goroutine.
+func (s *ConcurrencyService) AcquireWSIngressLease(ctx context.Context, apiKeyID int64, maxConns int) (context.Context, func(), bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if maxConns <= 0 || apiKeyID <= 0 {
+		return ctx, func() {}, true, nil
+	}
+	if s == nil || s.cache == nil {
+		return nil, nil, false, ErrWSIngressLeaseUnsupported
+	}
+	cache, ok := s.cache.(WSIngressConcurrencyCache)
+	if !ok {
+		return nil, nil, false, ErrWSIngressLeaseUnsupported
+	}
+
+	ttlSeconds := int(wsIngressLeaseTTL / time.Second)
+	if ttlSeconds <= 0 {
+		ttlSeconds = 60
+	}
+	opTimeout := wsIngressLeaseOpTimeout
+	if opTimeout <= 0 {
+		opTimeout = 2 * time.Second
+	}
+	renewInterval := wsIngressLeaseRenewInterval
+	if renewInterval <= 0 {
+		renewInterval = 20 * time.Second
+	}
+
+	leaseID := generateRequestID()
+	acquireCtx, acquireCancel := context.WithTimeout(ctx, opTimeout)
+	acquired, err := cache.AcquireWSIngressSlot(acquireCtx, apiKeyID, maxConns, leaseID, ttlSeconds)
+	acquireCancel()
+	if err != nil {
+		// Ambiguous Redis errors (e.g. context.DeadlineExceeded or network reset
+		// after the Lua script executed on Redis) can leave leaseID committed.
+		// Perform a bounded best-effort compensating release with a detached
+		// context using the exact same leaseID while returning the original error.
+		compensateTimeout := opTimeout
+		if compensateTimeout > 2*time.Second {
+			compensateTimeout = 2 * time.Second
+		}
+		compensateCtx, compensateCancel := context.WithTimeout(context.WithoutCancel(ctx), compensateTimeout)
+		if relErr := cache.ReleaseWSIngressSlot(compensateCtx, apiKeyID, leaseID); relErr != nil {
+			logger.LegacyPrintf(
+				"service.concurrency",
+				"Warning: compensating release after ws ingress lease acquire error for api_key=%d (lease=%s) failed: %v",
+				apiKeyID, leaseID, relErr,
+			)
+		}
+		compensateCancel()
+		return nil, nil, false, err
+	}
+	if !acquired {
+		return nil, nil, false, nil
+	}
+
+	leaseCtx, cancelLease := context.WithCancelCause(ctx)
+	renewLoopCtx, cancelRenewLoop := context.WithCancel(context.Background())
+	renewDone := make(chan struct{})
+
+	go func() {
+		defer close(renewDone)
+		ticker := time.NewTicker(renewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewLoopCtx.Done():
+				return
+			case <-leaseCtx.Done():
+				return
+			case <-ticker.C:
+				refreshCtx, refreshCancel := context.WithTimeout(renewLoopCtx, opTimeout)
+				refreshed, refreshErr := cache.RefreshWSIngressSlot(refreshCtx, apiKeyID, leaseID, ttlSeconds)
+				refreshCancel()
+				if renewLoopCtx.Err() != nil {
+					return
+				}
+				if refreshErr != nil || !refreshed {
+					logger.LegacyPrintf(
+						"service.concurrency",
+						"Warning: ws ingress lease lost for api_key=%d (lease=%s, refreshed=%v, err=%v)",
+						apiKeyID, leaseID, refreshed, refreshErr,
+					)
+					cancelLease(ErrOpenAIWSIngressLeaseLost)
+					return
+				}
+			}
+		}
+	}()
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			cancelRenewLoop()
+			cancelLease(nil)
+			<-renewDone
+			relCtx, relCancel := context.WithTimeout(context.Background(), opTimeout)
+			defer relCancel()
+			if relErr := cache.ReleaseWSIngressSlot(relCtx, apiKeyID, leaseID); relErr != nil {
+				logger.LegacyPrintf(
+					"service.concurrency",
+					"Warning: failed to release ws ingress lease for api_key=%d (lease=%s): %v",
+					apiKeyID, leaseID, relErr,
+				)
+			}
+		})
+	}
+	return leaseCtx, release, true, nil
+}
+
 // TrackAPIKeySlot records one active request slot for an API key without
 // applying key-level concurrency limits. It is fail-open: Redis errors are
 // logged and return a no-op release function.
@@ -321,22 +480,35 @@ func (s *ConcurrencyService) GetAPIKeyConcurrencyBatch(ctx context.Context, apiK
 // Wait Queue Count Methods
 // ============================================
 
-// IncrementWaitCount attempts to increment the wait queue counter for a user.
-// Returns true if successful, false if the wait queue is full.
-// maxWait should be user.Concurrency + defaultExtraWaitSlots
-func (s *ConcurrencyService) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
-	if s.cache == nil {
-		// Redis not available, allow request
-		return true, nil
+// TryIncrementWaitCount attempts to increment the user wait queue counter and
+// reports both whether waiting is allowed and whether the counter was actually
+// incremented in the cache (counted=true). Callers MUST only decrement when
+// counted is true. When cache is nil, returns (true, false, nil) (fail-open
+// without decrement). Cache errors are returned without swallowing so callers
+// can fail closed (503) and never decrement another request's wait count.
+func (s *ConcurrencyService) TryIncrementWaitCount(ctx context.Context, userID int64, maxWait int) (allowed bool, counted bool, err error) {
+	if s == nil || s.cache == nil {
+		return true, false, nil
 	}
 
 	result, err := s.cache.IncrementWaitCount(ctx, userID, maxWait)
 	if err != nil {
-		// On error, allow the request to proceed (fail open)
 		logger.LegacyPrintf("service.concurrency", "Warning: increment wait count failed for user %d: %v", userID, err)
+		return false, false, err
+	}
+	return result, result, nil
+}
+
+// IncrementWaitCount attempts to increment the wait queue counter for a user.
+// Returns true if successful, false if the wait queue is full.
+// maxWait should be user.Concurrency + defaultExtraWaitSlots
+func (s *ConcurrencyService) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
+	allowed, _, err := s.TryIncrementWaitCount(ctx, userID, maxWait)
+	if err != nil {
+		// On error, allow the request to proceed (fail open)
 		return true, nil
 	}
-	return result, nil
+	return allowed, nil
 }
 
 // DecrementWaitCount decrements the wait queue counter for a user.
@@ -355,18 +527,29 @@ func (s *ConcurrencyService) DecrementWaitCount(ctx context.Context, userID int6
 	}
 }
 
-// IncrementAccountWaitCount increments the wait queue counter for an account.
-func (s *ConcurrencyService) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
-	if s.cache == nil {
-		return true, nil
+// TryIncrementAccountWaitCount attempts to increment the account wait queue
+// counter and reports (allowed, counted, err). Callers MUST only call
+// DecrementAccountWaitCount when counted is true.
+func (s *ConcurrencyService) TryIncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (allowed bool, counted bool, err error) {
+	if s == nil || s.cache == nil {
+		return true, false, nil
 	}
 
 	result, err := s.cache.IncrementAccountWaitCount(ctx, accountID, maxWait)
 	if err != nil {
 		logger.LegacyPrintf("service.concurrency", "Warning: increment wait count failed for account %d: %v", accountID, err)
+		return false, false, err
+	}
+	return result, result, nil
+}
+
+// IncrementAccountWaitCount increments the wait queue counter for an account.
+func (s *ConcurrencyService) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
+	allowed, _, err := s.TryIncrementAccountWaitCount(ctx, accountID, maxWait)
+	if err != nil {
 		return true, nil
 	}
-	return result, nil
+	return allowed, nil
 }
 
 // DecrementAccountWaitCount decrements the wait queue counter for an account.
@@ -553,26 +736,18 @@ func (s *ConcurrencyService) CleanupExpiredAccountSlots(ctx context.Context, acc
 }
 
 // StartSlotCleanupWorker starts a background cleanup worker for expired account slots.
-func (s *ConcurrencyService) StartSlotCleanupWorker(accountRepo AccountRepository, interval time.Duration) {
-	if s == nil || s.cache == nil || accountRepo == nil || interval <= 0 {
+func (s *ConcurrencyService) StartSlotCleanupWorker(_ AccountRepository, interval time.Duration) {
+	if s == nil || s.cache == nil || interval <= 0 {
 		return
 	}
 
 	runCleanup := func() {
-		listCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		accounts, err := accountRepo.ListSchedulable(listCtx)
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := s.cache.CleanupExpiredAccountSlotKeys(cleanupCtx)
 		cancel()
 		if err != nil {
-			logger.LegacyPrintf("service.concurrency", "Warning: list schedulable accounts failed: %v", err)
+			logger.LegacyPrintf("service.concurrency", "Warning: cleanup expired account slots failed: %v", err)
 			return
-		}
-		for _, account := range accounts {
-			accountCtx, accountCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			err := s.cache.CleanupExpiredAccountSlots(accountCtx, account.ID)
-			accountCancel()
-			if err != nil {
-				logger.LegacyPrintf("service.concurrency", "Warning: cleanup expired slots failed for account %d: %v", account.ID, err)
-			}
 		}
 	}
 

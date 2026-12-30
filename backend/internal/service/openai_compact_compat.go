@@ -18,7 +18,13 @@ func openAICodexClientSessionID(c *gin.Context, body []byte) string {
 // WriteOpenAICompactSSEFailureMessage terminates a compact stream whose HTTP
 // status was already committed by a keepalive comment.
 func WriteOpenAICompactSSEFailureMessage(c *gin.Context, status int, errType, message string) {
-	writeOpenAICompactSSEFailureMessage(c, status, errType, message)
+	writeOpenAICompactSSEFailureMessageWithCode(c, status, errType, "", message)
+}
+
+// WriteOpenAICompactSSEFailureMessageWithCode terminates a compact stream while
+// preserving an explicit machine-readable admission/error code when non-empty.
+func WriteOpenAICompactSSEFailureMessageWithCode(c *gin.Context, status int, errType, code, message string) {
+	writeOpenAICompactSSEFailureMessageWithCode(c, status, errType, code, message)
 }
 
 const openAIWSOriginalExecutionScopeKey = "openai_ws_original_execution_scope"

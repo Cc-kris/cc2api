@@ -62,6 +62,45 @@ func TestUsageLogAuditIndexMigrationsCoverAllConcurrentIndexes(t *testing.T) {
 	// 确认扫描范围确实覆盖了旧迁移与新迁移，避免目录变化后测试空转通过。
 	require.Contains(t, scanned, "062_add_scheduler_and_usage_composite_indexes_notx.sql")
 	require.Contains(t, scanned, "284_account_spark_shadow_indexes_notx.sql")
+	require.Contains(t, scanned, "400_account_group_scheduler_indexes_notx.sql")
+	require.Contains(t, scanned, "401_account_auto_pause_partial_index_notx.sql")
+}
+
+func TestV12Invalid400AccountGroupSchedulerIndexesAreDroppedBeforeRetry(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	for _, idx := range []string{
+		"idx_account_groups_group_priority_account",
+		"idx_account_groups_account_priority_group",
+	} {
+		mock.ExpectQuery(regexp.QuoteMeta("SELECT EXISTS (")).
+			WithArgs(idx).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+		mock.ExpectExec(regexp.QuoteMeta("DROP INDEX CONCURRENTLY IF EXISTS " + idx)).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+	}
+
+	err = prepareNonTransactionalMigration(context.Background(), db, "400_account_group_scheduler_indexes_notx.sql")
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestV12Invalid401AutoPauseExpiryIndexIsDroppedBeforeRetry(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT EXISTS (")).
+		WithArgs("idx_accounts_autopause_expiry_due").
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+	mock.ExpectExec(regexp.QuoteMeta("DROP INDEX CONCURRENTLY IF EXISTS idx_accounts_autopause_expiry_due")).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+
+	err = prepareNonTransactionalMigration(context.Background(), db, "401_account_auto_pause_partial_index_notx.sql")
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestV09T02Invalid328aIndexIsDroppedBeforeRetry(t *testing.T) {

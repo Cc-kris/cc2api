@@ -60,12 +60,18 @@ func TestOpenAISchedulerRateFreshness(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := rateCandidate(1, 0.23, now)
+			a.RateMultiplier = float64PtrForTest(0.9)
 			tc.edit(a.Extra[UpstreamBillingProbeExtraKey].(map[string]any))
 			for range 2 {
-				rate, ok := openAISchedulingRate(&a, now, 1)
+				freshRate, ok := openAIFreshUpstreamBillingRate(&a, now)
 				require.Equal(t, tc.valid, ok)
+				schedRate, schedOK := openAISchedulingRate(&a, now, float64PtrForTest(1))
+				require.True(t, schedOK)
 				if ok {
-					require.Equal(t, 0.23, rate)
+					require.Equal(t, 0.23, freshRate)
+					require.Equal(t, 0.23, schedRate)
+				} else {
+					require.Equal(t, 0.9, schedRate)
 				}
 				a.Extra[UpstreamBillingProbeExtraKey] = OpenAISchedulingProbeProjection(&a)
 			}
@@ -78,10 +84,12 @@ func TestOpenAISchedulerRateNeutralAndCoverage(t *testing.T) {
 	high, low, unknown := rateCandidate(1, 4, now), rateCandidate(2, 1, now), rateCandidate(3, 0, now.Add(-time.Hour))
 	missing := rateCandidate(4, 0, now)
 	missing.Extra = nil
-	controls := OpenAISchedulerSettings{LowUpstreamRatePriorityEnabled: true, OAuthSchedulingRateMultiplier: 1}
+	controls := OpenAISchedulerSettings{LowUpstreamRatePriorityEnabled: true, OAuthSchedulingRateMultiplier: float64PtrForTest(1)}
+	// Unprobed OpenAI API key accounts fall back to BillingRateMultiplier() == 1.0,
+	// so unknown/missing/low all sort before high(4) while keeping stable relative order.
 	order := []*Account{&high, &unknown, &missing, &low}
 	preferLowOpenAIRates(order, controls, false)
-	require.Equal(t, []*Account{&low, &unknown, &missing, &high}, order)
+	require.Equal(t, []*Account{&unknown, &missing, &low, &high}, order)
 	order = []*Account{&missing, &high}
 	preferLowOpenAIRates(order, controls, false)
 	require.Equal(t, &missing, order[0])
@@ -90,16 +98,29 @@ func TestOpenAISchedulerRateNeutralAndCoverage(t *testing.T) {
 		for _, a := range accounts {
 			candidates = append(candidates, openAIAccountCandidateScore{account: a})
 		}
-		return openAIUpstreamCostAdjustments(candidates, now, 1)
+		return openAIUpstreamCostAdjustments(candidates, now, float64PtrForTest(1))
 	}
-	require.Empty(t, calculate(&missing, &unknown, &high))
+	// Equal effective rates (1.0 fallback vs 1.0 probed) stay exact no-op.
+	require.Empty(t, calculate(&missing, &unknown, &low))
+	// Fallback 1.0 vs probed 4.0 produces distinct adjustments.
+	twoMixed := calculate(&missing, &high)
+	require.Positive(t, twoMixed[missing.ID])
+	require.Negative(t, twoMixed[high.ID])
+	mixed := calculate(&missing, &unknown, &high)
+	require.Zero(t, mixed[missing.ID])
+	require.Negative(t, mixed[high.ID])
+	require.Greater(t, mixed[missing.ID], mixed[high.ID])
+
+	// Non-OpenAI accounts are neutral (no rate signal) and attenuate coverage.
+	nonOpenAI1 := &Account{ID: 30, Platform: PlatformGrok, Type: AccountTypeAPIKey}
+	nonOpenAI2 := &Account{ID: 31, Platform: PlatformAnthropic, Type: AccountTypeAPIKey}
 	dense := calculate(&high, &low)
-	sparse := calculate(&high, &low, &unknown, &missing)
+	sparse := calculate(&high, &low, nonOpenAI1, nonOpenAI2)
 	require.Positive(t, dense[low.ID])
 	require.Negative(t, dense[high.ID])
 	require.Equal(t, dense[low.ID]/2, sparse[low.ID])
-	require.Zero(t, sparse[unknown.ID])
-	require.Zero(t, sparse[missing.ID])
+	require.Zero(t, sparse[nonOpenAI1.ID])
+	require.Zero(t, sparse[nonOpenAI2.ID])
 	zero := rateCandidate(5, 0, now)
 	zeroFactors := calculate(&low, &zero)
 	require.Equal(t, 0.5, zeroFactors[zero.ID])
@@ -110,12 +131,106 @@ func TestOpenAISchedulerRateNeutralAndCoverage(t *testing.T) {
 	require.GreaterOrEqual(t, factors[outlier.ID], -0.5)
 	low.Type = AccountTypeOAuth
 	require.Empty(t, calculate(&low, &missing))
-	rate, ok := openAISchedulingRate(&low, now, 0.07)
+	rate, ok := openAISchedulingRate(&low, now, float64PtrForTest(0.07))
 	require.True(t, ok)
 	require.Equal(t, 0.07, rate)
 	low.Platform = PlatformSeedace
-	_, ok = openAISchedulingRate(&low, now, 0.07)
+	_, ok = openAISchedulingRate(&low, now, float64PtrForTest(0.07))
 	require.False(t, ok)
+}
+
+func TestOpenAISchedulingRateFallbackAndModes(t *testing.T) {
+	now := time.Now()
+	for _, accountType := range []string{AccountTypeAPIKey, AccountTypeOAuth, AccountTypeSetupToken} {
+		t.Run(accountType+" fallback without probe or override", func(t *testing.T) {
+			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: accountType}
+			for _, tt := range []struct {
+				configured *float64
+				want       float64
+				known      bool
+			}{
+				{float64PtrForTest(0.3), 0.3, true},
+				{float64PtrForTest(0), 0, true},
+				{nil, 1, true},
+				{float64PtrForTest(-1), 1, true},
+				{float64PtrForTest(math.NaN()), 0, false},
+				{float64PtrForTest(math.Inf(1)), 0, false},
+			} {
+				account.RateMultiplier = tt.configured
+				rate, ok := openAISchedulingRate(account, now, nil)
+				require.Equal(t, tt.known, ok)
+				if ok {
+					require.Equal(t, tt.want, rate)
+				}
+			}
+		})
+	}
+
+	oauth := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, RateMultiplier: float64PtrForTest(0.3)}
+	for _, override := range []float64{0, 0.7} {
+		o := override
+		rate, ok := openAISchedulingRate(oauth, now, &o)
+		require.True(t, ok)
+		require.Equal(t, override, rate)
+	}
+	for _, override := range []float64{-1, math.NaN(), math.Inf(1)} {
+		o := override
+		rate, ok := openAISchedulingRate(oauth, now, &o)
+		require.True(t, ok)
+		require.Equal(t, 0.3, rate)
+	}
+	_, ok := openAISchedulingRate(nil, now, nil)
+	require.False(t, ok)
+
+	// Shared by legacy preferLowOpenAIRates and advanced openAIUpstreamCostAdjustments.
+	for _, accountType := range []string{AccountTypeAPIKey, AccountTypeOAuth} {
+		t.Run("shared/"+accountType, func(t *testing.T) {
+			cheap := &Account{ID: 1, Platform: PlatformOpenAI, Type: accountType, RateMultiplier: float64PtrForTest(0.3)}
+			expensive := &Account{ID: 2, Platform: PlatformOpenAI, Type: accountType, RateMultiplier: float64PtrForTest(0.8)}
+			order := []*Account{expensive, cheap}
+			preferLowOpenAIRates(order, OpenAISchedulerSettings{LowUpstreamRatePriorityEnabled: true, OAuthSchedulingRateMultiplier: nil}, false)
+			require.Equal(t, []*Account{cheap, expensive}, order)
+
+			factors := openAIUpstreamCostAdjustments([]openAIAccountCandidateScore{{account: cheap}, {account: expensive}}, now, nil)
+			require.Greater(t, factors[cheap.ID], factors[expensive.ID])
+
+			if accountType == AccountTypeOAuth {
+				// Global OAuth override equalizes both OAuth accounts.
+				order = []*Account{expensive, cheap}
+				preferLowOpenAIRates(order, OpenAISchedulerSettings{LowUpstreamRatePriorityEnabled: true, OAuthSchedulingRateMultiplier: float64PtrForTest(0.7)}, false)
+				require.Equal(t, []*Account{expensive, cheap}, order)
+				require.Empty(t, openAIUpstreamCostAdjustments([]openAIAccountCandidateScore{{account: cheap}, {account: expensive}}, now, float64PtrForTest(0.7)))
+			}
+		})
+	}
+}
+
+func TestOpenAIOAuthSchedulingRateRuntimePreservesExplicitClear(t *testing.T) {
+	openAISchedulerControlsCache.Store(nil)
+	defer openAISchedulerControlsCache.Store(nil)
+	for _, tt := range []struct {
+		name   string
+		values map[string]string
+		want   *float64
+	}{
+		{"absent", map[string]string{}, float64PtrForTest(1)},
+		{"cleared", map[string]string{SettingKeyOpenAIOAuthSchedulingRateMultiplier: ""}, nil},
+		{"zero", map[string]string{SettingKeyOpenAIOAuthSchedulingRateMultiplier: "0"}, float64PtrForTest(0)},
+		{"override", map[string]string{SettingKeyOpenAIOAuthSchedulingRateMultiplier: "0.7"}, float64PtrForTest(0.7)},
+		{"invalid falls back to nil", map[string]string{SettingKeyOpenAIOAuthSchedulingRateMultiplier: "-1"}, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			openAISchedulerControlsCache.Store(nil)
+			svc := &OpenAIGatewayService{
+				rateLimitService: &RateLimitService{settingService: &SettingService{
+					settingRepo: &openAIAdvancedSchedulerSettingRepoStub{values: tt.values},
+				}},
+			}
+			for range 2 {
+				require.Equal(t, tt.want, svc.schedulerControls(context.Background()).OAuthSchedulingRateMultiplier)
+			}
+		})
+	}
 }
 
 func rateGateway(t *testing.T, advanced, legacy, batch bool, weight string, accounts ...Account) *OpenAIGatewayService {

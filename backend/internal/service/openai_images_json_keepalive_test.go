@@ -90,7 +90,7 @@ func TestOpenAIImagesJSONKeepalive_LateErrorRemainsJSON(t *testing.T) {
 	defer stop()
 
 	time.Sleep(20 * time.Millisecond)
-	require.Equal(t, http.StatusOK, rec.Code, "an ordinary client keeps the committed status")
+	require.Equal(t, http.StatusOK, c.Writer.Status(), "an ordinary client keeps the committed status")
 	wrote := writeOpenAIImagesUpstreamErrorResponse(c, &OpenAIImagesUpstreamError{
 		StatusCode: http.StatusTooManyRequests,
 		ErrorType:  "rate_limit_error",

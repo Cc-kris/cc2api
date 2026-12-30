@@ -393,7 +393,7 @@ FROM grouped ORDER BY %s %s NULLS LAST,dimension_key ASC LIMIT $%d OFFSET $%d`,
 func (r *financeReportRepository) ListFinanceDetails(ctx context.Context, filter service.FinanceReportFilter, request service.FinanceDetailsRequest) ([]service.FinanceDetailFact, int64, error) {
 	where, args := financeReportWhere(filter, "ufr")
 	if request.RequestID != "" {
-		args = append(args, request.RequestID)
+		args = append(args, normalizeUsageLogRequestID(request.RequestID, usageLogRequestIDMaxRunes))
 		where += fmt.Sprintf(" AND ul.request_id=$%d", len(args))
 	}
 	costStatuses := []string{"exact", "estimated"}

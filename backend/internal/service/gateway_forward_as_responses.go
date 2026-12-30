@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
@@ -127,14 +128,18 @@ func (s *GatewayService) ForwardAsResponses(
 
 	// 10–11. Rebuild each attempt with its own upstream context and the native
 	// Messages same-account retry budget; pool retries remain handler-owned.
+	var lastUpstreamURL string
+	var buildRequestFailed bool
 	upstreamStart := time.Now()
 	resp, err := s.doAnthropicCompatUpstream(ctx, c, account, func() (*http.Response, error) {
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
 		upstreamReq, buildErr := s.buildUpstreamRequest(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
 		releaseUpstreamCtx()
 		if buildErr != nil {
+			buildRequestFailed = true
 			return nil, fmt.Errorf("build upstream request: %w", buildErr)
 		}
+		lastUpstreamURL = safeUpstreamURL(upstreamReq.URL.String())
 		return s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	})
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
@@ -142,27 +147,12 @@ func (s *GatewayService) ForwardAsResponses(
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
-		if errors.Is(err, context.Canceled) || ctx.Err() != nil || c.Request.Context().Err() != nil {
+		if buildRequestFailed {
 			return nil, err
 		}
-		safeErr := sanitizeUpstreamErrorMessage(err.Error())
-		setOpsUpstreamError(c, 0, safeErr, "")
-		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-			ProxyID:            opsUpstreamProxyID(account),
-			ProxyName:          opsUpstreamProxyName(account),
-			Platform:           account.Platform,
-			AccountID:          account.ID,
-			AccountName:        account.Name,
-			UpstreamStatusCode: 0,
-			Kind:               "request_error",
-			Message:            safeErr,
+		return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
+			UpstreamURL: lastUpstreamURL,
 		})
-		s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
-		if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
-			return nil, foErr
-		}
-		writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream request failed")
-		return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -807,13 +797,69 @@ func (inputs bufferedAnthropicToolInputs) add(index int, input *json.RawMessage,
 }
 
 // writeResponsesError writes an error response in OpenAI Responses API format.
+// When SSE admission heartbeats were already flushed (without a semantic
+// response), it emits one protocol-compliant response.failed SSE frame instead
+// of appending bare JSON onto the event stream.
 func writeResponsesError(c *gin.Context, statusCode int, code, message string) {
+	if c == nil || c.Writer == nil || IsResponseCommitted(c) {
+		return
+	}
+	if GatewayStreamHasOnlyHeartbeats(c) {
+		MarkOpsStreamError(c, code, message, statusCode)
+		writeResponsesHeartbeatSSEFailed(c, code, message)
+		return
+	}
+	if c.Writer.Written() && isSSEContentTypeHeader(c.Writer.Header().Get("Content-Type")) {
+		if continuation := StreamContinuationFromContext(c); continuation != nil && continuation.Active() {
+			continuation.WriteResponsesExhaustedFailure(c, message)
+			return
+		}
+		MarkOpsStreamError(c, code, message, statusCode)
+		writeResponsesHeartbeatSSEFailed(c, code, message)
+		return
+	}
+	MarkResponseCommitted(c)
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
 			"code":    code,
 			"message": message,
 		},
 	})
+}
+
+func isSSEContentTypeHeader(contentType string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(contentType)), "text/event-stream")
+}
+
+func writeResponsesHeartbeatSSEFailed(c *gin.Context, code, message string) {
+	if c == nil || c.Writer == nil || ResponsesTerminalEventWritten(c) || IsResponseCommitted(c) {
+		return
+	}
+	errorCode := mapCompactResponsesErrorCode(code, "")
+	payload, err := json.Marshal(map[string]any{
+		"type":            "response.failed",
+		"sequence_number": 0,
+		"response": map[string]any{
+			"id":         "resp_" + strings.ReplaceAll(uuid.NewString(), "-", ""),
+			"object":     "response",
+			"created_at": time.Now().Unix(),
+			"status":     "failed",
+			"output":     []any{},
+			"error": map[string]any{
+				"code":    errorCode,
+				"message": message,
+			},
+		},
+	})
+	if err != nil {
+		return
+	}
+	_, _ = c.Writer.Write([]byte("event: response.failed\ndata: "))
+	_, _ = c.Writer.Write(payload)
+	_, _ = c.Writer.Write([]byte("\n\n"))
+	c.Writer.Flush()
+	c.Set(openAIResponsesTerminalWrittenKey, true)
+	MarkResponseCommitted(c)
 }
 
 // mapUpstreamStatusCode maps upstream HTTP status codes to appropriate client-facing codes.

@@ -77,6 +77,9 @@ func TestMigrationsRunner_IsIdempotent_AndSchemaIsUpToDate(t *testing.T) {
 	requireColumn(t, tx, "accounts", "overload_until", "timestamp with time zone", 0, true)
 	requireColumn(t, tx, "accounts", "session_window_status", "character varying", 20, true)
 	requireColumn(t, tx, "accounts", "upstream_cost_multiplier", "numeric", 0, true)
+	requireIndex(t, tx, "accounts", "idx_accounts_autopause_expiry_due")
+	requireIndex(t, tx, "account_groups", "idx_account_groups_group_priority_account")
+	requireIndex(t, tx, "account_groups", "idx_account_groups_account_priority_group")
 
 	// groups: OpenAI Live 默认关闭，管理员显式开启后才可访问。
 	requireColumn(t, tx, "groups", "allow_live", "boolean", 0, false)

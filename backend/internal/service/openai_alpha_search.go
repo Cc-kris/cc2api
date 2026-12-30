@@ -215,7 +215,7 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 		if endpointUnsupported || s.shouldFailoverOpenAIUpstreamResponse(ctx, status, message, respBody) {
 			// Tool endpoint rejection does not establish globally invalid credentials.
 			if status != http.StatusUnauthorized && status != http.StatusNotFound && status != http.StatusMethodNotAllowed {
-				s.handleOpenAIAccountUpstreamError(ctx, account, status, resp.Header, respBody)
+				s.handleOpenAIAccountUpstreamError(ctx, account, status, resp.Header, respBody, canonicalOpenAIAccountSchedulingModel(account, upstreamModel))
 			}
 			return nil, &UpstreamFailoverError{StatusCode: status, ResponseBody: respBody, ResponseHeaders: resp.Header.Clone()}
 		}

@@ -7,6 +7,7 @@ import en from '@/i18n/locales/en'
 import {
   formatOAuthSchedulingRateMultiplier,
   normalizeSchedulerOverrides,
+  oauthSchedulingRateMultiplierValid,
   parseOAuthSchedulingRateMultiplier,
   schedulerOverrideKeys,
   schedulerOverridesValid,
@@ -139,7 +140,7 @@ describe('openaiSchedulerSettings upstream cost helpers', () => {
   it('parses and formats OAuth scheduling rate multiplier preserving explicit zero', () => {
     expect(parseOAuthSchedulingRateMultiplier(0)).toBe(0)
     expect(parseOAuthSchedulingRateMultiplier('0')).toBe(0)
-    expect(Object.is(parseOAuthSchedulingRateMultiplier('-0'), 0)).toBe(true)
+    expect(parseOAuthSchedulingRateMultiplier('-0')).toBeNull()
     expect(parseOAuthSchedulingRateMultiplier('0.05')).toBe(0.05)
     expect(parseOAuthSchedulingRateMultiplier('1.5')).toBe(1.5)
     expect(parseOAuthSchedulingRateMultiplier('-1')).toBeNull()
@@ -153,10 +154,36 @@ describe('openaiSchedulerSettings upstream cost helpers', () => {
     expect(parseOAuthSchedulingRateMultiplier(null)).toBeNull()
     expect(parseOAuthSchedulingRateMultiplier(undefined)).toBeNull()
 
+    expect(oauthSchedulingRateMultiplierValid(0)).toBe(true)
+    expect(oauthSchedulingRateMultiplierValid('0')).toBe(true)
+    expect(oauthSchedulingRateMultiplierValid('0.05')).toBe(true)
+    expect(oauthSchedulingRateMultiplierValid('')).toBe(true)
+    expect(oauthSchedulingRateMultiplierValid('   ')).toBe(true)
+    expect(oauthSchedulingRateMultiplierValid(null)).toBe(true)
+    expect(oauthSchedulingRateMultiplierValid(undefined)).toBe(true)
+    expect(oauthSchedulingRateMultiplierValid('-1')).toBe(false)
+    expect(oauthSchedulingRateMultiplierValid('-0')).toBe(false)
+    expect(oauthSchedulingRateMultiplierValid(-0.01)).toBe(false)
+    expect(oauthSchedulingRateMultiplierValid('NaN')).toBe(false)
+    expect(oauthSchedulingRateMultiplierValid('Infinity')).toBe(false)
+    expect(oauthSchedulingRateMultiplierValid('abc')).toBe(false)
+
+    // R36-01: strictly reject non-decimal syntax (hex, scientific notation, sign, incomplete decimals, overflow)
+    for (const bad of ['0x10', '-1e-999', '1e2', '1E2', '+1', '0.', '.5', '1.2abc', '9'.repeat(400)]) {
+      expect(parseOAuthSchedulingRateMultiplier(bad)).toBeNull()
+      expect(oauthSchedulingRateMultiplierValid(bad)).toBe(false)
+      expect(
+        schedulerOverridesValid({
+          ...defaultSchedulerOverrides(),
+          openai_advanced_scheduler_weight_load: bad,
+        }),
+      ).toBe(false)
+    }
+
     expect(formatOAuthSchedulingRateMultiplier(0)).toBe('0')
     expect(formatOAuthSchedulingRateMultiplier(0.05)).toBe('0.05')
     expect(formatOAuthSchedulingRateMultiplier(undefined)).toBe('1')
-    expect(formatOAuthSchedulingRateMultiplier(null)).toBe('1')
+    expect(formatOAuthSchedulingRateMultiplier(null)).toBe('')
     expect(formatOAuthSchedulingRateMultiplier(-1)).toBe('1')
   })
 
@@ -283,7 +310,43 @@ describe('SettingsView OpenAI upstream rate preferences', () => {
     wrapper.unmount()
   })
 
-  it('blocks save and shows error for negative/empty OAuth multiplier or negative upstream cost weight', async () => {
+  it('loads null OAuth multiplier as empty and preserves null when saving unrelated setting (P1-03)', async () => {
+    getSettings.mockResolvedValueOnce({
+      site_name: 'Before',
+      openai_advanced_scheduler_enabled: true,
+      openai_low_upstream_rate_priority_enabled: false,
+      openai_oauth_scheduling_rate_multiplier: null,
+      openai_advanced_scheduler_weight_upstream_cost: '',
+      openai_advanced_scheduler_effective_weight_upstream_cost: '0.4',
+    })
+    updateSettings.mockImplementationOnce(async (payload) => ({
+      ...payload,
+      openai_oauth_scheduling_rate_multiplier: null,
+      openai_advanced_scheduler_effective_weight_upstream_cost: '0.4',
+    }))
+
+    const wrapper = mountSettingsView()
+    await flushPromises()
+
+    const oauthInput = wrapper.get<HTMLInputElement>('#openai_oauth_scheduling_rate_multiplier')
+    expect(oauthInput.element.value).toBe('')
+
+    // Modify an unrelated field only and save.
+    const siteNameInput = wrapper.find('input[name="site_name"], #site_name')
+    if (siteNameInput.exists()) {
+      await siteNameInput.setValue('After')
+    }
+    await wrapper.find('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateSettings).toHaveBeenCalledTimes(1)
+    const payload = updateSettings.mock.calls[0]?.[0] as Record<string, unknown>
+    expect(payload.openai_oauth_scheduling_rate_multiplier).toBeNull()
+    expect(oauthInput.element.value).toBe('')
+    wrapper.unmount()
+  })
+
+  it('blocks save for negative OAuth multiplier or negative upstream cost weight, and clears override with empty string', async () => {
     getSettings.mockResolvedValueOnce({
       openai_advanced_scheduler_enabled: true,
       openai_low_upstream_rate_priority_enabled: false,
@@ -291,6 +354,10 @@ describe('SettingsView OpenAI upstream rate preferences', () => {
       openai_advanced_scheduler_weight_upstream_cost: '',
       openai_advanced_scheduler_effective_weight_upstream_cost: '0',
     })
+    updateSettings.mockImplementationOnce(async (payload) => ({
+      ...payload,
+      openai_advanced_scheduler_effective_weight_upstream_cost: '0',
+    }))
 
     const wrapper = mountSettingsView()
     await flushPromises()
@@ -308,11 +375,10 @@ describe('SettingsView OpenAI upstream rate preferences', () => {
     await wrapper.get('#openai_oauth_scheduling_rate_multiplier').setValue('')
     await wrapper.find('form').trigger('submit.prevent')
     await flushPromises()
-    expect(updateSettings).not.toHaveBeenCalled()
-    expect(showError).toHaveBeenCalledWith(
-      'admin.settings.scheduling.oauthSchedulingRateMultiplierInvalid',
-    )
+    expect(updateSettings).toHaveBeenCalledTimes(1)
+    expect((updateSettings.mock.calls[0]?.[0] as Record<string, unknown>).openai_oauth_scheduling_rate_multiplier).toBeNull()
 
+    updateSettings.mockClear()
     showError.mockReset()
     await wrapper.get('#openai_oauth_scheduling_rate_multiplier').setValue('0.5')
     await wrapper.get('#openai_advanced_scheduler_weight_upstream_cost').setValue('-0.2')
@@ -382,7 +448,7 @@ describe('SettingsView OpenAI upstream rate preferences', () => {
     },
   )
 
-  it('rejects whitespace-only OAuth multiplier while normalizing whitespace-only upstream cost weight to inherit YAML', async () => {
+  it('treats whitespace-only OAuth multiplier as cleared (null) and normalizes whitespace-only upstream cost weight to inherit YAML', async () => {
     getSettings.mockResolvedValueOnce({
       openai_advanced_scheduler_enabled: true,
       openai_low_upstream_rate_priority_enabled: false,
@@ -390,7 +456,7 @@ describe('SettingsView OpenAI upstream rate preferences', () => {
       openai_advanced_scheduler_weight_upstream_cost: '0.2',
       openai_advanced_scheduler_effective_weight_upstream_cost: '0.4',
     })
-    updateSettings.mockImplementationOnce(async (payload) => ({
+    updateSettings.mockImplementation(async (payload) => ({
       ...payload,
       openai_advanced_scheduler_effective_weight_upstream_cost: '0.4',
     }))
@@ -401,18 +467,15 @@ describe('SettingsView OpenAI upstream rate preferences', () => {
     await wrapper.get('#openai_oauth_scheduling_rate_multiplier').setValue('   ')
     await wrapper.find('form').trigger('submit.prevent')
     await flushPromises()
-    expect(updateSettings).not.toHaveBeenCalled()
-    expect(showError).toHaveBeenCalledWith(
-      'admin.settings.scheduling.oauthSchedulingRateMultiplierInvalid',
-    )
+    expect(updateSettings).toHaveBeenCalledTimes(1)
+    expect((updateSettings.mock.calls[0]?.[0] as Record<string, unknown>).openai_oauth_scheduling_rate_multiplier).toBeNull()
 
-    showError.mockReset()
     await wrapper.get('#openai_oauth_scheduling_rate_multiplier').setValue('0')
     await wrapper.get('#openai_advanced_scheduler_weight_upstream_cost').setValue('   ')
     await wrapper.find('form').trigger('submit.prevent')
     await flushPromises()
-    expect(updateSettings).toHaveBeenCalledTimes(1)
-    const payload = updateSettings.mock.calls[0]?.[0] as Record<string, unknown>
+    expect(updateSettings).toHaveBeenCalledTimes(2)
+    const payload = updateSettings.mock.calls[1]?.[0] as Record<string, unknown>
     expect(payload.openai_oauth_scheduling_rate_multiplier).toBe(0)
     expect(payload.openai_advanced_scheduler_weight_upstream_cost).toBe('')
     wrapper.unmount()

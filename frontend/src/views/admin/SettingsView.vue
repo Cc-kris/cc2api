@@ -8772,6 +8772,7 @@ import {
   defaultSchedulerOverrides,
   formatOAuthSchedulingRateMultiplier,
   normalizeSchedulerOverrides,
+  oauthSchedulingRateMultiplierValid,
   parseOAuthSchedulingRateMultiplier,
   schedulerOverrideKeyValid,
   schedulerOverrideKeys,
@@ -8791,7 +8792,7 @@ const schedulerLowUpstreamRatePriority = ref(false);
 const schedulerOAuthRateMultiplier = ref('1');
 const schedulerEffectiveWeightUpstreamCost = ref('');
 const isOAuthRateMultiplierValid = computed(
-  () => parseOAuthSchedulingRateMultiplier(schedulerOAuthRateMultiplier.value) !== null,
+  () => oauthSchedulingRateMultiplierValid(schedulerOAuthRateMultiplier.value),
 );
 const isSchedulerOverridesValid = computed(() => schedulerOverridesValid(schedulerOverrides));
 const isSchedulerOverrideKeyValid = (key: (typeof schedulerOverrideKeys)[number]) =>
@@ -10695,13 +10696,13 @@ async function saveSettings() {
     appStore.showError(t('admin.settings.scheduling.schedulerInvalid'));
     return;
   }
-  const parsedOAuthSchedulingRateMultiplier = parseOAuthSchedulingRateMultiplier(
-    schedulerOAuthRateMultiplier.value,
-  );
-  if (parsedOAuthSchedulingRateMultiplier === null) {
+  if (!oauthSchedulingRateMultiplierValid(schedulerOAuthRateMultiplier.value)) {
     appStore.showError(t('admin.settings.scheduling.oauthSchedulingRateMultiplierInvalid'));
     return;
   }
+  const parsedOAuthSchedulingRateMultiplier = parseOAuthSchedulingRateMultiplier(
+    schedulerOAuthRateMultiplier.value,
+  );
   if (Object.values(form.account_scheduling_thresholds).some(value => !Number.isInteger(value) || value < 1 || value > 100)) {
     appStore.showError(t('admin.settings.scheduling.thresholdInvalid'));
     return;

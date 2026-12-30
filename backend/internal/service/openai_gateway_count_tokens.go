@@ -107,7 +107,11 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 			return nil
 		}
 		if s.rateLimitService != nil {
-			s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
+			errModel := strings.TrimSpace(prepared.OriginalModel)
+			if errModel == "" {
+				errModel = strings.TrimSpace(prepared.BillingModel)
+			}
+			s.rateLimitService.HandleUpstreamError(withUpstreamErrorRequestedModel(ctx, errModel), account, resp.StatusCode, resp.Header, respBody, errModel)
 		}
 		upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
 		setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
@@ -321,7 +325,11 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 		}
 
 		if s.rateLimitService != nil {
-			s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
+			errModel := strings.TrimSpace(prepared.BillingModel)
+			if errModel == "" {
+				errModel = strings.TrimSpace(prepared.OriginalModel)
+			}
+			s.rateLimitService.HandleUpstreamError(withUpstreamErrorRequestedModel(ctx, errModel), account, resp.StatusCode, resp.Header, respBody, errModel)
 		}
 
 		upstreamDetail := ""

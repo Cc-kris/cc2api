@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { addMonthsToTimestamp } from '../format'
+import { addMonthsToTimestamp, formatCostFixed } from '../format'
 import { formatMultiplier } from '../formatters'
 
 describe('addMonthsToTimestamp', () => {
@@ -44,5 +44,23 @@ describe('formatMultiplier', () => {
     expect(formatMultiplier(0.001)).toBe('0.001')
     expect(formatMultiplier(0.0001)).toBe('0.0001')
     expect(formatMultiplier(0.00005)).toBe('0.000050')
+  })
+})
+
+describe('formatCostFixed', () => {
+  it('falls back to 0 for null, undefined, NaN, and non-finite numbers', () => {
+    expect(formatCostFixed(undefined)).toBe('0.0000')
+    expect(formatCostFixed(null)).toBe('0.0000')
+    expect(formatCostFixed(NaN)).toBe('0.0000')
+    expect(formatCostFixed(Infinity)).toBe('0.0000')
+    expect(formatCostFixed(-Infinity)).toBe('0.0000')
+    expect(formatCostFixed(-0)).toBe('0.0000')
+    expect(formatCostFixed(undefined, 2)).toBe('0.00')
+  })
+
+  it('formats finite numbers with fixed fraction digits', () => {
+    expect(formatCostFixed(1.23456)).toBe('1.2346')
+    expect(formatCostFixed(1.23456, 2)).toBe('1.23')
+    expect(formatCostFixed(0.5, 4)).toBe('0.5000')
   })
 })

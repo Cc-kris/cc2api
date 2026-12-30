@@ -6,6 +6,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
 
 const openAIHTTPResponseOwnerContextKey = "openai_http_response_owner"
@@ -45,6 +46,48 @@ func (s *OpenAIGatewayService) BindOpenAIHTTPResponseOwner(ctx context.Context, 
 	return s.getOpenAIWSStateStore().BindHTTPResponseOwner(ctx, groupID, responseID, userID, apiKeyID, s.openAIWSResponseStickyTTL())
 }
 
+func (s *OpenAIGatewayService) bindHTTPResponseAccount(ctx context.Context, c *gin.Context, account *Account, responseID string) {
+	if s == nil || account == nil || account.ID <= 0 {
+		return
+	}
+	responseID = strings.TrimSpace(responseID)
+	if responseID == "" {
+		return
+	}
+	store := s.getOpenAIWSStateStore()
+	if store == nil {
+		return
+	}
+	// The client may close the stream immediately after receiving its terminal
+	// event, canceling the request context before these durable affinity writes
+	// run. Detach cancellation once and share a single absolute deadline across
+	// both account and owner writes so an exhausted budget is never restarted.
+	bindCtx, cancel := withOpenAIWSStateStoreDetachedRedisTimeout(ctx)
+	defer cancel()
+
+	groupID := getOpenAIGroupIDFromContext(c)
+	ttl := s.openAIWSResponseStickyTTL()
+	logOpenAIWSBindResponseAccountWarn(groupID, account.ID, responseID, store.BindResponseAccount(bindCtx, groupID, responseID, account.ID, ttl))
+	if c == nil {
+		return
+	}
+	if rawOwner, ok := c.Get(openAIHTTPResponseOwnerContextKey); ok {
+		if owner, ok := rawOwner.(openAIHTTPResponseOwner); ok && owner.userID > 0 && owner.apiKeyID > 0 {
+			if err := s.BindOpenAIHTTPResponseOwner(bindCtx, groupID, responseID, owner.userID, owner.apiKeyID); err != nil {
+				logger.L().Warn(
+					"openai.http_bind_response_owner_failed",
+					zap.Int64("group_id", groupID),
+					zap.Int64("account_id", account.ID),
+					zap.Int64("user_id", owner.userID),
+					zap.Int64("api_key_id", owner.apiKeyID),
+					zap.String("response_id", truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen)),
+					zap.Error(err),
+				)
+			}
+		}
+	}
+}
+
 func (s *OpenAIGatewayService) bindHTTPResponseOwnerForContext(ctx context.Context, c *gin.Context, responseID string) {
 	if s == nil || c == nil || strings.TrimSpace(responseID) == "" {
 		return
@@ -57,7 +100,9 @@ func (s *OpenAIGatewayService) bindHTTPResponseOwnerForContext(ctx context.Conte
 	if !ok || owner.userID <= 0 || owner.apiKeyID <= 0 {
 		return
 	}
-	if err := s.BindOpenAIHTTPResponseOwner(ctx, getOpenAIGroupIDFromContext(c), responseID, owner.userID, owner.apiKeyID); err != nil {
+	bindCtx, cancel := withOpenAIWSStateStoreDetachedRedisTimeout(ctx)
+	defer cancel()
+	if err := s.BindOpenAIHTTPResponseOwner(bindCtx, getOpenAIGroupIDFromContext(c), responseID, owner.userID, owner.apiKeyID); err != nil {
 		// Owner write failure must not turn a completed upstream response into a
 		// failed request, but subsequent continuation lookup remains fail-closed.
 		logger.LegacyPrintf("service.openai_gateway", "HTTP response owner bind failed: user_id=%d api_key_id=%d err=%v", owner.userID, owner.apiKeyID, err)

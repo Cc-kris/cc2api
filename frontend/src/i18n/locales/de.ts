@@ -820,6 +820,7 @@ export default {
     },
     "costDetails": "Kostenaufschlüsselung",
     "resetNow": "Jetzt",
+    "resetPending": "Aktualisierung ausstehend",
     "tokenDetails": "Aufgliederung nach Token",
     "cacheTtlOverriddenHint": "Cache TTL Override aktiviert",
     "cacheTtlOverriddenLabel": "TTL Override",
@@ -1533,6 +1534,23 @@ export default {
           "showQuota": "Quotennutzung für Kunden anzeigen",
           "showQuotaHint": "Quotennutzung und Zurücksetzungszeiten im Kanalstatus anzeigen, wenn Daten verfügbar sind. Der Zugriff auf den Kanalstatus wird separat gesteuert."
         }
+      },
+      "scheduling": {
+        "oauthSchedulingRateMultiplier": "OAuth-Referenzfaktor für die Auswahl",
+        "oauthSchedulingRateMultiplierHint": "Leer lassen, um den eigenen Abrechnungsfaktor jedes OAuth-Kontos zu verwenden. Explizites 0 ist erlaubt; negative Werte und NaN werden abgelehnt. Dient ausschließlich als Ranking-Referenz im Standard- und erweiterten Scheduling – niemals als tatsächlicher Abrechnungsfaktor.",
+        "oauthSchedulingRateMultiplierInvalid": "Der OAuth-Referenzfaktor muss eine endliche nicht-negative Zahl (0 erlaubt) oder leer sein, um den Kontofaktor zu verwenden."
+      }
+    },
+    "ops": {
+      "settings": {
+        "openaiQuotaAutoPause": "Automatische Pausierung nach OpenAI-Kontokontingent",
+        "openaiQuotaAutoPauseHint": "Erreicht ein OpenAI-Konto seinen 5h-/7d-Nutzungsschwellenwert, überspringt der Scheduler es automatisch und nimmt es nach dem Fensterwechsel wieder auf. Kontospezifische Schwellenwerte haben Vorrang vor diesem globalen Standard.",
+        "openaiQuotaAutoPauseDefault5h": "Standard-5h-Nutzungsschwellenwert (%)",
+        "openaiQuotaAutoPauseDefault7d": "Standard-7d-Nutzungsschwellenwert (%)",
+        "openaiQuotaAutoPauseThresholdHint": "Wert 0–100; leer lassen oder 0 eingeben, um den globalen Standardschwellenwert zu deaktivieren.",
+        "validation": {
+          "openaiQuotaAutoPauseRange": "Der OpenAI-Kontingent-Schwellenwert für automatische Pausierung muss zwischen 0 und 100 liegen"
+        }
       }
     },
     "backup": {
@@ -1695,6 +1713,13 @@ export default {
     },
     "accounts": {
       "vertexGeminiLabel": "Agent Platform (Vertex)",
+      "autoPause5hThreshold": "5h-Nutzungsschwellenwert (%)",
+      "autoPause7dThreshold": "7d-Nutzungsschwellenwert (%)",
+      "autoPauseThresholdHint": "Leer lassen oder 0 eingeben, um den globalen Standardschwellenwert (in den Ops-Einstellungen) zu verwenden; ein konkreter Wert überschreibt den Standard. Das Erreichen überspringt das Konto nur beim Scheduling und ändert schedulable nicht.",
+      "autoPause5hDisabled": "5h-Autopausierung deaktivieren",
+      "autoPause7dDisabled": "7d-Autopausierung deaktivieren",
+      "autoPauseDisabledHint": "Wenn aktiviert, werden konto- und globale Autopausierungs-Schwellenwerte für dieses Fenster ignoriert; unabhängige Scheduling-Regeln wie automatische Reset-Credits gelten weiterhin.",
+      "autoPauseThresholdInvalid": "Die Nutzungsschwellenwerte für die automatische Pausierung müssen zwischen 0% und 100% liegen.",
       "gemini": {
         "explicitCache": {
           "upstreamLabel": "Upstream unterstützt explizites Kontext-Caching",

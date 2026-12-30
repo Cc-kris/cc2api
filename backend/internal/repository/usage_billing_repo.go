@@ -23,28 +23,40 @@ func NewUsageBillingRepository(_ *dbent.Client, sqlDB *sql.DB) service.UsageBill
 }
 
 // HasApplied 只读检查 (request_id, api_key_id) 是否已在 usage_billing_dedup 或其归档表中落账。
+// 当原始 request_id 长度在 65..255 rune 之间时，同时匹配 64-rune 规范键与升级前的原始旧键。
 func (r *usageBillingRepository) HasApplied(ctx context.Context, requestID string, apiKeyID int64) (bool, error) {
-	requestID = strings.TrimSpace(requestID)
-	if requestID == "" {
+	normalizedID, legacyID := service.NormalizeUsageBillingRequestID(requestID)
+	if normalizedID == "" {
 		return false, service.ErrUsageBillingRequestIDRequired
 	}
 	if r == nil || r.db == nil {
 		return false, errors.New("usage billing repository db is nil")
 	}
-	return hasAppliedUsageBillingQuery(ctx, r.db, requestID, apiKeyID)
+	return hasAppliedUsageBillingQuery(ctx, r.db, normalizedID, legacyID, apiKeyID)
 }
 
 func hasAppliedUsageBillingQuery(ctx context.Context, q interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}, requestID string, apiKeyID int64) (bool, error) {
+}, requestID, legacyRequestID string, apiKeyID int64) (bool, error) {
 	var exists bool
-	err := q.QueryRowContext(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM usage_billing_dedup WHERE request_id = $1 AND api_key_id = $2
-			UNION ALL
-			SELECT 1 FROM usage_billing_dedup_archive WHERE request_id = $1 AND api_key_id = $2
-		)
-	`, requestID, apiKeyID).Scan(&exists)
+	var err error
+	if legacyRequestID != "" && legacyRequestID != requestID {
+		err = q.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM usage_billing_dedup WHERE (request_id = $1 OR request_id = $3) AND api_key_id = $2
+				UNION ALL
+				SELECT 1 FROM usage_billing_dedup_archive WHERE (request_id = $1 OR request_id = $3) AND api_key_id = $2
+			)
+		`, requestID, apiKeyID, legacyRequestID).Scan(&exists)
+	} else {
+		err = q.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM usage_billing_dedup WHERE request_id = $1 AND api_key_id = $2
+				UNION ALL
+				SELECT 1 FROM usage_billing_dedup_archive WHERE request_id = $1 AND api_key_id = $2
+			)
+		`, requestID, apiKeyID).Scan(&exists)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -82,8 +94,8 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 	}
 
 	// P1-R5-01: 持锁后同事务查重；若前置主扣费已落账则原子跳过，杜绝 TOCTOU 双扣。
-	if skipReqID := strings.TrimSpace(cmd.SkipIfAppliedRequestID); skipReqID != "" {
-		alreadyApplied, err := hasAppliedUsageBillingQuery(ctx, tx, skipReqID, cmd.APIKeyID)
+	if cmd.SkipIfAppliedRequestID != "" {
+		alreadyApplied, err := hasAppliedUsageBillingQuery(ctx, tx, cmd.SkipIfAppliedRequestID, cmd.LegacySkipIfAppliedRequestID, cmd.APIKeyID)
 		if err != nil {
 			return nil, err
 		}
@@ -124,6 +136,52 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 }
 
 func (r *usageBillingRepository) claimUsageBillingKey(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand) (bool, error) {
+	// 升级兼容：usage_billing_dedup / usage_billing_dedup_archive.request_id 为 VARCHAR(255)，
+	// 升级前可能已按 65..255 rune 原始键落账。在写入 64-rune 规范键前先于同事务查重，
+	// 命中规范键或旧键均按幂等/冲突语义返回，避免重试双扣且不写入冗余行。
+	if cmd.LegacyRequestID != "" && cmd.LegacyRequestID != cmd.RequestID {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT request_fingerprint
+			FROM usage_billing_dedup
+			WHERE (request_id = $1 OR request_id = $3) AND api_key_id = $2
+			UNION ALL
+			SELECT request_fingerprint
+			FROM usage_billing_dedup_archive
+			WHERE (request_id = $1 OR request_id = $3) AND api_key_id = $2
+		`, cmd.RequestID, cmd.APIKeyID, cmd.LegacyRequestID)
+		if err != nil {
+			return false, err
+		}
+		incomingFP := strings.TrimSpace(cmd.RequestFingerprint)
+		matched := false
+		conflict := false
+		for rows.Next() {
+			var existingFP string
+			if err := rows.Scan(&existingFP); err != nil {
+				_ = rows.Close()
+				return false, err
+			}
+			matched = true
+			if strings.TrimSpace(existingFP) != incomingFP {
+				conflict = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		// 必须在后续 SQL 执行前显式关闭 rows，避免 pq 驱动同连接复用报错。
+		if err := rows.Close(); err != nil {
+			return false, err
+		}
+		if conflict {
+			return false, service.ErrUsageBillingRequestConflict
+		}
+		if matched {
+			return false, nil
+		}
+	}
+
 	var id int64
 	err := tx.QueryRowContext(ctx, `
 		INSERT INTO usage_billing_dedup (request_id, api_key_id, request_fingerprint)

@@ -76,6 +76,9 @@ func (c StubConcurrencyCache) GetAccountConcurrencyBatch(_ context.Context, acco
 func (c StubConcurrencyCache) CleanupExpiredAccountSlots(_ context.Context, _ int64) error {
 	return nil
 }
+func (c StubConcurrencyCache) CleanupExpiredAccountSlotKeys(_ context.Context) error {
+	return nil
+}
 func (c StubConcurrencyCache) CleanupStaleProcessSlots(_ context.Context, _ string) error {
 	return nil
 }
@@ -119,7 +122,16 @@ type StubSessionLimitCache struct{}
 func (c StubSessionLimitCache) RegisterSession(_ context.Context, _ int64, _ string, _ int, _ time.Duration) (bool, error) {
 	return true, nil
 }
+func (c StubSessionLimitCache) RegisterSessionLease(_ context.Context, _ int64, _ string, _ int, _ time.Duration) (bool, bool, error) {
+	return true, false, nil
+}
+func (c StubSessionLimitCache) ConfirmSession(_ context.Context, _ int64, _ string) error {
+	return nil
+}
 func (c StubSessionLimitCache) RefreshSession(_ context.Context, _ int64, _ string, _ time.Duration) error {
+	return nil
+}
+func (c StubSessionLimitCache) UnregisterSession(_ context.Context, _ int64, _ string) error {
 	return nil
 }
 func (c StubSessionLimitCache) GetActiveSessionCount(_ context.Context, _ int64) (int, error) {

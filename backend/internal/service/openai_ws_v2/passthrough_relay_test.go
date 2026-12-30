@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,6 +30,25 @@ type delayedReadFrameConn struct {
 	base       FrameConn
 	firstDelay time.Duration
 	once       sync.Once
+}
+
+type readStartSpyFrameConn struct {
+	base      FrameConn
+	started   chan struct{}
+	startOnce sync.Once
+}
+
+func (c *readStartSpyFrameConn) ReadFrame(ctx context.Context) (coderws.MessageType, []byte, error) {
+	c.startOnce.Do(func() { close(c.started) })
+	return c.base.ReadFrame(ctx)
+}
+
+func (c *readStartSpyFrameConn) WriteFrame(ctx context.Context, msgType coderws.MessageType, payload []byte) error {
+	return c.base.WriteFrame(ctx, msgType, payload)
+}
+
+func (c *readStartSpyFrameConn) Close() error {
+	return c.base.Close()
 }
 
 type closeSpyFrameConn struct {
@@ -251,9 +271,44 @@ func TestRelay_UpstreamDisconnect(t *testing.T) {
 	defer cancel()
 
 	result, relayExit := Relay(ctx, clientConn, upstreamConn, firstPayload, RelayOptions{})
-	// 上游 EOF 属于 disconnect，标记为 graceful
-	require.Nil(t, relayExit, "上游 EOF 应被视为 graceful disconnect")
+	require.NotNil(t, relayExit)
+	require.Equal(t, "read_upstream", relayExit.Stage)
+	require.False(t, relayExit.Graceful)
+	require.ErrorContains(t, relayExit.Err, "upstream websocket closed before terminal event")
 	require.Equal(t, "gpt-4o", result.RequestModel)
+}
+
+func TestRelay_UpstreamNormalCloseBeforeResponseIDIsFailure(t *testing.T) {
+	t.Parallel()
+
+	clientConn := newPassthroughTestFrameConn(nil, false)
+	upstreamConn := &eofReplacementFrameConn{
+		FrameConn: newPassthroughTestFrameConn([]passthroughTestFrame{
+			{
+				msgType: coderws.MessageText,
+				payload: []byte(`{"type":"response.created","status":"in_progress"}`),
+			},
+			{
+				msgType: coderws.MessageText,
+				payload: []byte(`{"type":"response.in_progress","status":"in_progress"}`),
+			},
+		}, true),
+		err: coderws.CloseError{Code: coderws.StatusNormalClosure},
+	}
+
+	firstPayload := []byte(`{"type":"response.create","model":"gpt-5.6-sol","input":[]}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	result, relayExit := Relay(ctx, clientConn, upstreamConn, firstPayload, RelayOptions{})
+	require.NotNil(t, relayExit)
+	require.Equal(t, "read_upstream", relayExit.Stage)
+	require.False(t, relayExit.Graceful)
+	require.True(t, relayExit.WroteDownstream)
+	require.ErrorContains(t, relayExit.Err, "upstream websocket closed before terminal event")
+	require.Empty(t, result.RequestID)
+	require.Empty(t, result.TerminalEventType)
+	require.Len(t, clientConn.Writes(), 2)
 }
 
 // TestRelay_UpstreamNormalCloseBeforeTerminalIsFailure 覆盖 V04-AC100：
@@ -712,7 +767,10 @@ func TestRelay_BinaryFramePassthrough(t *testing.T) {
 	defer cancel()
 
 	result, relayExit := Relay(ctx, clientConn, upstreamConn, firstPayload, RelayOptions{})
-	require.Nil(t, relayExit)
+	require.NotNil(t, relayExit)
+	require.Equal(t, "read_upstream", relayExit.Stage)
+	require.False(t, relayExit.Graceful)
+	require.ErrorContains(t, relayExit.Err, "upstream websocket closed before terminal event")
 	// binary frame 不解析 usage
 	require.Equal(t, 0, result.Usage.InputTokens)
 
@@ -722,7 +780,7 @@ func TestRelay_BinaryFramePassthrough(t *testing.T) {
 	require.Equal(t, binaryPayload, clientWrites[0].payload)
 }
 
-func TestRelay_BinaryJSONFrameSkipsObservation(t *testing.T) {
+func TestRelay_BinaryJSONTerminalObservedConsistently(t *testing.T) {
 	t.Parallel()
 
 	clientConn := newPassthroughTestFrameConn(nil, false)
@@ -737,11 +795,21 @@ func TestRelay_BinaryJSONFrameSkipsObservation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	result, relayExit := Relay(ctx, clientConn, upstreamConn, firstPayload, RelayOptions{})
+	var turns []RelayTurnResult
+	result, relayExit := Relay(ctx, clientConn, upstreamConn, firstPayload, RelayOptions{
+		OnTurnComplete: func(turn RelayTurnResult) {
+			turns = append(turns, turn)
+		},
+	})
 	require.Nil(t, relayExit)
-	require.Equal(t, 0, result.Usage.InputTokens)
-	require.Equal(t, "", result.RequestID)
-	require.Equal(t, "", result.TerminalEventType)
+	require.Equal(t, 7, result.Usage.InputTokens)
+	require.Equal(t, 3, result.Usage.OutputTokens)
+	require.Equal(t, "resp_binary", result.RequestID)
+	require.Equal(t, "response.completed", result.TerminalEventType)
+	require.Len(t, turns, 1)
+	require.Equal(t, "resp_binary", turns[0].RequestID)
+	require.Equal(t, 7, turns[0].Usage.InputTokens)
+	require.Equal(t, 3, turns[0].Usage.OutputTokens)
 
 	clientWrites := clientConn.Writes()
 	require.Len(t, clientWrites, 1)
@@ -777,7 +845,12 @@ func TestRelay_PreservesFirstMessageType(t *testing.T) {
 	t.Parallel()
 
 	clientConn := newPassthroughTestFrameConn(nil, false)
-	upstreamConn := newPassthroughTestFrameConn(nil, true)
+	upstreamConn := newPassthroughTestFrameConn([]passthroughTestFrame{
+		{
+			msgType: coderws.MessageBinary,
+			payload: []byte(`{"type":"response.completed","response":{"id":"resp_binary_first_type"}}`),
+		},
+	}, true)
 
 	firstPayload := []byte(`{"type":"response.create","model":"gpt-4o","input":[]}`)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -792,6 +865,9 @@ func TestRelay_PreservesFirstMessageType(t *testing.T) {
 	require.Len(t, upstreamWrites, 1)
 	require.Equal(t, coderws.MessageBinary, upstreamWrites[0].msgType)
 	require.Equal(t, firstPayload, upstreamWrites[0].payload)
+	clientWrites := clientConn.Writes()
+	require.Len(t, clientWrites, 1)
+	require.Equal(t, coderws.MessageBinary, clientWrites[0].msgType)
 }
 
 func TestRelay_UsageParseFailureDoesNotBlockRelay(t *testing.T) {
@@ -1106,6 +1182,18 @@ func TestRelay_TeardownKeepsInFlightClientWriteAlive(t *testing.T) {
 	}
 	close(clientConn.clientReadErr)
 
+	// Teardown must neither cancel the in-flight write during the grace window
+	// nor return before the upstream worker finishes and joins.
+	select {
+	case <-clientConn.writeCanceled:
+		t.Fatalf("relay 收尾不得在宽限期内取消在途客户端写帧（err=%v）", clientConn.WriteCancelErr())
+	case <-relayDone:
+		t.Fatal("relay must not return before joining the in-flight downstream writer")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(clientConn.writeRelease)
+
 	var relayExit *RelayExit
 	select {
 	case relayExit = <-relayDone:
@@ -1114,13 +1202,403 @@ func TestRelay_TeardownKeepsInFlightClientWriteAlive(t *testing.T) {
 	}
 	require.NotNil(t, relayExit)
 	require.Equal(t, "read_client", relayExit.Stage)
+	require.True(t, clientConn.WriteSucceeded())
+}
+
+func TestRelay_DownstreamWriteDetachedFromOuterContextCancel(t *testing.T) {
+	t.Parallel()
+
+	clientConn := &blockingDownstreamFrameConn{
+		writeStarted:  make(chan struct{}),
+		writeRelease:  make(chan struct{}),
+		clientReadErr: make(chan struct{}),
+		writeCanceled: make(chan struct{}),
+		readErr:       context.Canceled,
+	}
+	upstreamConn := newPassthroughTestFrameConn([]passthroughTestFrame{{
+		msgType: coderws.MessageText,
+		payload: []byte(`{"type":"response.completed","response":{"id":"resp_outer_cancel"}}`),
+	}}, false)
+
+	firstPayload := []byte(`{"type":"response.create","model":"gpt-5.6-terra","input":[]}`)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	relayDone := make(chan *RelayExit, 1)
+	go func() {
+		_, exit := Relay(ctx, clientConn, upstreamConn, firstPayload, RelayOptions{})
+		relayDone <- exit
+	}()
+
+	select {
+	case <-clientConn.writeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("downstream write did not start")
+	}
+	// Cancel the outer relay context (e.g. ingress lease loss).
+	cancel()
 
 	select {
 	case <-clientConn.writeCanceled:
-		t.Fatalf("relay 收尾不得取消在途客户端写帧（err=%v）", clientConn.WriteCancelErr())
-	case <-time.After(200 * time.Millisecond):
+		t.Fatalf("outer context cancel must not cancel downstream write during grace window (err=%v)", clientConn.WriteCancelErr())
+	case <-relayDone:
+		t.Fatal("relay must not return while downstream write worker is still active")
+	case <-time.After(150 * time.Millisecond):
 	}
 
 	close(clientConn.writeRelease)
-	require.Eventually(t, clientConn.WriteSucceeded, time.Second, 10*time.Millisecond)
+
+	select {
+	case relayExit := <-relayDone:
+		require.NotNil(t, relayExit)
+	case <-time.After(3 * time.Second):
+		t.Fatal("relay did not exit after outer context cancellation")
+	}
+	require.True(t, clientConn.WriteSucceeded())
+}
+
+func TestRelay_DownstreamPreambleStartsClientReader(t *testing.T) {
+	t.Parallel()
+
+	clientBase := newPassthroughTestFrameConn(nil, false)
+	clientConn := &readStartSpyFrameConn{base: clientBase, started: make(chan struct{})}
+	upstreamConn := newPassthroughTestFrameConn(nil, false)
+	resultCh := make(chan *RelayExit, 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go func() {
+		_, relayExit := Relay(
+			ctx,
+			clientConn,
+			upstreamConn,
+			[]byte(`{"type":"response.create","model":"gpt-5.1"}`),
+			RelayOptions{
+				StartClientAfterFirstDownstream: true,
+			},
+		)
+		resultCh <- relayExit
+	}()
+
+	upstreamConn.readCh <- passthroughTestFrame{
+		msgType: coderws.MessageText,
+		payload: []byte(`{"type":"response.created","response":{"id":"resp_semantic_gate"}}`),
+	}
+	require.Eventually(t, func() bool { return len(clientBase.Writes()) == 1 }, time.Second, 10*time.Millisecond)
+	select {
+	case <-clientConn.started:
+	case <-time.After(time.Second):
+		t.Fatal("response.created did not start the client reader")
+	}
+
+	upstreamConn.readCh <- passthroughTestFrame{
+		msgType: coderws.MessageText,
+		payload: []byte(`{"type":"response.completed","response":{"id":"resp_semantic_gate","usage":{"input_tokens":1,"output_tokens":1}}}`),
+	}
+	_ = upstreamConn.Close()
+	select {
+	case relayExit := <-resultCh:
+		require.Nil(t, relayExit)
+	case <-time.After(time.Second):
+		t.Fatal("relay did not finish after terminal event and upstream close")
+	}
+}
+
+func TestRelay_BeforeWriteClientTracksDownstreamPerTurn(t *testing.T) {
+	t.Parallel()
+
+	clientConn := newPassthroughTestFrameConn(nil, false)
+	upstreamConn := newPassthroughTestFrameConn(nil, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	wroteStates := make(chan bool, 3)
+	done := make(chan *RelayExit, 1)
+	stopErr := errors.New("stop after second-turn error")
+	go func() {
+		_, relayExit := Relay(
+			ctx,
+			clientConn,
+			upstreamConn,
+			[]byte(`{"type":"response.create","model":"gpt-5.3-codex","input":[]}`),
+			RelayOptions{BeforeWriteClient: func(_ coderws.MessageType, payload []byte, wroteDownstream bool) error {
+				wroteStates <- wroteDownstream
+				if strings.Contains(string(payload), `"type":"error"`) {
+					return stopErr
+				}
+				return nil
+			}},
+		)
+		done <- relayExit
+	}()
+
+	require.Eventually(t, func() bool { return len(upstreamConn.Writes()) == 1 }, time.Second, time.Millisecond)
+	upstreamConn.readCh <- passthroughTestFrame{
+		msgType: coderws.MessageText,
+		payload: []byte(`{"type":"response.completed","response":{"id":"resp_first","usage":{"input_tokens":1,"output_tokens":1}}}`),
+	}
+	require.False(t, <-wroteStates)
+	require.Eventually(t, func() bool { return len(clientConn.Writes()) == 1 }, time.Second, time.Millisecond)
+
+	clientConn.readCh <- passthroughTestFrame{
+		msgType: coderws.MessageText,
+		payload: []byte(`{"type":"response.create","model":"gpt-5.3-codex","input":[]}`),
+	}
+	require.Eventually(t, func() bool { return len(upstreamConn.Writes()) == 2 }, time.Second, time.Millisecond)
+	upstreamConn.readCh <- passthroughTestFrame{
+		msgType: coderws.MessageText,
+		payload: []byte(`{"type":"error","error":{"type":"usage_limit_reached"}}`),
+	}
+	require.False(t, <-wroteStates, "the next turn must not inherit the first turn's downstream write")
+
+	select {
+	case relayExit := <-done:
+		require.NotNil(t, relayExit)
+		require.ErrorIs(t, relayExit.Err, stopErr)
+		require.True(t, relayExit.WroteDownstream, "connection-wide diagnostics must retain prior output")
+	case <-time.After(time.Second):
+		t.Fatal("relay did not stop after the rejected second-turn event")
+	}
+}
+
+func TestRelay_AlwaysJoinsWorkersUnderWedgedDownstreamWrite(t *testing.T) {
+	t.Parallel()
+
+	clientConn := &blockingDownstreamFrameConn{
+		writeStarted:  make(chan struct{}),
+		writeRelease:  make(chan struct{}), // never closed: simulates wedged peer
+		clientReadErr: make(chan struct{}),
+		writeCanceled: make(chan struct{}),
+		readErr:       errors.New("client read failed"),
+	}
+	upstreamConn := newPassthroughTestFrameConn([]passthroughTestFrame{{
+		msgType: coderws.MessageText,
+		payload: []byte(`{"type":"response.completed","response":{"id":"resp_wedged","usage":{"input_tokens":2,"output_tokens":3}}}`),
+	}}, false)
+
+	var relayReturned atomic.Bool
+	var callbacksAfterReturn atomic.Int32
+	checkCallback := func() {
+		if relayReturned.Load() {
+			callbacksAfterReturn.Add(1)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	relayDone := make(chan *RelayExit, 1)
+	go func() {
+		_, exit := Relay(ctx, clientConn, upstreamConn, []byte(`{"type":"response.create","model":"gpt-5.4","input":[]}`), RelayOptions{
+			ShutdownWriteGrace: 80 * time.Millisecond,
+			OnTurnComplete:     func(RelayTurnResult) { checkCallback() },
+			BeforeClientWrite:  func(coderws.MessageType, []byte) { checkCallback() },
+			AfterClientWrite:   func(coderws.MessageType, []byte, error) { checkCallback() },
+			OnClientWrite:      func(coderws.MessageType, []byte) { checkCallback() },
+			OnTrace:            func(RelayTraceEvent) { checkCallback() },
+		})
+		relayReturned.Store(true)
+		relayDone <- exit
+	}()
+
+	select {
+	case <-clientConn.writeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("wedged downstream write did not start")
+	}
+	close(clientConn.clientReadErr)
+
+	select {
+	case relayExit := <-relayDone:
+		require.NotNil(t, relayExit)
+		require.Equal(t, "read_client", relayExit.Stage)
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay did not abort wedged write and join workers")
+	}
+	select {
+	case <-clientConn.writeCanceled:
+	default:
+		t.Fatal("shutdown coordinator must cancel wedged downstream write before returning")
+	}
+	time.Sleep(50 * time.Millisecond)
+	require.Zero(t, callbacksAfterReturn.Load(), "no relay callback may run after Relay returns")
+}
+
+func TestRelay_FirstMessageSent_ClientDisconnectUnfinishedReportsFailureAndPreservesUsage(t *testing.T) {
+	t.Parallel()
+
+	clientConn := newPassthroughTestFrameConn(nil, false)
+	upstreamConn := newPassthroughTestFrameConn([]passthroughTestFrame{{
+		msgType: coderws.MessageText,
+		payload: []byte(`{"type":"response.in_progress","response":{"id":"resp_interim","usage":{"input_tokens":15,"output_tokens":5}}}`),
+	}}, false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	done := make(chan struct{})
+	var (
+		result    RelayResult
+		relayExit *RelayExit
+	)
+	go func() {
+		defer close(done)
+		result, relayExit = Relay(ctx, clientConn, upstreamConn, []byte(`{"type":"response.create","model":"gpt-5.4","input":[]}`), RelayOptions{
+			FirstMessageSent:     true,
+			UpstreamDrainTimeout: 80 * time.Millisecond,
+		})
+	}()
+
+	require.Eventually(t, func() bool { return len(clientConn.Writes()) == 1 }, time.Second, 10*time.Millisecond)
+	require.NoError(t, clientConn.Close())
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay did not exit after client disconnect")
+	}
+	require.NotNil(t, relayExit, "unfinished turn on graceful client disconnect must not return nil")
+	require.Equal(t, "client_disconnected", relayExit.Stage)
+	require.False(t, relayExit.Graceful)
+	require.Equal(t, 15, result.Usage.InputTokens)
+	require.Equal(t, 5, result.Usage.OutputTokens)
+	require.Equal(t, 15, result.UnfinishedTurnUsage.InputTokens)
+	require.Equal(t, 5, result.UnfinishedTurnUsage.OutputTokens)
+}
+
+func TestRelay_FirstMessageSent_ClientDisconnectPreservesDrainFailure(t *testing.T) {
+	t.Parallel()
+
+	clientConn := newPassthroughTestFrameConn(nil, true) // immediate graceful EOF
+	upstreamConn := &eofReplacementFrameConn{
+		FrameConn: newPassthroughTestFrameConn(nil, true),
+		err:       errors.New("upstream protocol reset"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	_, relayExit := Relay(ctx, clientConn, upstreamConn, []byte(`{"type":"response.create","model":"gpt-5.4","input":[]}`), RelayOptions{
+		FirstMessageSent:     true,
+		UpstreamDrainTimeout: 200 * time.Millisecond,
+	})
+	require.NotNil(t, relayExit, "non-graceful drain failure must not be masked by FirstMessageSent")
+	require.Equal(t, "read_upstream", relayExit.Stage)
+	require.ErrorContains(t, relayExit.Err, "upstream protocol reset")
+}
+
+func TestRelay_FirstMessageSent_ClientDisconnectAfterSettledTurnReturnsNil(t *testing.T) {
+	t.Parallel()
+
+	clientConn := newPassthroughTestFrameConn(nil, false)
+	upstreamConn := newPassthroughTestFrameConn([]passthroughTestFrame{{
+		msgType: coderws.MessageText,
+		payload: []byte(`{"type":"response.completed","response":{"id":"resp_settled","usage":{"input_tokens":3,"output_tokens":2}}}`),
+	}}, false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	done := make(chan *RelayExit, 1)
+	go func() {
+		_, exit := Relay(ctx, clientConn, upstreamConn, []byte(`{"type":"response.create","model":"gpt-5.4","input":[]}`), RelayOptions{
+			FirstMessageSent: true,
+		})
+		done <- exit
+	}()
+
+	require.Eventually(t, func() bool { return len(clientConn.Writes()) == 1 }, time.Second, 10*time.Millisecond)
+	require.NoError(t, clientConn.Close())
+
+	select {
+	case exit := <-done:
+		require.Nil(t, exit, "graceful inter-turn client disconnect after settled turn should return nil")
+	case <-time.After(time.Second):
+		t.Fatal("relay did not exit promptly after inter-turn client disconnect")
+	}
+}
+
+func TestRelay_StartClientAfterFirstDownstream_ObservesDisconnectAndCancelImmediately(t *testing.T) {
+	t.Parallel()
+
+	t.Run("disconnect observed immediately before first downstream frame", func(t *testing.T) {
+		t.Parallel()
+
+		clientConn := newPassthroughTestFrameConn(nil, false)
+		upstreamConn := newPassthroughTestFrameConn(nil, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		done := make(chan *RelayExit, 1)
+		go func() {
+			_, exit := Relay(ctx, clientConn, upstreamConn, []byte(`{"type":"response.create","model":"gpt-5.4","input":[]}`), RelayOptions{
+				StartClientAfterFirstDownstream: true,
+				UpstreamDrainTimeout:            50 * time.Millisecond,
+			})
+			done <- exit
+		}()
+
+		require.NoError(t, clientConn.Close())
+		select {
+		case exit := <-done:
+			require.NotNil(t, exit)
+			require.Equal(t, "client_disconnected", exit.Stage)
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("client disconnect during first-frame wait was not observed promptly")
+		}
+	})
+
+	t.Run("response.cancel forwarded immediately while non-cancel frame is gated", func(t *testing.T) {
+		t.Parallel()
+
+		clientConn := newPassthroughTestFrameConn(nil, false)
+		upstreamConn := newPassthroughTestFrameConn(nil, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		done := make(chan *RelayExit, 1)
+		go func() {
+			_, exit := Relay(ctx, clientConn, upstreamConn, []byte(`{"type":"response.create","model":"gpt-5.4","input":[]}`), RelayOptions{
+				StartClientAfterFirstDownstream: true,
+			})
+			done <- exit
+		}()
+
+		require.Eventually(t, func() bool { return len(upstreamConn.Writes()) == 1 }, time.Second, 5*time.Millisecond)
+		clientConn.readCh <- passthroughTestFrame{
+			msgType: coderws.MessageText,
+			payload: []byte(`{"type":"response.cancel","response_id":"resp_pending"}`),
+		}
+		require.Eventually(t, func() bool {
+			writes := upstreamConn.Writes()
+			return len(writes) == 2 && strings.Contains(string(writes[1].payload), `"response.cancel"`)
+		}, 500*time.Millisecond, 5*time.Millisecond)
+
+		clientConn.readCh <- passthroughTestFrame{
+			msgType: coderws.MessageText,
+			payload: []byte(`{"type":"session.update","session":{"model":"gpt-5.4"}}`),
+		}
+		time.Sleep(60 * time.Millisecond)
+		require.Len(t, upstreamConn.Writes(), 2, "non-cancel application frame must stay gated before first downstream frame")
+
+		upstreamConn.readCh <- passthroughTestFrame{
+			msgType: coderws.MessageText,
+			payload: []byte(`{"type":"response.created","response":{"id":"resp_pending"}}`),
+		}
+		require.Eventually(t, func() bool {
+			writes := upstreamConn.Writes()
+			return len(writes) == 3 && strings.Contains(string(writes[2].payload), `"session.update"`)
+		}, 500*time.Millisecond, 5*time.Millisecond)
+
+		upstreamConn.readCh <- passthroughTestFrame{
+			msgType: coderws.MessageText,
+			payload: []byte(`{"type":"response.completed","response":{"id":"resp_pending","usage":{"input_tokens":1,"output_tokens":1}}}`),
+		}
+		_ = upstreamConn.Close()
+		select {
+		case exit := <-done:
+			require.Nil(t, exit)
+		case <-time.After(time.Second):
+			t.Fatal("relay did not complete after terminal frame")
+		}
+	})
 }

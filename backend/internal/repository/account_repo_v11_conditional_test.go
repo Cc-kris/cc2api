@@ -32,4 +32,10 @@ func TestAccountRepositoryImplementsV11ConditionalCooldownInterfaces(t *testing.
 	}); !ok {
 		t.Fatal("accountRepository must implement ClearTempUnschedulableIfMatches")
 	}
+
+	if _, ok := repo.(interface {
+		SetRateLimitedIfLater(ctx context.Context, id int64, resetAt time.Time) error
+	}); !ok {
+		t.Fatal("accountRepository must implement SetRateLimitedIfLater")
+	}
 }

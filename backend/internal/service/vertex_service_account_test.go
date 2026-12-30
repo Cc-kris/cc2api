@@ -112,8 +112,14 @@ func TestVertexServiceAccountHTTPClientRecordsDependency(t *testing.T) {
 	require.True(t, ok, "expected timing transport, got %T", client.Transport)
 	transport, ok := wrapped.Unwrap().(*http.Transport)
 	require.True(t, ok)
+	origProxy := transport.Proxy
+	origDialContext := transport.DialContext
 	transport.Proxy = nil
-	t.Cleanup(transport.CloseIdleConnections)
+	t.Cleanup(func() {
+		transport.Proxy = origProxy
+		transport.DialContext = origDialContext
+		transport.CloseIdleConnections()
+	})
 	serverResult := make(chan error, 1)
 	transport.DialContext = func(_ context.Context, network, address string) (net.Conn, error) {
 		if network != "tcp" || address != "vertex-timing.invalid:80" {

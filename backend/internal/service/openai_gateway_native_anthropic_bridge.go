@@ -224,7 +224,8 @@ func (s *OpenAIGatewayService) sendNativeAnthropicUpstreamRequest(
 			return nil, poolModeStatusFailover(resp, account)
 		}
 		if s.shouldFailoverOpenAIUpstreamResponse(ctx, resp.StatusCode, upstreamMsg, respBody) {
-			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
+			canonicalModel := canonicalOpenAIAccountSchedulingModel(account, strings.TrimSpace(gjson.GetBytes(payload, "model").String()))
+			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, canonicalModel)
 			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, ResponseHeaders: resp.Header.Clone()}
 		}
 		return nil, writeNativeAnthropicOpenAIErrorResponse(c, resp.StatusCode, respBody, isResponses)
@@ -489,15 +490,17 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToResponses(
 	}
 	c.Writer.Flush()
 	return &OpenAIForwardResult{
-		RequestID:     resp.Header.Get("x-request-id"),
-		ResponseID:    responseID,
-		Usage:         anthropicUsageToOpenAIUsage(rawUsage),
-		Model:         originalModel,
-		BillingModel:  billingModel,
-		UpstreamModel: upstreamModel,
-		Stream:        true,
-		Duration:      time.Since(startTime),
-		FirstTokenMs:  firstTokenMs,
+		RequestID:             resp.Header.Get("x-request-id"),
+		ResponseID:            responseID,
+		Usage:                 anthropicUsageToOpenAIUsage(rawUsage),
+		Model:                 originalModel,
+		BillingModel:          billingModel,
+		UpstreamModel:         upstreamModel,
+		Stream:                true,
+		ClientDisconnect:      ctx != nil && ctx.Err() != nil,
+		UpstreamTerminalEvent: "message_stop",
+		Duration:              time.Since(startTime),
+		FirstTokenMs:          firstTokenMs,
 	}, nil
 }
 
@@ -798,17 +801,27 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 		}
 	}
 	ensureSSEHeaders()
-	_, _ = fmt.Fprint(c.Writer, "data: [DONE]\n\n")
-	c.Writer.Flush()
+	var doneWriteErr error
+	if _, err := fmt.Fprint(c.Writer, "data: [DONE]\n\n"); err != nil {
+		doneWriteErr = err
+	} else {
+		c.Writer.Flush()
+	}
+	var reqCtxErr error
+	if c != nil && c.Request != nil {
+		reqCtxErr = c.Request.Context().Err()
+	}
 	return &OpenAIForwardResult{
-		RequestID:     resp.Header.Get("x-request-id"),
-		ResponseID:    responseID,
-		Usage:         anthropicUsageToOpenAIUsage(rawUsage),
-		Model:         originalModel,
-		BillingModel:  billingModel,
-		UpstreamModel: upstreamModel,
-		Stream:        true,
-		Duration:      time.Since(startTime),
-		FirstTokenMs:  firstTokenMs,
+		RequestID:             resp.Header.Get("x-request-id"),
+		ResponseID:            responseID,
+		Usage:                 anthropicUsageToOpenAIUsage(rawUsage),
+		Model:                 originalModel,
+		BillingModel:          billingModel,
+		UpstreamModel:         upstreamModel,
+		Stream:                true,
+		ClientDisconnect:      doneWriteErr != nil || (ctx != nil && ctx.Err() != nil) || reqCtxErr != nil,
+		UpstreamTerminalEvent: "message_stop",
+		Duration:              time.Since(startTime),
+		FirstTokenMs:          firstTokenMs,
 	}, nil
 }

@@ -63,6 +63,7 @@ func (s *OpenAIGatewayService) grokPreOutputIdleFailover(
 	failure.StatusCode = http.StatusBadGateway
 	failure.Reason = GatewayFailureReasonPreOutput
 	failure.RetryableOnSameAccount = true
+	failure.RequestScopedTransient = true
 	// Fail over on the first deadline instead of replaying a hung stream.
 	failure.SameAccountRetryBudgetExhausted = true
 	failure.ResponseBody = []byte(`{"error":{"code":"empty_upstream","message":"` + strings.ReplaceAll(message, `"`, `'`) + `"}}`)

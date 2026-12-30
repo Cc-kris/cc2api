@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
+	"math"
 	"net/url"
 	"strings"
 	"time"
@@ -11,6 +14,10 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 )
+
+// ErrOpsAdvancedSettingsLoadFailed marks storage or decode failures when
+// loading persisted advanced settings for a partial update.
+var ErrOpsAdvancedSettingsLoadFailed = errors.New("load existing ops advanced settings failed")
 
 const (
 	opsAlertEvaluatorLeaderLockKeyDefault = "ops:alert:evaluator:leader"
@@ -718,6 +725,7 @@ func defaultOpsAdvancedSettings() *OpsAdvancedSettings {
 		Aggregation: OpsAggregationSettings{
 			AggregationEnabled: false,
 		},
+		OpenAIAccountQuotaAutoPause:     OpsOpenAIAccountQuotaAutoPauseSettings{},
 		IgnoreCountTokensErrors:         true,  // count_tokens 404 是预期行为，默认忽略
 		IgnoreContextCanceled:           true,  // Default to true - client disconnects are not errors
 		IgnoreNoAvailableAccounts:       false, // Default to false - this is a real routing issue
@@ -741,6 +749,8 @@ func normalizeOpsAdvancedSettings(cfg *OpsAdvancedSettings) {
 	if cfg == nil {
 		return
 	}
+	cfg.OpenAIAccountQuotaAutoPause.DefaultThreshold5h = clampOpsQuotaAutoPauseThreshold(cfg.OpenAIAccountQuotaAutoPause.DefaultThreshold5h)
+	cfg.OpenAIAccountQuotaAutoPause.DefaultThreshold7d = clampOpsQuotaAutoPauseThreshold(cfg.OpenAIAccountQuotaAutoPause.DefaultThreshold7d)
 	cfg.DataRetention.CleanupSchedule = strings.TrimSpace(cfg.DataRetention.CleanupSchedule)
 	if cfg.DataRetention.CleanupSchedule == "" {
 		cfg.DataRetention.CleanupSchedule = opsCleanupDefaultSchedule
@@ -762,9 +772,32 @@ func normalizeOpsAdvancedSettings(cfg *OpsAdvancedSettings) {
 	}
 }
 
+func clampOpsQuotaAutoPauseThreshold(value float64) float64 {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
+		return 0
+	}
+	if value > 1 {
+		return 1
+	}
+	return value
+}
+
+func validateOpsQuotaAutoPauseThreshold(field string, value float64) error {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > 1 {
+		return errors.New(field + " must be between 0 and 1 (0%-100%)")
+	}
+	return nil
+}
+
 func validateOpsAdvancedSettings(cfg *OpsAdvancedSettings) error {
 	if cfg == nil {
 		return errors.New("invalid config")
+	}
+	if err := validateOpsQuotaAutoPauseThreshold("openai_account_quota_auto_pause.default_threshold_5h", cfg.OpenAIAccountQuotaAutoPause.DefaultThreshold5h); err != nil {
+		return err
+	}
+	if err := validateOpsQuotaAutoPauseThreshold("openai_account_quota_auto_pause.default_threshold_7d", cfg.OpenAIAccountQuotaAutoPause.DefaultThreshold7d); err != nil {
+		return err
 	}
 	// 保留天数：0 表示每次清理全部，1-365 表示按天数保留。
 	if cfg.DataRetention.ErrorLogRetentionDays < 0 || cfg.DataRetention.ErrorLogRetentionDays > 365 {
@@ -780,6 +813,30 @@ func validateOpsAdvancedSettings(cfg *OpsAdvancedSettings) error {
 		return errors.New("auto_refresh_interval_seconds must be between 15 and 300")
 	}
 	return nil
+}
+
+// parseOpsAdvancedSettingsJSON strictly validates that raw is a non-empty JSON
+// object before decoding it onto defaults. Blank values, top-level JSON null,
+// non-object JSON, and syntax errors all return an error so callers never
+// confuse malformed storage rows with an explicitly configured off state.
+func parseOpsAdvancedSettingsJSON(raw string, cfgObj *config.Config) (*OpsAdvancedSettings, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, errors.New("ops advanced settings value is empty")
+	}
+	var rawObj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &rawObj); err != nil {
+		return nil, fmt.Errorf("ops advanced settings JSON is invalid: %w", err)
+	}
+	if rawObj == nil {
+		return nil, errors.New("ops advanced settings JSON must be an object, got null")
+	}
+	cfg := defaultOpsAdvancedSettingsForConfig(cfgObj)
+	if err := json.Unmarshal([]byte(trimmed), cfg); err != nil {
+		return nil, fmt.Errorf("ops advanced settings decode failed: %w", err)
+	}
+	normalizeOpsAdvancedSettings(cfg)
+	return cfg, nil
 }
 
 func (s *OpsService) GetOpsAdvancedSettings(ctx context.Context) (*OpsAdvancedSettings, error) {
@@ -806,13 +863,90 @@ func (s *OpsService) GetOpsAdvancedSettings(ctx context.Context) (*OpsAdvancedSe
 		return nil, err
 	}
 
-	cfg := defaultOpsAdvancedSettingsForConfig(cfgObj)
-	if err := json.Unmarshal([]byte(raw), cfg); err != nil {
+	cfg, parseErr := parseOpsAdvancedSettingsJSON(raw, cfgObj)
+	if parseErr != nil {
+		slog.Warn("ops_advanced_settings_invalid_json_fallback",
+			"key", SettingKeyOpsAdvancedSettings,
+			"error", parseErr,
+		)
 		return defaultCfg, nil
 	}
 
-	normalizeOpsAdvancedSettings(cfg)
 	return cfg, nil
+}
+
+func (s *OpsService) loadOpsAdvancedSettingsForUpdate(ctx context.Context) (*OpsAdvancedSettings, error) {
+	var cfgObj *config.Config
+	if s != nil {
+		cfgObj = s.cfg
+	}
+	defaultCfg := defaultOpsAdvancedSettingsForConfig(cfgObj)
+	if s == nil || s.settingRepo == nil {
+		return nil, errors.New("setting repository not initialized")
+	}
+	raw, err := s.settingRepo.GetValue(ctx, SettingKeyOpsAdvancedSettings)
+	if err != nil {
+		if errors.Is(err, ErrSettingNotFound) {
+			return defaultCfg, nil
+		}
+		return nil, fmt.Errorf("%w: %w", ErrOpsAdvancedSettingsLoadFailed, err)
+	}
+	cfg, parseErr := parseOpsAdvancedSettingsJSON(raw, cfgObj)
+	if parseErr != nil {
+		return nil, fmt.Errorf("%w: %w", ErrOpsAdvancedSettingsLoadFailed, parseErr)
+	}
+	return cfg, nil
+}
+
+// UpdateOpsAdvancedSettingsWithRequest applies a PUT payload while preserving
+// any omitted quota auto-pause thresholds from persisted settings.
+func (s *OpsService) UpdateOpsAdvancedSettingsWithRequest(ctx context.Context, req *OpsAdvancedSettingsUpdateRequest) (*OpsAdvancedSettings, error) {
+	if s == nil || s.settingRepo == nil {
+		return nil, errors.New("setting repository not initialized")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if req == nil {
+		return nil, errors.New("invalid config")
+	}
+
+	needsExisting := req.OpenAIAccountQuotaAutoPause == nil ||
+		req.OpenAIAccountQuotaAutoPause.DefaultThreshold5h == nil ||
+		req.OpenAIAccountQuotaAutoPause.DefaultThreshold7d == nil
+
+	var quota OpsOpenAIAccountQuotaAutoPauseSettings
+	if needsExisting {
+		existing, err := s.loadOpsAdvancedSettingsForUpdate(ctx)
+		if err != nil {
+			return nil, err
+		}
+		quota = existing.OpenAIAccountQuotaAutoPause
+	}
+	if req.OpenAIAccountQuotaAutoPause != nil {
+		if req.OpenAIAccountQuotaAutoPause.DefaultThreshold5h != nil {
+			quota.DefaultThreshold5h = *req.OpenAIAccountQuotaAutoPause.DefaultThreshold5h
+		}
+		if req.OpenAIAccountQuotaAutoPause.DefaultThreshold7d != nil {
+			quota.DefaultThreshold7d = *req.OpenAIAccountQuotaAutoPause.DefaultThreshold7d
+		}
+	}
+
+	cfg := &OpsAdvancedSettings{
+		DataRetention:                   req.DataRetention,
+		Aggregation:                     req.Aggregation,
+		OpenAIAccountQuotaAutoPause:     quota,
+		IgnoreCountTokensErrors:         req.IgnoreCountTokensErrors,
+		IgnoreContextCanceled:           req.IgnoreContextCanceled,
+		IgnoreNoAvailableAccounts:       req.IgnoreNoAvailableAccounts,
+		IgnoreInvalidApiKeyErrors:       req.IgnoreInvalidApiKeyErrors,
+		IgnoreInsufficientBalanceErrors: req.IgnoreInsufficientBalanceErrors,
+		DisplayOpenAITokenStats:         req.DisplayOpenAITokenStats,
+		DisplayAlertEvents:              req.DisplayAlertEvents,
+		AutoRefreshEnabled:              req.AutoRefreshEnabled,
+		AutoRefreshIntervalSec:          req.AutoRefreshIntervalSec,
+	}
+	return s.UpdateOpsAdvancedSettings(ctx, cfg)
 }
 
 func (s *OpsService) UpdateOpsAdvancedSettings(ctx context.Context, cfg *OpsAdvancedSettings) (*OpsAdvancedSettings, error) {
@@ -837,6 +971,11 @@ func (s *OpsService) UpdateOpsAdvancedSettings(ctx context.Context, cfg *OpsAdva
 	}
 	if err := s.settingRepo.Set(ctx, SettingKeyOpsAdvancedSettings, string(raw)); err != nil {
 		return nil, err
+	}
+
+	// 持久化成功后写穿透到调度热路径内存缓存；DB 写入失败时不触碰缓存。
+	if s.quotaAutoPauseSink != nil {
+		s.quotaAutoPauseSink(cfg.OpenAIAccountQuotaAutoPause)
 	}
 
 	// notify cleanup service to reload schedule/enabled.

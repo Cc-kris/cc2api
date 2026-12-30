@@ -864,20 +864,31 @@ func resolveAccountExtraBool(extra map[string]any, key string) bool {
 	return false
 }
 
-// resolveOpenAIQuotaUtilization 返回 Codex 用量窗口的当前占用比例（0-1）。
-// ok=false 表示没有可用于判断的信号：没有快照，或窗口已滚动重置，缓存百分比已失效。
+// resolveOpenAIQuotaUtilization 返回 Codex 规范用量窗口的当前占用比例（0-1）。
+// 优先使用 codex_5h/codex_7d，缺失时按窗口长度分类 raw primary/secondary 并与同源 reset 配对；
+// ok=false 表示没有可用于判断的信号：没有快照、快照过期或窗口已滚动重置。
 func resolveOpenAIQuotaUtilization(extra map[string]any, window string, now time.Time) (float64, bool) {
-	usedPercent := readOpenAIQuotaUsedPercent(extra, window)
-	if usedPercent <= 0 {
+	if len(extra) == 0 || openAICodexSnapshotStaleForPause(extra, now) {
 		return 0, false
 	}
-	if openAIQuotaWindowReset(extra, window, now) {
+	window5h, window7d := openAICanonicalQuotaWindows(extra, now)
+	var selected openAICanonicalQuotaWindow
+	switch window {
+	case "5h":
+		selected = window5h
+	case "7d":
+		selected = window7d
+	default:
+		usedPercent := readOpenAIQuotaUsedPercent(extra, window)
+		if usedPercent <= 0 || openAIQuotaWindowReset(extra, window, now) {
+			return 0, false
+		}
+		return usedPercent / 100, true
+	}
+	if !selected.hasUsed || selected.usedPercent <= 0 || selected.reset {
 		return 0, false
 	}
-	if openAICodexSnapshotStaleForPause(extra, now) {
-		return 0, false
-	}
-	return usedPercent / 100, true
+	return selected.usedPercent / 100, true
 }
 
 func readOpenAIQuotaUsedPercent(extra map[string]any, window string) float64 {

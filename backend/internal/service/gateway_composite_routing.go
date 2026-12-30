@@ -54,6 +54,51 @@ func ResolvedUpstreamModelFromContext(ctx context.Context) (string, bool) {
 	return decision.UpstreamModel, decision.Matched && decision.UpstreamModel != ""
 }
 
+func CompositeRouteSourceFromContext(ctx context.Context) (string, bool) {
+	decision := compositeRouteFromContext(ctx).decision
+	source := strings.TrimSpace(decision.Source)
+	return source, decision.Matched && source != ""
+}
+
+func RequestedPublicModelFromContext(ctx context.Context) (string, bool) {
+	route := compositeRouteFromContext(ctx)
+	model := strings.TrimSpace(route.model)
+	return model, route.decision.Matched && model != ""
+}
+
+func explicitModelMappingClaims(account Account, model string) bool {
+	if account.Credentials == nil || model == "" {
+		return false
+	}
+	raw, ok := account.Credentials["model_mapping"].(map[string]any)
+	if !ok || len(raw) == 0 {
+		return false
+	}
+	explicit := make(map[string]string, len(raw))
+	for k, v := range raw {
+		if s, ok := v.(string); ok {
+			explicit[k] = s
+		}
+	}
+	if len(explicit) == 0 {
+		return false
+	}
+	mapped, matched := resolveRequestedModelInMapping(explicit, model)
+	return matched && strings.TrimSpace(mapped) != ""
+}
+
+func isCompositeAccountModelRouteAllowed(ctx context.Context, account *Account) bool {
+	if account == nil {
+		return false
+	}
+	if source, ok := CompositeRouteSourceFromContext(ctx); ok && source == CompositeRouteSourceAccount {
+		if publicModel, modelOK := RequestedPublicModelFromContext(ctx); modelOK && !explicitModelMappingClaims(*account, publicModel) {
+			return false
+		}
+	}
+	return true
+}
+
 // applyCompositeChannelMapping applies an explicit target model without
 // discarding the channel's pricing and restriction metadata.
 func applyCompositeChannelMapping(ctx context.Context, groupID *int64, model string, mapping ChannelMappingResult) ChannelMappingResult {
