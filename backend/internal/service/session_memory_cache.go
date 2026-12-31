@@ -46,6 +46,7 @@ type sessionMemoryCache struct {
 	maxBytes   int
 	sweep      time.Duration
 	timer      *time.Timer
+	timerGen   uint64
 	closed     bool
 }
 
@@ -67,8 +68,17 @@ func (c *sessionMemoryCache) initLocked() {
 	}
 }
 
+func (c *sessionMemoryCache) scheduleTimerLocked() {
+	c.timerGen++
+	gen := c.timerGen
+	c.timer = time.AfterFunc(c.sweep, func() {
+		c.sweepExpired(gen)
+	})
+}
+
 func (c *sessionMemoryCache) stopTimerIfEmptyLocked() {
 	if len(c.entries) == 0 && c.timer != nil {
+		c.timerGen++
 		c.timer.Stop()
 		c.timer = nil
 	}
@@ -104,7 +114,7 @@ func (c *sessionMemoryCache) Store(key string, value sessionMemoryValue) {
 	c.prefixes[entry.hash] = append(c.prefixes[entry.hash], element)
 	c.bytes += cost
 	if c.timer == nil {
-		c.timer = time.AfterFunc(c.sweep, c.sweepExpired)
+		c.scheduleTimerLocked()
 	}
 }
 
@@ -155,13 +165,13 @@ func (c *sessionMemoryCache) removeLocked(element *list.Element) {
 	c.lru.Remove(element)
 }
 
-func (c *sessionMemoryCache) sweepExpired() {
+func (c *sessionMemoryCache) sweepExpired(gen uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.timer = nil
-	if c.closed {
+	if c.closed || gen != c.timerGen {
 		return
 	}
+	c.timer = nil
 	now := time.Now()
 	for element := c.lru.Back(); element != nil; {
 		previous := element.Prev()
@@ -172,7 +182,7 @@ func (c *sessionMemoryCache) sweepExpired() {
 		element = previous
 	}
 	if len(c.entries) > 0 {
-		c.timer = time.AfterFunc(c.sweep, c.sweepExpired)
+		c.scheduleTimerLocked()
 	}
 }
 
@@ -180,6 +190,7 @@ func (c *sessionMemoryCache) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
+	c.timerGen++
 	if c.timer != nil {
 		c.timer.Stop()
 		c.timer = nil

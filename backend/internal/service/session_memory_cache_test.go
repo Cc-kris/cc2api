@@ -164,6 +164,112 @@ func TestSessionMemoryCacheDeleteLastEntryStopsTimer(t *testing.T) {
 	require.Nil(t, cache.timer, "emptying the cache must stop cleanup timer immediately")
 }
 
+func TestSessionMemoryCacheStaleSweepCallbackDoesNotSpawnDuplicateTimer(t *testing.T) {
+	cache := &sessionMemoryCache{sweep: time.Hour}
+	t.Cleanup(cache.Close)
+
+	cache.Store("first", &sessionEntry{uuid: "v1", expiresAt: time.Now().Add(time.Hour)})
+	cache.mu.Lock()
+	staleGen := cache.timerGen
+	require.NotNil(t, cache.timer)
+	cache.mu.Unlock()
+
+	// Emptying and refilling advances timerGen and schedules a fresh timer.
+	cache.Delete("first")
+	cache.Store("second", &sessionEntry{uuid: "v2", expiresAt: time.Now().Add(time.Hour)})
+	cache.mu.Lock()
+	currentGen := cache.timerGen
+	currentTimer := cache.timer
+	require.Greater(t, currentGen, staleGen)
+	require.NotNil(t, currentTimer)
+	// Expire "second" to verify a stale callback returns before touching state.
+	cache.entries["second"].Value.(*sessionMemoryEntry).expiresAt = time.Now().Add(-time.Second)
+	cache.mu.Unlock()
+
+	// Simulate an already-fired old sweep callback acquiring the mutex late.
+	cache.sweepExpired(staleGen)
+	cache.mu.Lock()
+	require.Same(t, currentTimer, cache.timer, "stale sweep must not replace or duplicate active timer")
+	require.Equal(t, currentGen, cache.timerGen)
+	require.Len(t, cache.entries, 1, "stale sweep must be ignored before sweeping")
+	cache.mu.Unlock()
+
+	// A matching-generation sweep still reclaims expired items and stops the timer.
+	cache.sweepExpired(currentGen)
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	require.Empty(t, cache.entries)
+	require.Nil(t, cache.timer)
+}
+
+func TestSessionMemoryCacheHighFreqConcurrentStoreDeleteSingleTimer(t *testing.T) {
+	cache := &sessionMemoryCache{sweep: time.Millisecond}
+	t.Cleanup(cache.Close)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			key := fmt.Sprintf("ns|u:%d", id%2)
+			for i := 0; i < 150; i++ {
+				ttl := time.Hour
+				if i%3 == 0 {
+					ttl = time.Millisecond
+				}
+				cache.Store(key, &sessionEntry{uuid: key, expiresAt: time.Now().Add(ttl)})
+				cache.Load(key)
+				cache.Delete(key)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	cache.Delete("ns|u:0")
+	cache.Delete("ns|u:1")
+	require.Zero(t, cache.ItemCount())
+
+	cache.mu.Lock()
+	require.Nil(t, cache.timer)
+	genAfterEmpty := cache.timerGen
+	cache.mu.Unlock()
+
+	time.Sleep(15 * time.Millisecond)
+	cache.mu.Lock()
+	require.Nil(t, cache.timer, "no stray timer may reschedule while empty")
+	require.Equal(t, genAfterEmpty, cache.timerGen)
+	// Switch to a long interval and store one live entry; any leaked 1ms timer
+	// would fire during the sleep and replace/advance timerGen.
+	cache.sweep = time.Hour
+	cache.mu.Unlock()
+
+	cache.Store("live", &sessionEntry{uuid: "ok", expiresAt: time.Now().Add(time.Hour)})
+	cache.mu.Lock()
+	liveTimer := cache.timer
+	liveGen := cache.timerGen
+	require.NotNil(t, liveTimer)
+	cache.mu.Unlock()
+
+	time.Sleep(15 * time.Millisecond)
+	cache.mu.Lock()
+	require.Same(t, liveTimer, cache.timer)
+	require.Equal(t, liveGen, cache.timerGen)
+	cache.mu.Unlock()
+
+	cache.Close()
+	cache.mu.Lock()
+	genAfterClose := cache.timerGen
+	require.Nil(t, cache.timer)
+	cache.mu.Unlock()
+
+	time.Sleep(15 * time.Millisecond)
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	require.Nil(t, cache.timer)
+	require.Equal(t, genAfterClose, cache.timerGen)
+	require.Zero(t, cache.bytes)
+}
+
 func TestSessionMemoryCacheLongestPrefixKeepsRawKeySemantics(t *testing.T) {
 	cache := &sessionMemoryCache{}
 	t.Cleanup(cache.Close)
