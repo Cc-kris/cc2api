@@ -21,6 +21,7 @@ type helperConcurrencyCacheStub struct {
 
 	accountSeq []bool
 	userSeq    []bool
+	userErr    error
 
 	accountAcquireCalls int
 	userAcquireCalls    int
@@ -29,6 +30,13 @@ type helperConcurrencyCacheStub struct {
 	apiKeyTrackCalls    int
 	apiKeyReleaseCalls  int
 	apiKeyTrackIDs      []int64
+
+	waitDenied         bool
+	waitErr            error
+	waitIncrementCalls int
+	waitDecrementCalls int
+	waitMaxWait        int
+	waitIncrementHook  func()
 }
 
 func (s *helperConcurrencyCacheStub) AcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
@@ -78,6 +86,9 @@ func (s *helperConcurrencyCacheStub) AcquireUserSlot(ctx context.Context, userID
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.userAcquireCalls++
+	if s.userErr != nil {
+		return false, s.userErr
+	}
 	if len(s.userSeq) == 0 {
 		return false, nil
 	}
@@ -121,10 +132,26 @@ func (s *helperConcurrencyCacheStub) GetAPIKeyConcurrencyBatch(ctx context.Conte
 }
 
 func (s *helperConcurrencyCacheStub) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
-	return true, nil
+	s.mu.Lock()
+	s.waitIncrementCalls++
+	s.waitMaxWait = maxWait
+	hook := s.waitIncrementHook
+	denied := s.waitDenied
+	err := s.waitErr
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if err != nil {
+		return false, err
+	}
+	return !denied, nil
 }
 
 func (s *helperConcurrencyCacheStub) DecrementWaitCount(ctx context.Context, userID int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.waitDecrementCalls++
 	return nil
 }
 
@@ -145,6 +172,10 @@ func (s *helperConcurrencyCacheStub) GetUsersLoadBatch(ctx context.Context, user
 }
 
 func (s *helperConcurrencyCacheStub) CleanupExpiredAccountSlots(ctx context.Context, accountID int64) error {
+	return nil
+}
+
+func (s *helperConcurrencyCacheStub) CleanupExpiredAccountSlotKeys(ctx context.Context) error {
 	return nil
 }
 
@@ -514,5 +545,129 @@ func TestOpenAIGatewayHandler_AcquireResponsesUserSlot_TracksAndReleasesAPIKeySl
 		require.Equal(t, 1, cache.userReleaseCalls)
 		require.Equal(t, 1, cache.apiKeyReleaseCalls)
 		cache.mu.Unlock()
+	})
+}
+
+func TestWaitForSlotWithPingTimeout_ParentContextCanceled(t *testing.T) {
+	cache := &helperConcurrencyCacheStub{
+		userSeq: []bool{false, false},
+	}
+	helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+	c, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
+	reqCtx, cancel := context.WithCancel(context.Background())
+	c.Request = c.Request.WithContext(reqCtx)
+	streamStarted := false
+
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+	}()
+
+	release, err := helper.waitForSlotWithPingTimeout(c, "user", 202, 2, time.Second, false, &streamStarted, true)
+	require.Nil(t, release)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestAcquireUserSlotWithWait_WaitQueueAccounting(t *testing.T) {
+	t.Run("immediate_acquire_skips_wait_queue", func(t *testing.T) {
+		cache := &helperConcurrencyCacheStub{userSeq: []bool{true}}
+		helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+		c, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
+		streamStarted := false
+
+		release, err := helper.acquireUserSlotWithWaitTimeout(c, 202, 3, 200*time.Millisecond, false, &streamStarted)
+		require.NoError(t, err)
+		require.NotNil(t, release)
+		release()
+
+		require.Zero(t, cache.waitIncrementCalls, "immediate acquire must not touch wait queue")
+		require.Zero(t, cache.waitDecrementCalls)
+	})
+
+	t.Run("wait_success_decrements_before_return", func(t *testing.T) {
+		cache := &helperConcurrencyCacheStub{userSeq: []bool{false, true}}
+		helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+		c, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
+		streamStarted := false
+
+		release, err := helper.acquireUserSlotWithWaitTimeout(c, 202, 3, time.Second, false, &streamStarted)
+		require.NoError(t, err)
+		require.NotNil(t, release)
+		require.Equal(t, 1, cache.waitIncrementCalls)
+		require.Equal(t, 1, cache.waitDecrementCalls)
+		require.Equal(t, max(1, service.CalculateMaxWait(3)-3), cache.waitMaxWait)
+		release()
+	})
+
+	t.Run("timeout_decrements_wait_queue", func(t *testing.T) {
+		cache := &helperConcurrencyCacheStub{userSeq: []bool{false, false, false}}
+		helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+		c, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
+		streamStarted := false
+
+		release, err := helper.acquireUserSlotWithWaitTimeout(c, 202, 1, 80*time.Millisecond, false, &streamStarted)
+		require.Nil(t, release)
+		var cErr *ConcurrencyError
+		require.ErrorAs(t, err, &cErr)
+		require.True(t, cErr.IsTimeout)
+		require.Equal(t, 1, cache.waitIncrementCalls)
+		require.Equal(t, 1, cache.waitDecrementCalls)
+		require.GreaterOrEqual(t, cache.waitMaxWait, 1)
+	})
+
+	t.Run("request_cancel_decrements_wait_queue", func(t *testing.T) {
+		reqCtx, cancel := context.WithCancel(context.Background())
+		cache := &helperConcurrencyCacheStub{
+			userSeq:           []bool{false, false},
+			waitIncrementHook: cancel,
+		}
+		helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+		c, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
+		c.Request = c.Request.WithContext(reqCtx)
+		streamStarted := false
+
+		release, err := helper.acquireUserSlotWithWaitTimeout(c, 202, 2, time.Second, false, &streamStarted)
+		require.Nil(t, release)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 1, cache.waitIncrementCalls)
+		require.Equal(t, 1, cache.waitDecrementCalls)
+	})
+
+	t.Run("wait_queue_full_returns_wait_queue_full_error", func(t *testing.T) {
+		cache := &helperConcurrencyCacheStub{
+			userSeq:    []bool{false},
+			waitDenied: true,
+		}
+		helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+		c, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
+		streamStarted := false
+
+		release, err := helper.acquireUserSlotWithWaitTimeout(c, 202, 2, time.Second, false, &streamStarted)
+		require.Nil(t, release)
+		var qErr *WaitQueueFullError
+		require.ErrorAs(t, err, &qErr)
+		require.Equal(t, "user", qErr.SlotType)
+		require.Equal(t, 1, cache.waitIncrementCalls)
+		require.Zero(t, cache.waitDecrementCalls)
+	})
+
+	t.Run("acquire_redis_error_fails_closed_without_wait_queue", func(t *testing.T) {
+		cache := &helperConcurrencyCacheStub{
+			userErr: errors.New("redis unavailable"),
+		}
+		helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+		c, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
+		streamStarted := false
+
+		release, err := helper.acquireUserSlotWithWaitTimeout(c, 202, 2, time.Second, false, &streamStarted)
+		require.Nil(t, release)
+		require.ErrorContains(t, err, "redis unavailable")
+		require.Equal(t, 1, cache.userAcquireCalls)
+		require.Zero(t, cache.waitIncrementCalls, "must fail closed without touching wait queue on AcquireUserSlot Redis error")
+		require.Zero(t, cache.waitDecrementCalls)
+		status, errType, code, _ := concurrencyErrorResponse(err, "user")
+		require.Equal(t, http.StatusServiceUnavailable, status)
+		require.Equal(t, "api_error", errType)
+		require.Empty(t, code)
 	})
 }

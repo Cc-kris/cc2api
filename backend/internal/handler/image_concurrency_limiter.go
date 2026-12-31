@@ -16,25 +16,39 @@ type imageConcurrencyLimiter struct {
 }
 
 func (l *imageConcurrencyLimiter) TryAcquire(enabled bool, limit int) (func(), bool) {
-	return l.acquire(context.Background(), enabled, limit, false, 0, 0)
+	release, err := l.acquire(context.Background(), enabled, limit, false, 0, 0)
+	return release, err == nil
 }
 
 func (l *imageConcurrencyLimiter) Acquire(ctx context.Context, enabled bool, limit int, wait bool, timeout time.Duration, maxWaiting int) (func(), bool) {
+	release, err := l.acquire(ctx, enabled, limit, wait, timeout, maxWaiting)
+	return release, err == nil
+}
+
+// AcquireWithErr returns typed admission errors:
+//   - context.Canceled (or parent ctx.Err()) when the caller cancels
+//   - *WaitQueueFullError when the wait queue is saturated
+//   - *ConcurrencyError when concurrency is exhausted or wait times out
+func (l *imageConcurrencyLimiter) AcquireWithErr(ctx context.Context, enabled bool, limit int, wait bool, timeout time.Duration, maxWaiting int) (func(), error) {
 	return l.acquire(ctx, enabled, limit, wait, timeout, maxWaiting)
 }
 
-func (l *imageConcurrencyLimiter) acquire(ctx context.Context, enabled bool, limit int, wait bool, timeout time.Duration, maxWaiting int) (func(), bool) {
+func (l *imageConcurrencyLimiter) acquire(ctx context.Context, enabled bool, limit int, wait bool, timeout time.Duration, maxWaiting int) (func(), error) {
 	if !enabled || limit <= 0 {
-		return nil, true
+		return nil, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	parentCtx := ctx
+	if parentErr := parentCtx.Err(); parentErr != nil {
+		return nil, parentErr
+	}
 	if wait {
 		if timeout <= 0 {
-			return nil, false
+			return nil, &ConcurrencyError{SlotType: "image", IsTimeout: true}
 		}
-		waitCtx, cancel := context.WithTimeout(ctx, timeout)
+		waitCtx, cancel := context.WithTimeout(parentCtx, timeout)
 		defer cancel()
 		ctx = waitCtx
 	}
@@ -42,18 +56,27 @@ func (l *imageConcurrencyLimiter) acquire(ctx context.Context, enabled bool, lim
 		maxWaiting = 0
 	}
 	for {
-		release, acquired, waitRelease, notify := l.tryAcquireLocked(enabled, limit, wait, maxWaiting)
+		if parentErr := parentCtx.Err(); parentErr != nil {
+			return nil, parentErr
+		}
+		release, acquired, waitRelease, notify, acquireErr := l.tryAcquireLocked(enabled, limit, wait, maxWaiting)
 		if acquired {
-			return release, acquired
+			return release, nil
+		}
+		if acquireErr != nil {
+			return nil, acquireErr
 		}
 		if !wait || notify == nil {
-			return nil, false
+			return nil, &ConcurrencyError{SlotType: "image"}
 		}
 		if !l.waitForSlot(ctx, notify) {
 			if waitRelease != nil {
 				waitRelease()
 			}
-			return nil, false
+			if parentErr := parentCtx.Err(); parentErr != nil {
+				return nil, parentErr
+			}
+			return nil, &ConcurrencyError{SlotType: "image", IsTimeout: true}
 		}
 		if waitRelease != nil {
 			waitRelease()
@@ -61,7 +84,7 @@ func (l *imageConcurrencyLimiter) acquire(ctx context.Context, enabled bool, lim
 	}
 }
 
-func (l *imageConcurrencyLimiter) tryAcquireLocked(enabled bool, limit int, wait bool, maxWaiting int) (func(), bool, func(), <-chan struct{}) {
+func (l *imageConcurrencyLimiter) tryAcquireLocked(enabled bool, limit int, wait bool, maxWaiting int) (func(), bool, func(), <-chan struct{}, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -74,16 +97,16 @@ func (l *imageConcurrencyLimiter) tryAcquireLocked(enabled bool, limit int, wait
 	}
 	if l.active < l.limit {
 		l.active++
-		return l.releaseFunc(), true, nil, nil
+		return l.releaseFunc(), true, nil, nil, nil
 	}
 	if !wait {
-		return nil, false, nil, nil
+		return nil, false, nil, nil, &ConcurrencyError{SlotType: "image"}
 	}
 	if maxWaiting > 0 && l.waiting >= maxWaiting {
-		return nil, false, nil, nil
+		return nil, false, nil, nil, &WaitQueueFullError{SlotType: "image"}
 	}
 	l.waiting++
-	return nil, false, l.waiterReleaseFunc(), l.notify
+	return nil, false, l.waiterReleaseFunc(), l.notify, nil
 }
 
 func (l *imageConcurrencyLimiter) waitForSlot(ctx context.Context, notify <-chan struct{}) bool {

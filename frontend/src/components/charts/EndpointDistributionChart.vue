@@ -1,6 +1,6 @@
 <template>
-  <div class="card p-4">
-    <div class="mb-4 flex items-center justify-between gap-3">
+  <div class="card min-w-0 p-4">
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
       <h3 class="text-sm font-semibold text-gray-900 dark:text-white">
         {{ title || t('usage.endpointDistribution') }}
       </h3>
@@ -71,19 +71,19 @@
     <div v-if="loading" class="flex h-48 items-center justify-center">
       <LoadingSpinner />
     </div>
-    <div v-else-if="displayEndpointStats.length > 0 && chartData" class="flex items-center gap-6">
-      <div class="h-48 w-48" role="img" :aria-label="title || t('usage.endpointDistribution')" :title="title || t('usage.endpointDistribution')">
+    <div v-else-if="displayEndpointStats.length > 0 && chartData" class="flex flex-col gap-4">
+      <div class="mx-auto h-44 w-44 shrink-0" role="img" :aria-label="title || t('usage.endpointDistribution')" :title="title || t('usage.endpointDistribution')">
         <Doughnut :data="chartData" :options="doughnutOptions" :aria-label="title || t('usage.endpointDistribution')" />
       </div>
-      <div class="max-h-48 flex-1 overflow-y-auto focus:outline-none focus:ring-2 focus:ring-primary-500" tabindex="0" role="region" :aria-label="title || t('usage.endpointDistribution')" :title="title || t('usage.endpointDistribution')">
+      <div class="max-h-48 w-full min-w-0 overflow-auto focus:outline-none focus:ring-2 focus:ring-primary-500" tabindex="0" role="region" :aria-label="title || t('usage.endpointDistribution')" :title="title || t('usage.endpointDistribution')">
         <table class="w-full text-xs">
           <thead>
             <tr class="text-gray-500 dark:text-gray-400">
-              <th class="pb-2 text-left">{{ t('usage.endpoint') }}</th>
-              <th class="pb-2 text-right">{{ t('admin.dashboard.requests') }}</th>
-              <th class="pb-2 text-right">{{ t('admin.dashboard.tokens') }}</th>
-              <th class="pb-2 text-right">{{ t('admin.dashboard.actual') }}</th>
-              <th class="pb-2 text-right">{{ t('admin.dashboard.standard') }}</th>
+              <th class="whitespace-nowrap pb-2 pr-3 text-left">{{ t('usage.endpoint') }}</th>
+              <th class="whitespace-nowrap pb-2 pl-2 text-right">{{ t('admin.dashboard.requests') }}</th>
+              <th class="whitespace-nowrap pb-2 pl-2 text-right">{{ t('admin.dashboard.tokens') }}</th>
+              <th class="whitespace-nowrap pb-2 pl-2 text-right">{{ t('admin.dashboard.actual') }}</th>
+              <th class="whitespace-nowrap pb-2 pl-2 text-right">{{ t('admin.dashboard.standard') }}</th>
             </tr>
           </thead>
           <tbody>
@@ -92,23 +92,23 @@
                 class="border-t border-gray-100 cursor-pointer transition-colors hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-dark-700/40"
                 @click="toggleBreakdown(item.endpoint)"
               >
-                <td class="max-w-[180px] truncate py-1.5 font-medium text-blue-600 hover:text-blue-800 dark:text-blue-400 dark:hover:text-blue-300" :title="item.endpoint">
-                  <span class="inline-flex items-center gap-1">
+                <td class="max-w-[180px] py-1.5 pr-3 font-medium text-blue-600 hover:text-blue-800 dark:text-blue-400 dark:hover:text-blue-300" :title="item.endpoint">
+                  <span class="inline-flex max-w-full items-center gap-1">
                     <svg v-if="expandedKey === item.endpoint" class="h-3 w-3 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>
                     <svg v-else class="h-3 w-3 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
-                    {{ item.endpoint }}
+                    <span class="truncate">{{ item.endpoint }}</span>
                   </span>
                 </td>
-                <td class="py-1.5 text-right text-gray-600 dark:text-gray-400">
+                <td class="whitespace-nowrap py-1.5 pl-2 text-right tabular-nums text-gray-600 dark:text-gray-400">
                   {{ formatNumber(item.requests) }}
                 </td>
-                <td class="py-1.5 text-right text-gray-600 dark:text-gray-400">
+                <td class="whitespace-nowrap py-1.5 pl-2 text-right tabular-nums text-gray-600 dark:text-gray-400">
                   {{ formatTokens(item.total_tokens) }}
                 </td>
-                <td class="py-1.5 text-right text-green-700 dark:text-green-300">
+                <td class="whitespace-nowrap py-1.5 pl-2 text-right tabular-nums text-green-700 dark:text-green-300">
                   ${{ formatCost(item.actual_cost) }}
                 </td>
-                <td class="py-1.5 text-right text-gray-600 dark:text-gray-400">
+                <td class="whitespace-nowrap py-1.5 pl-2 text-right tabular-nums text-gray-600 dark:text-gray-400">
                   ${{ formatCost(item.cost) }}
                 </td>
               </tr>

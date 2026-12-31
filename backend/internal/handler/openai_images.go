@@ -20,7 +20,7 @@ import (
 // POST /v1/images/generations
 // POST /v1/images/edits
 func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
-	c.Request = c.Request.WithContext(service.WithProfitControlSuppressed(c.Request.Context()))
+	c.Request = c.Request.WithContext(service.WithOpenAIImagesEndpoint(service.WithProfitControlSuppressed(c.Request.Context())))
 	streamStarted := false
 	defer h.recoverResponsesPanic(c, &streamStarted)
 
@@ -219,6 +219,9 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	defer func() { stopJSONKeepalive() }()
 
 	for {
+		if clientDisconnectedBeforeCommit(c) {
+			return
+		}
 		reqLog.Debug("openai.images.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForImages(
 			requestCtx,
@@ -229,6 +232,10 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			parsed.RequiredCapabilityForModel(channelMapping.MappedModel),
 		)
 		if err != nil {
+			if clientDisconnectedBeforeCommit(c) {
+				reqLog.Info("openai.images.account_select_aborted_client_disconnected", zap.Error(err))
+				return
+			}
 			reqLog.Warn("openai.images.account_select_failed",
 				zap.Error(err),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
@@ -325,12 +332,13 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			} else {
 				var imageUpstreamErr *service.OpenAIImagesUpstreamError
 				if errors.As(err, &imageUpstreamErr) {
-					// A server-side failure that surfaced after the response was
-					// already flushed cannot be retried; it is still an account
-					// scheduling failure. Client errors keep their successful
-					// schedule result so the account is not penalized.
+					// Separate 3 outcomes cleanly (V12-R107 / W3-B1):
+					// - retryable server error after flush -> attributable upstream failure
+					// - deterministic client 4xx rejection -> neutral (report neither success nor failure)
 					retryableServerError := service.IsOpenAIImagesRetryableUpstreamError(imageUpstreamErr)
-					h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, !retryableServerError, nil)
+					if retryableServerError && !service.ShouldSkipOpenAISchedulerFailureReport(err) {
+						h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, scheduleModel, nil), false, nil)
+					}
 					logEvent := "openai.images.upstream_user_error"
 					if retryableServerError {
 						logEvent = "openai.images.upstream_server_error_after_flush"
@@ -346,7 +354,17 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				}
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
-					h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
+					appendBillableUsageAttemptFromFailover(c, account, parsed.Model, failoverErr)
+					if isGatewayClientCanceled(c, err) {
+						if stopJSONKeepalive != nil {
+							stopJSONKeepalive()
+						}
+						markGatewayClientCanceledStatus(c)
+						return
+					}
+					if !service.ShouldSkipOpenAISchedulerFailureReport(failoverErr) {
+						h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, scheduleModel, nil), false, nil)
+					}
 					if service.OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
 						reqLog.Warn("openai.images.upstream_failover_skipped_after_flush",
 							zap.Int64("account_id", account.ID),
@@ -355,7 +373,6 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, true)
 						return
 					}
-					appendBillableUsageAttemptFromFailover(c, account, parsed.Model, failoverErr)
 					if retryLimit := sameAccountRetryLimit(c.Request.Context(), h.cfg, account, failoverErr); retryLimit > 0 {
 						if sameAccountRetryCount[account.ID] < retryLimit {
 							sameAccountRetryCount[account.ID]++
@@ -367,6 +384,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 							)
 							select {
 							case <-c.Request.Context().Done():
+								markGatewayClientCanceledStatus(c)
 								return
 							case <-time.After(sameAccountRetryDelay):
 							}
@@ -385,19 +403,34 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
-					reqLog.Warn("openai.images.upstream_failover_switching",
+					failoverSwitchFields := appendSanitizedProxyLogFields([]zap.Field{
 						zap.Int64("account_id", account.ID),
 						zap.Int("upstream_status", failoverErr.StatusCode),
 						zap.Int("switch_count", switchCount),
 						zap.Int("max_switches", maxAccountSwitches),
-					)
+					}, account)
+					reqLog.Warn("openai.images.upstream_failover_switching", failoverSwitchFields...)
 					continue
 				}
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
-				wroteFallback := h.ensureForwardErrorResponse(c, streamStarted)
+				if isGatewayClientCanceled(c, err) {
+					if stopJSONKeepalive != nil {
+						stopJSONKeepalive()
+					}
+					markGatewayClientCanceledStatus(c)
+					return
+				}
+				if !service.ShouldSkipOpenAISchedulerFailureReport(err) {
+					h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, scheduleModel, result), false, nil)
+				}
+				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+				wroteFallback := false
+				if !upstreamErrorAlreadyCommunicated {
+					wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
+				}
 				fields := []zap.Field{
 					zap.Int64("account_id", account.ID),
 					zap.Bool("fallback_error_response_written", wroteFallback),
+					zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
 					zap.Error(err),
 				}
 				if shouldLogOpenAIForwardFailureAsWarn(c, wroteFallback) {
@@ -412,9 +445,13 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			if account.Type == service.AccountTypeOAuth {
 				h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(c.Request.Context(), account.ID, result.ResponseHeaders)
 			}
-			h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, true, result.FirstTokenMs)
-		} else {
-			h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, true, nil)
+			// Only genuine completions (err == nil && SucceededForScheduling)
+			// report scheduler success; billable partial failures (err != nil
+			// with ImageCount > 0) and nil results stay neutral while billing
+			// runs independently below.
+			if err == nil && result.SucceededForScheduling() {
+				h.gatewayService.ReportOpenAIAccountScheduleResultForAccountWithModel(account, openAIScheduleRoutingModel(scheduleModel, result), true, result.FirstTokenMs)
+			}
 		}
 
 		userAgent := c.GetHeader("User-Agent")

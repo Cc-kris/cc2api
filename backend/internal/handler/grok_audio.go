@@ -428,7 +428,7 @@ func (h *OpenAIGatewayHandler) tryAcquireGrokVoiceAccountSlot(
 		return safeGrokVoiceRelease(sessionCtx, fastReleaseFunc), true
 	}
 
-	canWait, waitErr := h.concurrencyHelper.IncrementAccountWaitCount(ctx, account.ID, selection.WaitPlan.MaxWaiting)
+	canWait, counted, waitErr := h.concurrencyHelper.TryIncrementAccountWaitCount(ctx, account.ID, selection.WaitPlan.MaxWaiting)
 	if waitErr != nil {
 		if reqLog != nil {
 			reqLog.Warn("grok_voice.account_wait_counter_increment_failed", zap.Int64("account_id", account.ID), zap.Error(waitErr))
@@ -445,7 +445,7 @@ func (h *OpenAIGatewayHandler) tryAcquireGrokVoiceAccountSlot(
 		return nil, false
 	}
 
-	accountWaitCounted := true
+	accountWaitCounted := counted
 	releaseWait := func() {
 		if accountWaitCounted {
 			h.concurrencyHelper.DecrementAccountWaitCount(sessionCtx, account.ID)

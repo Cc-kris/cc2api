@@ -20,33 +20,8 @@ import (
 
 // Rate limit constants for image generation
 const (
-	openAIImageGenerationRateLimitKey = "openai_image_generation"
-	openAIImageRateLimitReason        = "rate_limit_exceeded"
-	openAIImageCapabilityLossReason   = "capability_loss"
-	openAICodexPlanGatedModelPhrase   = "model is not supported when using codex"
+	openAIImageCapabilityLossReason = "capability_loss"
 )
-
-// isOpenAICodexPlanGatedModelError reports whether the upstream response is the
-// deterministic Codex rejection of a plan-gated model on a ChatGPT account.
-func isOpenAICodexPlanGatedModelError(statusCode int, body []byte) bool {
-	if statusCode != 400 {
-		return false
-	}
-	normalized := normalizeModelNotFoundBody(body)
-	if normalized == "" {
-		return false
-	}
-	return strings.Contains(normalized, openAICodexPlanGatedModelPhrase)
-}
-
-func normalizeModelNotFoundBody(body []byte) string {
-	if len(body) == 0 {
-		return ""
-	}
-	normalized := strings.ToLower(string(body))
-	normalized = strings.NewReplacer("_", " ", "-", " ", "\n", " ", "\r", " ", "\t", " ").Replace(normalized)
-	return strings.Join(strings.Fields(normalized), " ")
-}
 
 // 适配层：本地网关与上游 Images 实现的差异桥接
 // 注：本地已有 shouldFailoverOpenAIUpstreamResponse(ctx, statusCode, msg, body)，直接使用
@@ -66,24 +41,42 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(req *http.Request, proxyURL stri
 }
 
 // 4. newOpenAIAccountFailoverError 和 newOpenAIUpstreamFailoverError 适配
-// 本地没有这两个方法，新增最小版本
 func newOpenAIUpstreamFailoverError(statusCode int, headers http.Header, body []byte, msg string, retryable bool) *UpstreamFailoverError {
+	requestScopedCapacity := isOpenAIRequestScopedCapacityShed(msg, body)
 	err := &UpstreamFailoverError{
 		StatusCode:             statusCode,
 		ResponseBody:           body,
 		ResponseHeaders:        headers.Clone(),
-		RetryableOnSameAccount: retryable,
+		RetryableOnSameAccount: retryable || requestScopedCapacity,
+		RequestScopedTransient: requestScopedCapacity,
+	}
+	if requestScopedCapacity {
+		err.SameAccountRetryDelay = openAIRequestScopedRetryDelay(headers, body)
+	}
+	if isOpenAIRequestBodyTooLargeError(statusCode, msg, body) {
+		err.RetryableOnSameAccount = false
+		err.SameAccountRetryBudgetExhausted = true
+		err.RequestScopedTransient = false
+		err.Scope = GatewayFailureScopeAccount
+		err.Reason = openAIRequestBodyTooLargeReason
+		err.NextAccountAction = NextAccountRetry
+		err.ClientStatusCode = http.StatusRequestEntityTooLarge
+		err.ClientMessage = OpenAIRequestBodyTooLargeClientMessage
 	}
 	if isOpenAIHTTPUpstreamAccessStateError(statusCode, msg, body) {
 		// Provider-side account/workspace/organization state: rotate the
 		// credential and let the durable account state record the disable.
 		err.RetryableOnSameAccount = false
+		err.RequestScopedTransient = false
 		err.Stage = GatewayFailureStageAccountAuth
 		err.Scope = GatewayFailureScopeAccount
 		err.Reason = GatewayFailureReason("account_auth_error")
 		err.NextAccountAction = NextAccountRetry
 		err.ClientStatusCode = http.StatusBadGateway
 		err.ClientMessage = openAIUpstreamAccessUnavailableClientMessage
+	} else if requestScopedCapacity {
+		err.ClientStatusCode = http.StatusServiceUnavailable
+		err.ClientMessage = openAICapacityShedClientMessage(msg, body)
 	}
 	return err
 }
@@ -93,8 +86,26 @@ func newOpenAIUpstreamFailoverError(statusCode int, headers http.Header, body []
 // the same account for the gateway's bounded retry window and carry its
 // deadline/delay to the handler.
 func (s *OpenAIGatewayService) newOpenAIAccountFailoverError(account *Account, statusCode int, headers http.Header, body []byte, msg string, shouldDisable, retryable bool) *UpstreamFailoverError {
-	oauth429Retry := s.shouldRetryOpenAIOAuth429OnSameAccount(account, statusCode, shouldDisable)
+	return s.newOpenAIAccountFailoverErrorWithClassificationHeaders(account, statusCode, headers, headers, body, msg, shouldDisable, retryable)
+}
+
+func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHeaders(
+	account *Account,
+	statusCode int,
+	headers http.Header,
+	classificationHeaders http.Header,
+	body []byte,
+	msg string,
+	shouldDisable bool,
+	retryable bool,
+) *UpstreamFailoverError {
+	oauth429Retry := s.shouldRetryOpenAIOAuth429OnSameAccountWithResponse(account, statusCode, shouldDisable, classificationHeaders, body)
 	err := newOpenAIUpstreamFailoverError(statusCode, headers, body, msg, retryable || oauth429Retry)
+	if shouldDisable && account != nil && account.Platform == PlatformOpenAI && err.RequestScopedTransient {
+		// An explicit model-cooldown rule matched this capacity shed: stop
+		// retrying the cooled-down account and switch immediately.
+		err.RetryableOnSameAccount = false
+	}
 	if oauth429Retry {
 		err.SameAccountRetryDeadline = s.openAIOAuth429RetryDeadline(account)
 		err.SameAccountRetryDelay = openAIOAuth429SameAccountRetryDelay(headers, err.SameAccountRetryDeadline)
@@ -106,8 +117,8 @@ const openAIUpstreamAccessUnavailableClientMessage = "Upstream access is tempora
 
 // 5. isOpenAIHTTPUpstreamAccessStateError 适配
 // 本地有 hasOpenAIHTTPAccessStateCode、isUserContentRejectionBody 等
-func isOpenAIHTTPUpstreamAccessStateError(_ int, _ string, body []byte) bool {
-	return hasOpenAIHTTPAccessStateCode(body) && !isUserContentRejectionBody(body) && !isOpenAIContextWindowErrorLocal("", body)
+func isOpenAIHTTPUpstreamAccessStateError(_ int, msg string, body []byte) bool {
+	return hasOpenAIHTTPAccessStateCode(body) && !isUserContentRejectionBody(body) && !isOpenAIContextWindowError(msg, body)
 }
 
 // 6. detachUpstreamContext 适配

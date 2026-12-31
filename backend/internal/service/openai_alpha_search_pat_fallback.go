@@ -74,7 +74,7 @@ func (s *OpenAIGatewayService) forwardAlphaSearchPATViaResponses(
 		if status >= http.StatusBadRequest {
 			message := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(raw)))
 			if s.shouldFailoverOpenAIUpstreamResponse(ctx, status, message, raw) && status != http.StatusUnauthorized {
-				s.handleOpenAIAccountUpstreamError(ctx, account, status, resp.Header, raw)
+				s.handleOpenAIAccountUpstreamError(ctx, account, status, resp.Header, raw, canonicalOpenAIAccountSchedulingModel(account, upstreamModel))
 			}
 		}
 		return nil, &UpstreamFailoverError{StatusCode: status, ResponseHeaders: resp.Header.Clone()}

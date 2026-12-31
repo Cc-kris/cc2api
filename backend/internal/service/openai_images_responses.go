@@ -1410,6 +1410,35 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthNonStreamingResponse(
 	return usage, len(results), openAIResponsesImageResultSizes(results), nil
 }
 
+const (
+	openAIImagesStreamClientDisconnectedKey = "openai_images_stream_client_disconnected"
+	openAIImagesStreamTerminalEventKey      = "openai_images_stream_terminal_event"
+)
+
+func openAIImagesStreamClientDisconnected(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	if v, ok := c.Get(openAIImagesStreamClientDisconnectedKey); ok {
+		if b, ok := v.(bool); ok {
+			return b
+		}
+	}
+	return c.Request != nil && c.Request.Context().Err() != nil
+}
+
+func openAIImagesStreamTerminalEvent(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+	if v, ok := c.Get(openAIImagesStreamTerminalEventKey); ok {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
 func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 	resp *http.Response,
 	c *gin.Context,
@@ -1455,6 +1484,14 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 	}
 	var createdAt int64
 	clientDisconnected := false
+	upstreamTerminalEvent := ""
+	defer func() {
+		if c != nil {
+			reqCanceled := c.Request != nil && c.Request.Context().Err() != nil
+			c.Set(openAIImagesStreamClientDisconnectedKey, clientDisconnected || reqCanceled)
+			c.Set(openAIImagesStreamTerminalEventKey, upstreamTerminalEvent)
+		}
+	}()
 	lastDownstreamWriteAt := time.Now()
 	var sseData openAISSEDataAccumulator
 	var processDataErr error
@@ -1579,6 +1616,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 			}
 			imageCount = len(emitted)
 			imageOutputSizes = openAIResponsesImageResultSizes(finalResults)
+			upstreamTerminalEvent = eventName
 			processDataDone = true
 		case "error", "response.failed":
 			if upstreamErr := openAIImagesUpstreamErrorFromSSEPayload(dataBytes); upstreamErr != nil {
@@ -2043,6 +2081,12 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		}
 	}
 	imageCount = resolveBillableImageCount(imageCount, parsed.N, imageCountBillingEnabled(getAPIKeyFromContext(c)))
+	streamClientDisconnect := false
+	streamTerminalEvent := ""
+	if parsed.Stream {
+		streamClientDisconnect = openAIImagesStreamClientDisconnected(c)
+		streamTerminalEvent = openAIImagesStreamTerminalEvent(c)
+	}
 	return &OpenAIForwardResult{
 		RequestID:                     resp.Header.Get("x-request-id"),
 		UpstreamHeaders:               resp.Header,
@@ -2053,6 +2097,8 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		UpstreamResponseModel:         observedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
 		Stream:                        parsed.Stream,
+		ClientDisconnect:              streamClientDisconnect,
+		UpstreamTerminalEvent:         streamTerminalEvent,
 		ResponseHeaders:               resp.Header.Clone(),
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  firstTokenMs,

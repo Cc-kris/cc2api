@@ -105,7 +105,7 @@ func openAIUnarySSEAlreadyCommitted(c *gin.Context) bool {
 	return IsResponseCommitted(c) || OpenAICompactKeepaliveAdjustedWrittenSize(c) >= 0
 }
 
-func (s *OpenAIGatewayService) handleOpenAIUnarySSETerminalFailure(c *gin.Context, resp *http.Response, account *Account, passthrough bool, terminal openAIUnarySSETerminal) error {
+func (s *OpenAIGatewayService) handleOpenAIUnarySSETerminalFailure(c *gin.Context, resp *http.Response, account *Account, passthrough bool, terminal openAIUnarySSETerminal, canonicalModel ...string) error {
 	message := extractOpenAISSEErrorMessage(terminal.payload)
 	// Offer compact fallback before classifying the event as account failover.
 	// Keep the original empty message when recognizing a compact failed shell.
@@ -124,15 +124,19 @@ func (s *OpenAIGatewayService) handleOpenAIUnarySSETerminalFailure(c *gin.Contex
 	if message == "" {
 		message = "Upstream returned an invalid non-streaming response"
 	}
-	if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, passthrough, terminal.kind, terminal.payload, message); failoverErr != nil {
+	if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, passthrough, terminal.kind, terminal.payload, message, canonicalModel...); failoverErr != nil {
 		return failoverErr
 	}
-	if passthrough && isOpenAIContextWindowErrorLocal(message, terminal.payload) {
+	if passthrough && isOpenAIContextWindowError(message, terminal.payload) {
 		setOpsUpstreamError(c, http.StatusBadGateway, message, "")
 		writeOpenAIPassthroughErrorEnvelope(c, http.StatusBadGateway, resp.Header, message)
-		return fmt.Errorf("non-streaming openai protocol error: %s", message)
+		return wrapOpenAIContextWindowError(fmt.Errorf("non-streaming openai protocol error: %s", message))
 	}
-	return s.writeOpenAINonStreamingProtocolError(resp, c, message)
+	err := s.writeOpenAINonStreamingProtocolError(resp, c, message)
+	if isOpenAIContextWindowError(message, terminal.payload) {
+		return wrapOpenAIContextWindowError(err)
+	}
+	return err
 }
 
 // A bare error is not authoritative; only explicit transient evidence warrants

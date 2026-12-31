@@ -820,6 +820,7 @@ export default {
     },
     "costDetails": "Kostenaufschlüsselung",
     "resetNow": "Jetzt",
+    "resetPending": "Aktualisierung ausstehend",
     "tokenDetails": "Aufgliederung nach Token",
     "cacheTtlOverriddenHint": "Cache TTL Override aktiviert",
     "cacheTtlOverriddenLabel": "TTL Override",
@@ -1533,6 +1534,57 @@ export default {
           "showQuota": "Quotennutzung für Kunden anzeigen",
           "showQuotaHint": "Quotennutzung und Zurücksetzungszeiten im Kanalstatus anzeigen, wenn Daten verfügbar sind. Der Zugriff auf den Kanalstatus wird separat gesteuert."
         }
+      },
+      "scheduling": {
+        "oauthSchedulingRateMultiplier": "OAuth-Referenzfaktor für die Auswahl",
+        "oauthSchedulingRateMultiplierHint": "Leer lassen, um den eigenen Abrechnungsfaktor jedes OAuth-Kontos zu verwenden. Explizites 0 ist erlaubt; negative Werte und NaN werden abgelehnt. Dient ausschließlich als Ranking-Referenz im Standard- und erweiterten Scheduling – niemals als tatsächlicher Abrechnungsfaktor.",
+        "oauthSchedulingRateMultiplierInvalid": "Der OAuth-Referenzfaktor muss eine endliche nicht-negative Zahl (0 erlaubt) oder leer sein, um den Kontofaktor zu verwenden."
+      },
+      "webSearchEmulation": {
+        "title": "Web Search-Emulation",
+        "description": "Simuliert web_search über Drittanbieter-Suchmaschinen für Anthropic- und OpenAI-API-Key-Konten, die dies nicht nativ unterstützen",
+        "enabled": "Web Search-Emulation aktivieren",
+        "enabledHint": "Globaler Schalter. Wenn deaktiviert, ist die Web Search-Emulation für alle Kanäle und Konten inaktiv.",
+        "providers": "Suchanbieter",
+        "addProvider": "Anbieter hinzufügen",
+        "providerType": "Anbietertyp",
+        "apiKey": "API-Schlüssel",
+        "apiKeyPlaceholder": "API-Schlüssel eingeben",
+        "apiKeyConfigured": "Konfiguriert",
+        "showApiKey": "Anzeigen",
+        "hideApiKey": "Ausblenden",
+        "copyApiKey": "Kopieren",
+        "copied": "Kopiert",
+        "quotaLimit": "Kontingentlimit",
+        "quotaLimitHint": "Leer lassen für unbegrenzt; falls angegeben, muss der Wert > 0 sein",
+        "quotaLimitMustBePositive": "Das Kontingentlimit muss größer als 0 sein",
+        "subscribedAt": "Abonniert am",
+        "subscribedAtHint": "Das Kontingent wird monatlich ab diesem Datum zurückgesetzt; leer lassen, um den automatischen Reset zu deaktivieren",
+        "quotaUsage": "Nutzung",
+        "resetUsage": "Zurücksetzen",
+        "resetUsageConfirm": "Nutzungszähler für diesen Anbieter zurücksetzen?",
+        "resetUsageSuccess": "Nutzungszähler zurückgesetzt",
+        "proxy": "Proxy",
+        "removeProvider": "Entfernen",
+        "noProviders": "Keine Suchanbieter konfiguriert",
+        "test": "Testen",
+        "testDefaultQuery": "Wichtige Weltereignisse in diesem Jahr",
+        "testing": "Suche läuft...",
+        "testResultTitle": "Suchergebnisse",
+        "testResultProvider": "Anbieter",
+        "testNoResults": "Keine Ergebnisse gefunden"
+      }
+    },
+    "ops": {
+      "settings": {
+        "openaiQuotaAutoPause": "Automatische Pausierung nach OpenAI-Kontokontingent",
+        "openaiQuotaAutoPauseHint": "Erreicht ein OpenAI-Konto seinen 5h-/7d-Nutzungsschwellenwert, überspringt der Scheduler es automatisch und nimmt es nach dem Fensterwechsel wieder auf. Kontospezifische Schwellenwerte haben Vorrang vor diesem globalen Standard.",
+        "openaiQuotaAutoPauseDefault5h": "Standard-5h-Nutzungsschwellenwert (%)",
+        "openaiQuotaAutoPauseDefault7d": "Standard-7d-Nutzungsschwellenwert (%)",
+        "openaiQuotaAutoPauseThresholdHint": "Wert 0–100; leer lassen oder 0 eingeben, um den globalen Standardschwellenwert zu deaktivieren.",
+        "validation": {
+          "openaiQuotaAutoPauseRange": "Der OpenAI-Kontingent-Schwellenwert für automatische Pausierung muss zwischen 0 und 100 liegen"
+        }
       }
     },
     "backup": {
@@ -1695,6 +1747,20 @@ export default {
     },
     "accounts": {
       "vertexGeminiLabel": "Agent Platform (Vertex)",
+      "anthropic": {
+        "webSearchEmulation": "Web Search-Emulation",
+        "webSearchEmulationDesc": "Wählen Sie, wie dieses API-Key-Konto berechtigte Messages-web_search-Anfragen verarbeitet. Bei aktivierter Emulation verwendet das Gateway den konfigurierten Suchanbieter. Bei Vererbung gilt die Kanaleinstellung.",
+        "webSearchDefault": "Kanaleinstellung übernehmen",
+        "webSearchEnabled": "Aktiviert",
+        "webSearchDisabled": "Deaktiviert"
+      },
+      "autoPause5hThreshold": "5h-Nutzungsschwellenwert (%)",
+      "autoPause7dThreshold": "7d-Nutzungsschwellenwert (%)",
+      "autoPauseThresholdHint": "Leer lassen oder 0 eingeben, um den globalen Standardschwellenwert (in den Ops-Einstellungen) zu verwenden; ein konkreter Wert überschreibt den Standard. Das Erreichen überspringt das Konto nur beim Scheduling und ändert schedulable nicht.",
+      "autoPause5hDisabled": "5h-Autopausierung deaktivieren",
+      "autoPause7dDisabled": "7d-Autopausierung deaktivieren",
+      "autoPauseDisabledHint": "Wenn aktiviert, werden konto- und globale Autopausierungs-Schwellenwerte für dieses Fenster ignoriert; unabhängige Scheduling-Regeln wie automatische Reset-Credits gelten weiterhin.",
+      "autoPauseThresholdInvalid": "Die Nutzungsschwellenwerte für die automatische Pausierung müssen zwischen 0% und 100% liegen.",
       "gemini": {
         "explicitCache": {
           "upstreamLabel": "Upstream unterstützt explizites Kontext-Caching",
@@ -1909,6 +1975,9 @@ export default {
         "cacheReadMultiplier": "Cache-Lese-Multiplikator"
       },
       "form": {
+        "webSearchEmulation": "Web Search-Emulation",
+        "webSearchEmulationHint": "⚠️ Wenn aktiviert, fangen API-Key-Konten in den {platform}-Gruppen dieses Kanals web_search-Anfragen ab (ohne OAuth/setup-token; die Deaktivierung auf Kontoebene hat Vorrang). Mit Vorsicht verwenden.",
+        "webSearchEmulationGlobalDisabled": "Bitte aktivieren Sie zuerst den globalen Schalter unter Einstellungen → Gateway → Web Search-Emulation",
         "timePricing": "Zeit- und Service-Tier-Multiplikatoren",
         "timePricingHint": "Intervalle sind links geschlossen und rechts offen; ohne Treffer gilt der Faktor 1."
       }

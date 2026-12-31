@@ -253,9 +253,10 @@ describe('AccountStatusIndicator', () => {
       }
     })
     const resetText = i18nParams.map(params => (params as { time?: string }).time ?? '').join(' ')
+    const expectedYear = String(new Date(resetAt).getFullYear())
     // formatDateTimeToMinute 输出含年份与分钟，不含秒。
     expect(resetText).toMatch(/\d{2}:\d{2}/)
-    expect(resetText).toMatch(/2026/)
+    expect(resetText).toContain(expectedYear)
     expect(resetText).not.toMatch(/\d{2}:\d{2}:\d{2}/)
     // formatCountdown 对超过一天的间隔进位到天。
     expect(wrapper.text()).toContain('common.time.countdown.daysHours')

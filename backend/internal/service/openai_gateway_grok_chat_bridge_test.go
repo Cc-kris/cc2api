@@ -577,6 +577,49 @@ func TestForwardGrokChatViaResponses429UsesGrokRateLimitPolicy(t *testing.T) {
 	require.Zero(t, repo.tempUnschedCalls)
 	require.WithinDuration(t, before.Add(45*time.Second), repo.lastRateLimitResetAt, time.Second)
 	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
+	require.False(t, failoverErr.RetryableOnSameAccount, "ordinary non-capacity Grok 429 must not retry same account")
+}
+
+func TestForwardGrokChatViaResponsesCapacity429KeepsSameAccountRetryAndRetryAfter(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	body := []byte(`{"model":"grok-4.5","messages":[{"role":"user","content":"hi"}],"stream":false}`)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, grokChatRawEndpoint, bytes.NewReader(body))
+	c.Set("api_key", &APIKey{ID: 7502})
+
+	account := grokChatBridgeTestAccount(752)
+	repo := &grokQuotaAccountRepo{mockAccountRepoForPlatform: &mockAccountRepoForPlatform{
+		accountsByID: map[int64]*Account{account.ID: account},
+	}}
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header: http.Header{
+			"Content-Type": []string{"application/json"},
+			"Retry-After":  []string{"15"},
+		},
+		Body: io.NopCloser(strings.NewReader(`{"error":{"code":"model_capacity","message":"The model is at capacity right now"}}`)),
+	}}
+	svc := &OpenAIGatewayService{
+		httpUpstream:      upstream,
+		grokTokenProvider: NewGrokTokenProvider(repo, nil),
+		accountRepo:       repo,
+	}
+
+	result, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
+	require.Error(t, err)
+	require.Nil(t, result)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
+	require.True(t, failoverErr.RetryableOnSameAccount)
+	require.True(t, failoverErr.RequestScopedTransient)
+	require.Equal(t, 500*time.Millisecond, failoverErr.SameAccountRetryDelay)
+	require.False(t, failoverErr.SameAccountRetryDeadline.IsZero())
+	require.Equal(t, 1, failoverErr.EffectiveSameAccountRetryCap())
+	require.Equal(t, "15", failoverErr.ResponseHeaders.Get("Retry-After"))
+	require.Zero(t, repo.rateLimitedCalls)
 }
 
 func TestForwardGrokRawChat429PreservesRetryAfter(t *testing.T) {

@@ -436,7 +436,7 @@ func ValidateHaiku55Sampling(body []byte, model string) error {
 		return fmt.Errorf("temperature and top_p cannot be specified together for claude-haiku-5-5")
 	}
 	if topP.Exists() && (topP.Type != gjson.Number || topP.Float() != 0.99) {
-		return fmt.Errorf("top_p must be 0.99 for claude-haiku-5-5")
+		return ErrHaiku55TopPInvalid
 	}
 	if temperature.Exists() && (temperature.Type != gjson.Number || temperature.Float() != 1) {
 		return fmt.Errorf("temperature must be 1 for claude-haiku-5-5")

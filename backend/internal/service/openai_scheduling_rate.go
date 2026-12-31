@@ -85,11 +85,19 @@ func openAIFreshUpstreamBillingRate(account *Account, now time.Time) (float64, b
 	return p.rate, true
 }
 
-func openAISchedulingRate(account *Account, now time.Time, oauthRate float64) (float64, bool) {
-	if account != nil && account.IsOpenAIOAuth() {
-		return oauthRate, oauthRate >= 0 && !math.IsInf(oauthRate, 0)
+func openAISchedulingRate(account *Account, now time.Time, oauthRate *float64) (float64, bool) {
+	if account == nil || (!account.IsOpenAIApiKey() && !account.IsOpenAIOAuthLike()) {
+		return 0, false
 	}
-	return openAIFreshUpstreamBillingRate(account, now)
+	if account.IsOpenAIOAuthLike() {
+		if rate := oauthRate; rate != nil && validOAuthSchedulingRateMultiplier(*rate) {
+			return *rate, true
+		}
+	} else if rate, ok := openAIFreshUpstreamBillingRate(account, now); ok {
+		return rate, true
+	}
+	rate := account.BillingRateMultiplier()
+	return rate, !math.IsNaN(rate) && !math.IsInf(rate, 0)
 }
 
 // Reorder only the positions occupied by comparable accounts. Missing signals
@@ -131,7 +139,7 @@ func preferLowOpenAIRates(accounts []*Account, controls OpenAISchedulerSettings,
 // Signed adjustments are centered at zero: no signal is an exact no-op, not
 // an invented rate. Coverage attenuates sparse signals; log-median centering
 // and the bounded transform prevent one extreme value dominating the pool.
-func openAIUpstreamCostAdjustments(candidates []openAIAccountCandidateScore, now time.Time, oauthRate float64) map[int64]float64 {
+func openAIUpstreamCostAdjustments(candidates []openAIAccountCandidateScore, now time.Time, oauthRate *float64) map[int64]float64 {
 	rates := make(map[int64]float64, len(candidates))
 	logs := make([]float64, 0, len(candidates))
 	var first float64

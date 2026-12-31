@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -467,14 +468,18 @@ func (h *OpsHandler) UpdateAdvancedSettings(c *gin.Context) {
 		return
 	}
 
-	var req service.OpsAdvancedSettings
+	var req service.OpsAdvancedSettingsUpdateRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request body")
 		return
 	}
 
-	updated, err := h.opsService.UpdateOpsAdvancedSettings(c.Request.Context(), &req)
+	updated, err := h.opsService.UpdateOpsAdvancedSettingsWithRequest(c.Request.Context(), &req)
 	if err != nil {
+		if errors.Is(err, service.ErrOpsAdvancedSettingsLoadFailed) {
+			response.Error(c, http.StatusInternalServerError, err.Error())
+			return
+		}
 		response.Error(c, http.StatusBadRequest, err.Error())
 		return
 	}

@@ -120,15 +120,8 @@ func (c *umqRecordingCache) GetCurrentTimeMs(context.Context) (int64, error) {
 	return c.now().UnixMilli(), nil
 }
 
-func (c *umqRecordingCache) ForceReleaseLock(_ context.Context, accountID int64) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.held, accountID)
-	return nil
-}
-
-func (c *umqRecordingCache) ScanLockKeys(context.Context, int) ([]int64, error) {
-	return nil, nil
+func (c *umqRecordingCache) ReconcileExpiredLockCandidates(context.Context, int) (int, error) {
+	return 0, nil
 }
 
 func (c *umqRecordingCache) snapshotEvents() []umqLockEvent {

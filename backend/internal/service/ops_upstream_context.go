@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -57,6 +58,7 @@ const (
 	// 该生图尺寸档位/能力的账号，属于本地账号配置问题而非上游容量问题。
 	OpsClientBusinessLimitedReasonLocalModelConfiguration = "local_model_configuration"
 	ResponseCommittedKey                                  = "response_committed"
+	gatewayStreamHeartbeatBytesKey                        = "gateway_stream_heartbeat_bytes"
 
 	// OpsLocalErrorTypeKey / OpsLocalErrorCodeKey 记录网关以 Google 错误格式回写的错误类型与错误码：
 	// Google 错误体没有 type 字段，ops_error_logger 据此按与 Claude / OpenAI 格式错误相同的口径分类。
@@ -83,6 +85,31 @@ func IsResponseCommitted(c *gin.Context) bool {
 	}
 	b, _ := v.(bool)
 	return b
+}
+
+// RecordGatewayStreamHeartbeat tracks SSE admission heartbeat bytes written
+// before any semantic upstream output has been flushed to the client.
+func RecordGatewayStreamHeartbeat(c *gin.Context, written int) {
+	if c == nil || written <= 0 {
+		return
+	}
+	total, _ := c.Get(gatewayStreamHeartbeatBytesKey)
+	bytesWritten, _ := total.(int)
+	c.Set(gatewayStreamHeartbeatBytesKey, bytesWritten+written)
+}
+
+// GatewayStreamHasOnlyHeartbeats reports whether the response writer has only
+// flushed admission heartbeats and no semantic response or terminal frame yet.
+func GatewayStreamHasOnlyHeartbeats(c *gin.Context) bool {
+	if c == nil || c.Writer == nil || IsResponseCommitted(c) {
+		return false
+	}
+	value, ok := c.Get(gatewayStreamHeartbeatBytesKey)
+	if !ok {
+		return false
+	}
+	heartbeatBytes, _ := value.(int)
+	return heartbeatBytes > 0 && c.Writer.Size() == heartbeatBytes
 }
 
 func SetOpsLatencyMs(c *gin.Context, key string, value int64) {
@@ -274,7 +301,7 @@ func MarkOpsStreamErrorValue(c *gin.Context, streamErr OpsStreamError) {
 		}
 	}
 	if !streamErr.RequestScoped {
-		streamErr.SkipMonitoring = currentOpsFailureSkipMonitoring(c)
+		streamErr.SkipMonitoring = currentOpsFailureSkipMonitoring(c, streamErr)
 		snapshotOpsStreamErrorContext(c, &streamErr)
 		if status, ok := c.Get(OpsUpstreamStatusCodeKey); ok {
 			switch value := status.(type) {
@@ -356,19 +383,41 @@ func snapshotOpsStreamErrorContext(c *gin.Context, streamErr *OpsStreamError) {
 	}
 }
 
-func currentOpsFailureSkipMonitoring(c *gin.Context) bool {
+func currentOpsFailureSkipMonitoring(c *gin.Context, streamErr OpsStreamError) bool {
 	if c == nil {
 		return false
 	}
 	if skip, _ := c.Get(OpsSkipPassthroughKey); skip == true {
 		return true
 	}
+	// Only upstream in-band failures (CountTowardsSLA=true) may inherit
+	// SkipMonitoring from the corresponding upstream attempt; local admission /
+	// gateway stream errors must never be suppressed by an earlier skipped
+	// failover attempt.
+	if streamErr.RequestScoped || !streamErr.CountTowardsSLA {
+		return false
+	}
+	switch strings.TrimSpace(streamErr.Code) {
+	case "gateway_queue_full", "gateway_concurrency_limit":
+		return false
+	}
+	var currentAccountID int64
+	if value, ok := c.Get(OpsAccountIDKey); ok {
+		currentAccountID, _ = value.(int64)
+	}
 	if events, ok := c.Get(OpsUpstreamErrorsKey); ok {
 		if values, ok := events.([]*OpsUpstreamErrorEvent); ok {
 			for i := len(values) - 1; i >= 0; i-- {
-				if values[i] != nil {
-					return values[i].SkipMonitoring
+				if values[i] == nil {
+					continue
 				}
+				if values[i].Kind == "failover" {
+					return false
+				}
+				if currentAccountID > 0 && values[i].AccountID > 0 && currentAccountID != values[i].AccountID {
+					return false
+				}
+				return values[i].SkipMonitoring
 			}
 		}
 	}
@@ -496,11 +545,11 @@ func appendOpsUpstreamError(c *gin.Context, ev OpsUpstreamErrorEvent) {
 	ev.UpstreamRequestID = strings.TrimSpace(ev.UpstreamRequestID)
 	ev.UpstreamResponseBody = strings.TrimSpace(ev.UpstreamResponseBody)
 	ev.Kind = strings.TrimSpace(ev.Kind)
-	ev.UpstreamURL = strings.TrimSpace(ev.UpstreamURL)
+	ev.UpstreamURL = safeUpstreamURL(ev.UpstreamURL)
 	ev.Message = strings.TrimSpace(ev.Message)
 	ev.Detail = strings.TrimSpace(ev.Detail)
 	if ev.Message != "" {
-		ev.Message = sanitizeUpstreamErrorMessage(ev.Message)
+		ev.Message = SanitizeOpsErrorText(ev.Message)
 	}
 
 	var existing []*OpsUpstreamErrorEvent
@@ -540,7 +589,7 @@ func opsUpstreamProxyAttribution(account *Account) (*int64, string) {
 		return nil, opsProxyNameUnknown
 	}
 	proxyID := account.Proxy.ID
-	name := strings.TrimSpace(account.Proxy.Name)
+	name := SanitizeProxyNameForLog(account.Proxy.Name)
 	if name == "" {
 		name = opsProxyNameUnnamed
 	}
@@ -596,6 +645,7 @@ func normalizeOpsUpstreamProxyAttribution(ev *OpsUpstreamErrorEvent) {
 	}
 	ev.ProxyName = strings.TrimSpace(ev.ProxyName)
 	if ev.ProxyID != nil {
+		ev.ProxyName = SanitizeProxyNameForLog(ev.ProxyName)
 		if ev.ProxyName == "" {
 			ev.ProxyName = opsProxyNameUnnamed
 		}
@@ -608,11 +658,10 @@ func normalizeOpsUpstreamProxyAttribution(ev *OpsUpstreamErrorEvent) {
 	}
 }
 
-// checkSkipMonitoringForUpstreamEvent checks whether the upstream error event
-// matches a passthrough rule with skip_monitoring=true and, if so, sets the
-// OpsSkipPassthroughKey on the context.  This ensures intermediate retry /
-// failover errors (which never go through the final applyErrorPassthroughRule
-// path) can still suppress ops_error_logs recording.
+// checkSkipMonitoringForUpstreamEvent snapshots whether this attempt matches a
+// skip_monitoring passthrough rule. The final failure decides whether the
+// request error is hidden; an intermediate recovered attempt cannot suppress a
+// later client-visible failure.
 func checkSkipMonitoringForUpstreamEvent(c *gin.Context, ev *OpsUpstreamErrorEvent) {
 	if ev.UpstreamStatusCode == 0 {
 		return
@@ -695,6 +744,8 @@ func normalizeOpsUpstreamErrorsJSON(raw string) (string, error) {
 		case hasValidID:
 			if proxyName == "" {
 				out, err = sjson.Set(out, prefix+"proxy_name", opsProxyNameUnnamed)
+			} else if sanitized := SanitizeProxyNameForLog(proxyName); sanitized != proxyName {
+				out, err = sjson.Set(out, prefix+"proxy_name", sanitized)
 			}
 		case proxyName == opsProxyNameDirect:
 			if !proxyID.Exists() || proxyID.Type != gjson.Null {
@@ -712,18 +763,54 @@ func normalizeOpsUpstreamErrorsJSON(raw string) (string, error) {
 	return out, nil
 }
 
-// safeUpstreamURL returns scheme + host + path from a URL, stripping query/fragment
-// to avoid leaking sensitive query parameters (e.g. OAuth tokens).
+// SanitizeOpsErrorBodyForQueue sanitizes and bounds an error body JSON payload
+// before it enters the async Ops error log queue.
+func SanitizeOpsErrorBodyForQueue(raw string) (string, bool) {
+	return sanitizeErrorBodyForStorage(raw, OpsErrorLogQueueBodyMaxBytes)
+}
+
+// safeUpstreamURL parses and rebuilds a persisted upstream URL keeping only
+// scheme, host, and path while stripping userinfo, query parameters, and
+// fragments. Only http/https/ws/wss schemes and valid TCP ports [1, 65535] are
+// accepted; unparseable, unsupported, or malformed credential-bearing URLs are
+// rejected so secrets cannot leak into Ops logs.
 func safeUpstreamURL(rawURL string) string {
 	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
+	if rawURL == "" || strings.ContainsAny(rawURL, "\r\n\x00") {
 		return ""
 	}
-	if idx := strings.IndexByte(rawURL, '?'); idx >= 0 {
-		rawURL = rawURL[:idx]
+	u, err := url.Parse(rawURL)
+	if err != nil || u == nil {
+		return ""
 	}
-	if idx := strings.IndexByte(rawURL, '#'); idx >= 0 {
-		rawURL = rawURL[:idx]
+	if u.Opaque != "" || u.Scheme == "" || u.Host == "" || strings.TrimSpace(u.Hostname()) == "" {
+		return ""
 	}
-	return rawURL
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "http", "https", "ws", "wss":
+	default:
+		return ""
+	}
+	if strings.ContainsAny(u.Host, "@\\ \t") || strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+	if port := u.Port(); port != "" {
+		for i := 0; i < len(port); i++ {
+			if port[i] < '0' || port[i] > '9' {
+				return ""
+			}
+		}
+		portNum, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || portNum == 0 {
+			return ""
+		}
+	}
+	u.Scheme = scheme
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
 }

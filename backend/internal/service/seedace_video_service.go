@@ -286,7 +286,7 @@ func (s *SeedaceVideoService) recordCreateUsage(ctx context.Context, account *Ac
 	totalCost, actualCost := cost.TotalCost, cost.ActualCost
 
 	taskID := extractSeedaceTaskID(upstreamBody)
-	requestID := resolveUsageBillingRequestID(ctx, taskID)
+	requestID, legacyRequestID := resolveUsageBillingRequestIDPair(ctx, taskID)
 	durationMs := 0
 	billingType := BillingTypeBalance
 	if input.Subscription != nil && input.APIKey.Group != nil && input.APIKey.Group.IsSubscriptionType() {
@@ -349,8 +349,9 @@ func (s *SeedaceVideoService) recordCreateUsage(ctx context.Context, account *Ac
 		RequestPayloadHash:    HashUsageRequestPayload(input.Body),
 		IsSubscriptionBill:    billingType == BillingTypeSubscription,
 		AccountRateMultiplier: accountRateMultiplier,
-		APIKeyService:         s.apiKeyService,
-		Platform:              PlatformSeedace,
+		APIKeyService:          s.apiKeyService,
+		Platform:               PlatformSeedace,
+		BillingLegacyRequestID: legacyRequestID,
 	}, s.billingDeps(), s.usageBillingRepo)
 	if err != nil {
 		return err

@@ -820,6 +820,7 @@ export default {
     },
     "costDetails": "Ventilation des coûts",
     "resetNow": "Maintenant",
+    "resetPending": "Actualisation en attente",
     "tokenDetails": "Ventilation des jetons",
     "cacheTtlOverriddenHint": "Cache TTL Dépassement activé",
     "cacheTtlOverriddenLabel": "TTL Override",
@@ -1533,6 +1534,57 @@ export default {
           "showQuota": "Afficher l'utilisation des quotas aux clients",
           "showQuotaHint": "Afficher l'utilisation des quotas et les heures de réinitialisation dans l'état des canaux lorsque les données sont disponibles. L'accès est contrôlé par son propre interrupteur."
         }
+      },
+      "scheduling": {
+        "oauthSchedulingRateMultiplier": "Multiplicateur de référence de sélection OAuth",
+        "oauthSchedulingRateMultiplierHint": "Laisser vide pour utiliser le multiplicateur de facturation propre à chaque compte OAuth. La valeur explicite 0 est autorisée ; les valeurs négatives et NaN sont refusés. Utilisé uniquement comme référence de classement dans la planification standard et avancée, jamais comme taux de facturation réel.",
+        "oauthSchedulingRateMultiplierInvalid": "Le multiplicateur de référence OAuth doit être un nombre fini non négatif (0 autorisé), ou vide pour utiliser les taux des comptes."
+      },
+      "webSearchEmulation": {
+        "title": "Émulation Web Search",
+        "description": "Émule web_search via des moteurs de recherche tiers pour les comptes clé API Anthropic et OpenAI qui ne le prennent pas en charge nativement",
+        "enabled": "Activer l'émulation Web Search",
+        "enabledHint": "Interrupteur global. Lorsqu'il est désactivé, l'émulation Web Search est inactive pour tous les canaux et comptes.",
+        "providers": "Fournisseurs de recherche",
+        "addProvider": "Ajouter un fournisseur",
+        "providerType": "Type de fournisseur",
+        "apiKey": "Clé API",
+        "apiKeyPlaceholder": "Saisir la clé API",
+        "apiKeyConfigured": "Configurée",
+        "showApiKey": "Afficher",
+        "hideApiKey": "Masquer",
+        "copyApiKey": "Copier",
+        "copied": "Copié",
+        "quotaLimit": "Limite de quota",
+        "quotaLimitHint": "Laisser vide pour illimité ; doit être > 0 si défini",
+        "quotaLimitMustBePositive": "La limite de quota doit être supérieure à 0",
+        "subscribedAt": "Date d'abonnement",
+        "subscribedAtHint": "Le quota est réinitialisé chaque mois à partir de cette date ; laisser vide pour désactiver la réinitialisation automatique",
+        "quotaUsage": "Utilisation",
+        "resetUsage": "Réinitialiser",
+        "resetUsageConfirm": "Réinitialiser le compteur d'utilisation pour ce fournisseur ?",
+        "resetUsageSuccess": "Compteur d'utilisation réinitialisé",
+        "proxy": "Proxy",
+        "removeProvider": "Supprimer",
+        "noProviders": "Aucun fournisseur de recherche configuré",
+        "test": "Tester",
+        "testDefaultQuery": "Grands événements mondiaux cette année",
+        "testing": "Recherche en cours...",
+        "testResultTitle": "Résultats de recherche",
+        "testResultProvider": "Fournisseur",
+        "testNoResults": "Aucun résultat trouvé"
+      }
+    },
+    "ops": {
+      "settings": {
+        "openaiQuotaAutoPause": "Pause automatique de quota des comptes OpenAI",
+        "openaiQuotaAutoPauseHint": "Lorsqu'un compte OpenAI atteint son seuil d'utilisation 5h / 7j, le planificateur l'ignore automatiquement et le réactive au renouvellement de la fenêtre. Les seuils par compte priment sur ce défaut global.",
+        "openaiQuotaAutoPauseDefault5h": "Seuil d'utilisation 5h par défaut (%)",
+        "openaiQuotaAutoPauseDefault7d": "Seuil d'utilisation 7j par défaut (%)",
+        "openaiQuotaAutoPauseThresholdHint": "Valeur 0–100 ; laisser vide ou 0 pour désactiver le seuil global par défaut.",
+        "validation": {
+          "openaiQuotaAutoPauseRange": "Le seuil de pause automatique du quota OpenAI doit être compris entre 0 et 100"
+        }
       }
     },
     "backup": {
@@ -1695,6 +1747,20 @@ export default {
     },
     "accounts": {
       "vertexGeminiLabel": "Agent Platform (Vertex)",
+      "anthropic": {
+        "webSearchEmulation": "Émulation Web Search",
+        "webSearchEmulationDesc": "Choisissez comment ce compte clé API traite les requêtes Messages web_search éligibles. Lorsque l'émulation est activée, la passerelle utilise son fournisseur de recherche configuré. L'option Hériter utilise le paramètre du canal.",
+        "webSearchDefault": "Hériter du paramètre du canal",
+        "webSearchEnabled": "Activé",
+        "webSearchDisabled": "Désactivé"
+      },
+      "autoPause5hThreshold": "Seuil d'utilisation 5h (%)",
+      "autoPause7dThreshold": "Seuil d'utilisation 7j (%)",
+      "autoPauseThresholdHint": "Laisser vide ou saisir 0 pour utiliser le seuil global par défaut (configuré dans les paramètres Ops) ; saisir une valeur pour le remplacer. Atteindre le seuil ignore uniquement le compte lors de la planification sans modifier schedulable.",
+      "autoPause5hDisabled": "Désactiver la pause automatique 5h",
+      "autoPause7dDisabled": "Désactiver la pause automatique 7j",
+      "autoPauseDisabledHint": "Une fois activé, les seuils de pause automatique au niveau du compte et globaux sont ignorés pour cette fenêtre ; les règles de planification indépendantes telles que les crédits de réinitialisation automatiques restent actives.",
+      "autoPauseThresholdInvalid": "Les seuils d'utilisation de pause automatique doivent être compris entre 0% et 100%.",
       "gemini": {
         "explicitCache": {
           "upstreamLabel": "L'amont prend en charge la mise en cache explicite du contexte",
@@ -1909,6 +1975,9 @@ export default {
         "cacheReadMultiplier": "Multiplicateur de lecture de cache"
       },
       "form": {
+        "webSearchEmulation": "Émulation Web Search",
+        "webSearchEmulationHint": "⚠️ Lorsqu'elle est activée, les comptes clé API des groupes {platform} de ce canal intercepteront les requêtes web_search (hors OAuth/setup-token ; la désactivation au niveau du compte est prioritaire). À utiliser avec prudence.",
+        "webSearchEmulationGlobalDisabled": "Veuillez d'abord activer l'interrupteur global dans Paramètres → Passerelle → Émulation Web Search",
         "timePricing": "Multiplicateurs de plage horaire et de niveau de service",
         "timePricingHint": "Les intervalles sont semi-ouverts à droite ; sans correspondance, le facteur est 1."
       }

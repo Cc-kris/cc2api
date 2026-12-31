@@ -1017,6 +1017,9 @@ type GatewayConfig struct {
 	// OpenAIResponseHeaderTimeout: OpenAI/Codex 上游等待响应头的超时时间（秒），0表示无超时
 	// OpenAI/Codex 请求可能在上游排队较久；默认不使用通用响应头超时截断。
 	OpenAIResponseHeaderTimeout int `mapstructure:"openai_response_header_timeout"`
+	// OpenAICompactModel: /responses/compact 上游默认回退模型。
+	OpenAICompactModel                  string `mapstructure:"openai_compact_model"`
+	DisableOpenAITransportErrorCooldown bool   `mapstructure:"disable_openai_transport_error_cooldown"`
 	// GrokResponseHeaderTimeout bounds text requests before headers; zero uses the default.
 	GrokResponseHeaderTimeout int `mapstructure:"grok_response_header_timeout"`
 	// 请求体最大字节数，用于网关请求体大小限制
@@ -1242,7 +1245,11 @@ func (c *UserMessageQueueConfig) GetEffectiveMode() string {
 }
 
 // DefaultOpenAIWSClientFirstMessageTimeoutSeconds preserves the legacy ingress deadline.
-const DefaultOpenAIWSClientFirstMessageTimeoutSeconds = 30
+const (
+	DefaultOpenAIWSClientFirstMessageTimeoutSeconds   = 30
+	DefaultOpenAIWSIngressInterTurnIdleTimeoutSeconds = 300
+	DefaultOpenAIWSMaxIngressConnectionsPerAPIKey     = 64
+)
 
 // GatewayOpenAIWSConfig OpenAI Responses WebSocket 配置。
 // 注意：默认全局开启；如需回滚可使用 force_http 或关闭 enabled。
@@ -1275,6 +1282,10 @@ type GatewayOpenAIWSConfig struct {
 	PrewarmGenerateEnabled bool `mapstructure:"prewarm_generate_enabled"`
 	// ClientFirstMessageTimeoutSeconds: 客户端首个 response.create 等待秒数。
 	ClientFirstMessageTimeoutSeconds int `mapstructure:"client_first_message_timeout_seconds"`
+	// IngressInterTurnIdleTimeoutSeconds: 入站 WS 轮次间空闲超时秒数（0 表示不启用，默认 300）。
+	IngressInterTurnIdleTimeoutSeconds int `mapstructure:"ingress_inter_turn_idle_timeout_seconds"`
+	// MaxIngressConnectionsPerAPIKey: 单个 API Key 允许同时保持的入站 WS 连接上限（0 表示不限制，默认 64）。
+	MaxIngressConnectionsPerAPIKey int `mapstructure:"max_ingress_connections_per_api_key"`
 	// ClientReadLimitBytes: 入站客户端 WS 单帧读取上限。
 	ClientReadLimitBytes int64 `mapstructure:"client_read_limit_bytes"`
 	// HTTPBridgeEnabled: 首包过大时，保持客户端 WS，改用 HTTP Responses 上游。
@@ -2293,6 +2304,8 @@ func setDefaults() {
 	// Gateway
 	viper.SetDefault("gateway.response_header_timeout", 600) // 600秒(10分钟)等待上游响应头，LLM高负载时可能排队较久
 	viper.SetDefault("gateway.openai_response_header_timeout", 600)
+	viper.SetDefault("gateway.openai_compact_model", "gpt-5.4")
+	viper.SetDefault("gateway.disable_openai_transport_error_cooldown", false)
 	viper.SetDefault("gateway.grok_response_header_timeout", DefaultGrokResponseHeaderTimeout)
 	viper.SetDefault("gateway.log_upstream_error_body", true)
 	viper.SetDefault("gateway.log_upstream_error_body_max_bytes", 2048)
@@ -2321,6 +2334,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_ws.store_disabled_force_new_conn", true)
 	viper.SetDefault("gateway.openai_ws.prewarm_generate_enabled", false)
 	viper.SetDefault("gateway.openai_ws.client_first_message_timeout_seconds", DefaultOpenAIWSClientFirstMessageTimeoutSeconds)
+	viper.SetDefault("gateway.openai_ws.ingress_inter_turn_idle_timeout_seconds", DefaultOpenAIWSIngressInterTurnIdleTimeoutSeconds)
+	viper.SetDefault("gateway.openai_ws.max_ingress_connections_per_api_key", DefaultOpenAIWSMaxIngressConnectionsPerAPIKey)
 	viper.SetDefault("gateway.openai_ws.client_read_limit_bytes", int64(64*1024*1024))
 	viper.SetDefault("gateway.openai_ws.http_bridge_enabled", true)
 	viper.SetDefault("gateway.openai_ws.http_bridge_threshold_bytes", int64(15*1024*1024))
@@ -3270,6 +3285,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAIWS.ClientFirstMessageTimeoutSeconds <= 0 {
 		return fmt.Errorf("gateway.openai_ws.client_first_message_timeout_seconds must be positive")
+	}
+	if c.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds < 0 {
+		return fmt.Errorf("gateway.openai_ws.ingress_inter_turn_idle_timeout_seconds must be non-negative")
+	}
+	if c.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey < 0 {
+		return fmt.Errorf("gateway.openai_ws.max_ingress_connections_per_api_key must be non-negative")
 	}
 	if c.Gateway.OpenAIWS.ClientReadLimitBytes <= 0 {
 		return fmt.Errorf("gateway.openai_ws.client_read_limit_bytes must be positive")

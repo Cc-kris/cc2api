@@ -941,6 +941,28 @@ func omittedSettingKeys(sentFields map[string]json.RawMessage) service.OmittedSe
 	return omitted
 }
 
+// bindUpdateSettingsRequest binds the JSON payload while treating an explicit
+// blank string ("") for openai_oauth_scheduling_rate_multiplier as an explicit
+// clear (null). Non-empty strings like "invalid" still fail JSON unmarshaling.
+func bindUpdateSettingsRequest(c *gin.Context, supplied map[string]json.RawMessage, req *UpdateSettingsRequest) error {
+	if raw, sent := supplied[service.SettingKeyOpenAIOAuthSchedulingRateMultiplier]; sent {
+		var str string
+		if err := json.Unmarshal(raw, &str); err == nil && strings.TrimSpace(str) == "" {
+			sanitized := make(map[string]json.RawMessage, len(supplied))
+			for k, v := range supplied {
+				sanitized[k] = v
+			}
+			sanitized[service.SettingKeyOpenAIOAuthSchedulingRateMultiplier] = json.RawMessage("null")
+			payload, err := json.Marshal(sanitized)
+			if err != nil {
+				return err
+			}
+			return json.Unmarshal(payload, req)
+		}
+	}
+	return c.ShouldBindBodyWith(req, binding.JSON)
+}
+
 // UpdateSettings 更新系统设置
 // PUT /api/v1/admin/settings
 func (h *SettingHandler) UpdateSettings(c *gin.Context) {
@@ -950,7 +972,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		return
 	}
 	var req UpdateSettingsRequest
-	if err := c.ShouldBindBodyWith(&req, binding.JSON); err != nil {
+	if err := bindUpdateSettingsRequest(c, supplied, &req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
@@ -2373,7 +2395,14 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.AccountSchedulingThresholds
 		}(),
-		OpenAISchedulerSettings: req.OpenAISchedulerSettingsUpdate.Merge(previousSettings.OpenAISchedulerSettings),
+		OpenAISchedulerSettings: func() service.OpenAISchedulerSettings {
+			merged := req.OpenAISchedulerSettingsUpdate.Merge(previousSettings.OpenAISchedulerSettings)
+			// Omitted field preserves existing override; explicit null or empty string clears it.
+			if _, sent := supplied[service.SettingKeyOpenAIOAuthSchedulingRateMultiplier]; sent {
+				merged.OAuthSchedulingRateMultiplier = req.OAuthSchedulingRateMultiplier
+			}
+			return merged
+		}(),
 		OpenAIAdvancedSchedulerEnabled: func() bool {
 			if req.OpenAIAdvancedSchedulerEnabled != nil {
 				return *req.OpenAIAdvancedSchedulerEnabled
@@ -3537,7 +3566,7 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.LowUpstreamRatePriorityEnabled != after.LowUpstreamRatePriorityEnabled {
 		changed = append(changed, "openai_low_upstream_rate_priority_enabled")
 	}
-	if before.OAuthSchedulingRateMultiplier != after.OAuthSchedulingRateMultiplier {
+	if !equalNullableFloat(before.OAuthSchedulingRateMultiplier, after.OAuthSchedulingRateMultiplier) {
 		changed = append(changed, "openai_oauth_scheduling_rate_multiplier")
 	}
 	if before.UpstreamCost != after.UpstreamCost {

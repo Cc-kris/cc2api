@@ -89,13 +89,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
 	selectionModel := resolveChannelMappedAccountSelectionModel(reqModel, channelMapping, true)
 
-	// Claude Code only restriction:
-	// /v1/responses is never a Claude Code endpoint.
-	// When claude_code_only is enabled, this endpoint is rejected.
-	// The existing service-layer checkClaudeCodeRestriction handles degradation
-	// to fallback groups when the Forward path calls SelectAccountForModelWithExclusions.
-	// Here we just reject at handler level since /v1/responses clients can't be Claude Code.
-	if apiKey.Group != nil && apiKey.Group.ClaudeCodeOnly {
+	// Claude Code only restriction: /v1/responses is never a Claude Code
+	// endpoint. With a fallback group the request continues and account selection
+	// (checkClaudeCodeRestriction) schedules it in the fallback group; without one
+	// it is rejected here.
+	if apiKey.Group != nil && apiKey.Group.ClaudeCodeOnly && apiKey.Group.FallbackGroupID == nil {
 		h.responsesErrorResponse(c, http.StatusForbidden, "permission_error",
 			"This group is restricted to Claude Code clients (/v1/messages only)")
 		return
@@ -121,34 +119,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	routingStart := time.Now()
 
-	// 1. Acquire user concurrency slot
-	maxWait := service.CalculateMaxWait(subject.Concurrency)
-	canWait, err := h.concurrencyHelper.IncrementWaitCount(c.Request.Context(), subject.UserID, maxWait)
-	waitCounted := false
-	if err != nil {
-		reqLog.Warn("gateway.responses.user_wait_counter_increment_failed", zap.Error(err))
-	} else if !canWait {
-		h.responsesErrorResponse(c, http.StatusTooManyRequests, "rate_limit_error", "Too many pending requests, please retry later")
-		return
-	}
-	if err == nil && canWait {
-		waitCounted = true
-	}
-	defer func() {
-		if waitCounted {
-			h.concurrencyHelper.DecrementWaitCount(c.Request.Context(), subject.UserID)
-		}
-	}()
-
 	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted)
 	if err != nil {
 		reqLog.Warn("gateway.responses.user_slot_acquire_failed", zap.Error(err))
 		h.handleConcurrencyError(c, err, "user", streamStarted)
 		return
-	}
-	if waitCounted {
-		h.concurrencyHelper.DecrementWaitCount(c.Request.Context(), subject.UserID)
-		waitCounted = false
 	}
 	userReleaseFunc = wrapReleaseOnDone(c.Request.Context(), userReleaseFunc)
 	if userReleaseFunc != nil {
@@ -231,9 +206,22 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			}
 		})
 	}
+	sessionTracker := newSessionLeaseTracker(h.gatewayService, sessionHash)
+	defer sessionTracker.releaseUnserved(context.Background())
+
 	var lastObservedAccount *service.Account
 	var lastObservedEndpoint string
 	continuingResponse := false
+	observedSettled := false
+	settleObservedAttempt := func() {
+		// A successful continuation settles through the success path only.
+		if observedSettled || !streamStarted || fs.LastObservedResult == nil || lastObservedAccount == nil {
+			return
+		}
+		observedSettled = true
+		sessionTracker.markServed(context.Background(), lastObservedAccount)
+		submitUsageFor(lastObservedAccount, fs.LastObservedResult, lastObservedEndpoint, fs.LastObservedForceCacheBilling)
+	}
 	finishExhausted := func(lastErr *service.UpstreamFailoverError) {
 		if !service.IsResponseCommitted(c) {
 			if continuingResponse {
@@ -243,19 +231,26 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				h.handleResponsesFailoverExhausted(c, lastErr, streamStarted)
 			}
 		}
-		// A successful continuation settles through the success path only.
-		if streamStarted && fs.LastObservedResult != nil && lastObservedAccount != nil {
-			submitUsageFor(lastObservedAccount, fs.LastObservedResult, lastObservedEndpoint, fs.LastObservedForceCacheBilling)
-		}
+		settleObservedAttempt()
 	}
 
 	for {
+		if clientDisconnectedBeforeCommit(c) {
+			settleObservedAttempt()
+			return
+		}
 		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, sessionHash, selectionModel, fs.FailedAccountIDs, "", int64(0))
 		if err != nil {
+			if clientDisconnectedBeforeCommit(c) {
+				reqLog.Info("gateway.responses.account_select_aborted_client_disconnected", zap.Error(err))
+				settleObservedAttempt()
+				return
+			}
 			if len(fs.FailedAccountIDs) == 0 {
 				markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				diagnosis := classifySelectionFailureError(err, classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, selectionModel, reqModel, platformForModelDiagnosis(apiKey, service.PlatformAnthropic)))
 				h.responsesErrorResponse(c, diagnosis.Status, diagnosis.ErrType, diagnosis.Message)
+				settleObservedAttempt()
 				return
 			}
 			action := fs.HandleSelectionExhausted(c.Request.Context())
@@ -263,17 +258,21 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			case FailoverContinue:
 				continue
 			case FailoverCanceled:
+				markGatewayClientCanceledStatus(c)
+				settleObservedAttempt()
 				return
 			default:
 				if fs.LastFailoverErr != nil {
 					finishExhausted(fs.LastFailoverErr)
 				} else {
 					h.responsesErrorResponse(c, http.StatusBadGateway, "server_error", "All available accounts exhausted")
+					settleObservedAttempt()
 				}
 				return
 			}
 		}
 		account := selection.Account
+		sessionTracker.track(selection)
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		// 4. Acquire account concurrency slot
@@ -282,6 +281,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			if selection.WaitPlan == nil {
 				markOpsRoutingCapacityLimited(c)
 				h.responsesErrorResponse(c, http.StatusServiceUnavailable, "api_error", "No available accounts")
+				settleObservedAttempt()
 				return
 			}
 			accountReleaseFunc, err = h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(
@@ -295,6 +295,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			if err != nil {
 				reqLog.Warn("gateway.responses.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				h.handleConcurrencyError(c, err, "account", streamStarted)
+				settleObservedAttempt()
 				return
 			}
 		}
@@ -320,6 +321,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				if accountReleaseFunc != nil {
 					accountReleaseFunc()
 				}
+				settleObservedAttempt()
 				return
 			}
 			setActualUpstreamEndpoint(c, EndpointAntigravityGenerateContent)
@@ -354,20 +356,29 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				appendBillableUsageAttemptFromFailover(c, account, reqModel, failoverErr)
 				wroteDuringForward := c.Writer.Size() != writerSizeBeforeForward
 				if wroteDuringForward && !failoverErr.SafeToFailoverAfterWrite {
+					streamStarted = true
 					h.handleResponsesFailoverExhausted(c, failoverErr, true)
+					settleObservedAttempt()
 					return
 				}
 				if wroteDuringForward || streamCont.Active() {
 					streamStarted = true
 				}
+				prevObservedID := fs.LastObservedAccountID
 				action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, failoverErr, account)
-				if failoverErr.ObservedUsage != nil && fs.LastObservedAccountID == account.ID {
+				if failoverErr.ObservedUsage != nil && fs.LastObservedResult != nil && fs.LastObservedAccountID == account.ID {
 					lastObservedAccount = account
 					lastObservedEndpoint = GetUpstreamEndpoint(c, account.Platform)
 					stampForwardUsageAudit(c, fs.LastObservedResult)
+					if prevObservedID != 0 && prevObservedID != account.ID {
+						sessionTracker.release(c.Request.Context(), prevObservedID)
+					}
 				}
 				switch action {
 				case FailoverContinue:
+					if fs.LastObservedResult == nil || fs.LastObservedAccountID != account.ID {
+						sessionTracker.release(c.Request.Context(), account.ID)
+					}
 					if failoverErr.Reason == service.GatewayFailureReasonStreamInterrupted && failoverErr.SafeToFailoverAfterWrite && streamCont.Active() {
 						continuingResponse = true
 					}
@@ -376,20 +387,39 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 					finishExhausted(fs.LastFailoverErr)
 					return
 				case FailoverCanceled:
+					markGatewayClientCanceledStatus(c)
+					settleObservedAttempt()
 					return
 				}
 			}
-			if !service.IsResponseCommitted(c) {
-				h.ensureForwardErrorResponse(c, streamStarted)
+			if isGatewayClientCanceled(c, err) {
+				markGatewayClientCanceledStatus(c)
+				if result != nil {
+					sessionTracker.markServed(context.Background(), account)
+					stampForwardUsageAudit(c, result)
+					submitUsageFor(account, result, GetUpstreamEndpoint(c, account.Platform), false)
+				} else {
+					settleObservedAttempt()
+				}
+				return
+			}
+			upstreamErrorAlreadyCommunicated := gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+			wroteFallback := false
+			if !upstreamErrorAlreadyCommunicated && !service.IsResponseCommitted(c) {
+				wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
 			}
 			reqLog.Error("gateway.responses.forward_failed",
 				zap.Int64("account_id", account.ID),
+				zap.Bool("fallback_error_response_written", wroteFallback),
+				zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
 				zap.Error(err),
 			)
+			settleObservedAttempt()
 			return
 		}
 
 		// 6. Record usage
+		sessionTracker.markServed(c.Request.Context(), account)
 		stampForwardUsageAudit(c, result)
 		submitUsageFor(account, result, GetUpstreamEndpoint(c, account.Platform), false)
 		return
@@ -397,7 +427,25 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 }
 
 // responsesErrorResponse writes an error in OpenAI Responses API format.
+// When SSE admission heartbeats were already flushed without a semantic response,
+// it emits a single protocol-valid response.failed SSE frame instead of bare JSON.
 func (h *GatewayHandler) responsesErrorResponse(c *gin.Context, status int, code, message string) {
+	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
+		return
+	}
+	if streamCont := service.StreamContinuationFromContext(c); streamCont != nil && streamCont.Active() {
+		streamCont.WriteResponsesExhaustedFailure(c, message)
+		return
+	}
+	if gatewayStreamHasOnlyHeartbeats(c) {
+		service.MarkOpsStreamError(c, code, message, status)
+		writeResponsesFailedSSE(c, code, "", message)
+		return
+	}
+	if c.Writer.Written() {
+		return
+	}
+	service.MarkResponseCommitted(c)
 	c.JSON(status, gin.H{
 		"error": gin.H{
 			"code":    code,
@@ -408,6 +456,13 @@ func (h *GatewayHandler) responsesErrorResponse(c *gin.Context, status int, code
 
 // handleResponsesFailoverExhausted writes a failover-exhausted error in Responses format.
 func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
+	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
+		return
+	}
+	statusCode := http.StatusBadGateway
+	if lastErr != nil && lastErr.StatusCode > 0 {
+		statusCode = lastErr.StatusCode
+	}
 	if streamStarted {
 		// Only continuation failovers leave an open stream for this handler to end.
 		if lastErr != nil && lastErr.SafeToFailoverAfterWrite {
@@ -415,12 +470,32 @@ func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastEr
 			case service.GatewayFailureReasonStreamInterrupted, service.GatewayFailureReasonStreamContinuationUnsupported:
 				service.StreamContinuationFromContext(c).WriteResponsesExhaustedFailure(c, "All available accounts exhausted")
 			}
+			return
+		}
+		// A slot-wait heartbeat commits HTTP 200 before any upstream response.
+		// Emit a single protocol-valid response.failed frame when only heartbeats exist.
+		if gatewayStreamHasOnlyHeartbeats(c) {
+			if lastErr != nil && lastErr.Reason == service.AntigravityCredentialRejectedReason && lastErr.ClientMessage != "" {
+				clientStatus := lastErr.ClientStatusCode
+				if clientStatus == 0 {
+					clientStatus = http.StatusBadGateway
+				}
+				service.SetOpsUpstreamError(c, clientStatus, lastErr.ClientMessage, "")
+				service.MarkOpsStreamError(c, "authentication_error", lastErr.ClientMessage, clientStatus)
+				writeResponsesFailedSSE(c, "authentication_error", "", lastErr.ClientMessage)
+				return
+			}
+			if lastErr != nil && service.IsOpenAISilentRefusalErrorBody(lastErr.ResponseBody) {
+				service.SetOpsUpstreamError(c, statusCode, service.OpenAISilentRefusalClientMessage(), "")
+				service.MarkOpsStreamError(c, "upstream_error", service.OpenAISilentRefusalClientMessage(), http.StatusBadGateway)
+				writeResponsesFailedSSE(c, "upstream_error", "", service.OpenAISilentRefusalClientMessage())
+				return
+			}
+			mappedStatus, errType, errMsg := h.mapUpstreamError(statusCode)
+			service.MarkOpsStreamError(c, errType, errMsg, mappedStatus)
+			writeResponsesFailedSSE(c, errType, "", errMsg)
 		}
 		return
-	}
-	statusCode := http.StatusBadGateway
-	if lastErr != nil && lastErr.StatusCode > 0 {
-		statusCode = lastErr.StatusCode
 	}
 	if lastErr != nil && lastErr.Reason == service.AntigravityCredentialRejectedReason && lastErr.ClientMessage != "" {
 		clientStatus := lastErr.ClientStatusCode

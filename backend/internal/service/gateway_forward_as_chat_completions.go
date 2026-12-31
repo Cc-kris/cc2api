@@ -126,14 +126,18 @@ func (s *GatewayService) ForwardAsChatCompletions(
 
 	// 10–11. Rebuild each attempt with its own upstream context and the native
 	// Messages same-account retry budget; pool retries remain handler-owned.
+	var lastUpstreamURL string
+	var buildRequestFailed bool
 	upstreamStart := time.Now()
 	resp, err := s.doAnthropicCompatUpstream(ctx, c, account, func() (*http.Response, error) {
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
 		upstreamReq, buildErr := s.buildUpstreamRequest(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
 		releaseUpstreamCtx()
 		if buildErr != nil {
+			buildRequestFailed = true
 			return nil, fmt.Errorf("build upstream request: %w", buildErr)
 		}
+		lastUpstreamURL = safeUpstreamURL(upstreamReq.URL.String())
 		return s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	})
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
@@ -141,27 +145,12 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
-		if errors.Is(err, context.Canceled) || ctx.Err() != nil || c.Request.Context().Err() != nil {
+		if buildRequestFailed {
 			return nil, err
 		}
-		safeErr := sanitizeUpstreamErrorMessage(err.Error())
-		setOpsUpstreamError(c, 0, safeErr, "")
-		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-			ProxyID:            opsUpstreamProxyID(account),
-			ProxyName:          opsUpstreamProxyName(account),
-			Platform:           account.Platform,
-			AccountID:          account.ID,
-			AccountName:        account.Name,
-			UpstreamStatusCode: 0,
-			Kind:               "request_error",
-			Message:            safeErr,
+		return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
+			UpstreamURL: lastUpstreamURL,
 		})
-		s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
-		if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
-			return nil, foErr
-		}
-		writeGatewayCCError(c, http.StatusBadGateway, "server_error", "Upstream request failed")
-		return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -631,8 +620,30 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 }
 
 // writeGatewayCCError writes an error in OpenAI Chat Completions format for
-// the Anthropic-upstream CC forwarding path.
+// the Anthropic-upstream CC forwarding path. When SSE admission heartbeats were
+// already flushed, it emits a single SSE error frame instead of bare JSON.
 func writeGatewayCCError(c *gin.Context, statusCode int, errType, message string) {
+	if c == nil || c.Writer == nil || IsResponseCommitted(c) {
+		return
+	}
+	if GatewayStreamHasOnlyHeartbeats(c) || (c.Writer.Written() && isSSEContentTypeHeader(c.Writer.Header().Get("Content-Type"))) {
+		MarkOpsStreamError(c, errType, message, statusCode)
+		payload, err := json.Marshal(map[string]any{
+			"error": map[string]string{
+				"type":    errType,
+				"message": message,
+			},
+		})
+		if err == nil {
+			_, _ = c.Writer.Write([]byte("event: error\ndata: "))
+			_, _ = c.Writer.Write(payload)
+			_, _ = c.Writer.Write([]byte("\n\n"))
+			c.Writer.Flush()
+		}
+		MarkResponseCommitted(c)
+		return
+	}
+	MarkResponseCommitted(c)
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
 			"type":    errType,

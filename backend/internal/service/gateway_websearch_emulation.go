@@ -98,9 +98,25 @@ func (s *GatewayService) shouldEmulateWebSearch(ctx context.Context, account *Ac
 	}
 }
 
+func (s *OpenAIGatewayService) messagesWebSearchSearcher() webSearchSearcher {
+	if s != nil && s.webSearchSearcher != nil {
+		return s.webSearchSearcher
+	}
+	return configuredWebSearchSearcher()
+}
+
 // isOnlyWebSearchToolInBody checks if the body contains exactly one web_search tool.
-func shouldEmulateWebSearchFor(ctx context.Context, setting *SettingService, channels *ChannelService, account *Account, groupID *int64, body []byte) bool {
-	if getWebSearchManager() == nil || account == nil || setting == nil || !isOnlyWebSearchToolInBody(body) || !setting.IsWebSearchEmulationEnabled(ctx) {
+func shouldEmulateWebSearchFor(ctx context.Context, setting *SettingService, channels *ChannelService, account *Account, groupID *int64, body []byte, searcher ...webSearchSearcher) bool {
+	activeSearcher := configuredWebSearchSearcher()
+	if len(searcher) > 0 && searcher[0] != nil {
+		activeSearcher = searcher[0]
+	}
+	if activeSearcher == nil || account == nil || setting == nil || !isOnlyWebSearchToolInBody(body) || !setting.IsWebSearchEmulationEnabled(ctx) {
+		return false
+	}
+	// OpenAI OAuth/setup-token accounts retain native search regardless of
+	// channel configuration. Only API key accounts opt into emulation.
+	if account.Platform == PlatformOpenAI && account.Type != AccountTypeAPIKey {
 		return false
 	}
 	switch account.GetWebSearchEmulationMode() {
@@ -116,12 +132,16 @@ func shouldEmulateWebSearchFor(ctx context.Context, setting *SettingService, cha
 	return err == nil && ch != nil && ch.IsWebSearchEmulationEnabled(account.Platform)
 }
 
-func writeEmulatedWebSearch(ctx context.Context, c *gin.Context, account *Account, body []byte, model string, stream bool) (*ForwardResult, error) {
+func writeEmulatedWebSearch(ctx context.Context, c *gin.Context, account *Account, body []byte, model string, stream bool, searcher ...webSearchSearcher) (*ForwardResult, error) {
 	query := extractSearchQueryFromBody(body)
 	if query == "" {
 		return nil, errors.New("web search emulation: no query found in messages")
 	}
-	resp, provider, err := doWebSearch(ctx, configuredWebSearchSearcher(), account, query)
+	activeSearcher := configuredWebSearchSearcher()
+	if len(searcher) > 0 && searcher[0] != nil {
+		activeSearcher = searcher[0]
+	}
+	resp, provider, err := doWebSearch(ctx, activeSearcher, account, query)
 	if err != nil {
 		return nil, err
 	}
@@ -271,6 +291,7 @@ func writeWebSearchStreamResponse(
 
 	setSSEHeaders(c)
 	w := c.Writer
+	clientDisconnected := false
 	for _, fn := range []func() error{
 		func() error { return writeSSEMessageStart(w, msgID, model) },
 		func() error { return writeSSEServerToolUse(w, toolUseID, query, 0) },
@@ -279,13 +300,21 @@ func writeWebSearchStreamResponse(
 		func() error { return writeSSEMessageEnd(w, len(textSummary)/tokenEstimateDivisor) },
 	} {
 		if err := fn(); err != nil {
+			clientDisconnected = true
 			slog.Warn("web search emulation: SSE write failed, stopping", "error", err)
 			break
 		}
 	}
 	w.Flush()
 
-	return &ForwardResult{Model: model, Duration: time.Since(startTime), Usage: ClaudeUsage{}}, nil
+	reqCanceled := c != nil && c.Request != nil && c.Request.Context().Err() != nil
+	return &ForwardResult{
+		Model:            model,
+		Stream:           true,
+		Duration:         time.Since(startTime),
+		Usage:            ClaudeUsage{},
+		ClientDisconnect: clientDisconnected || reqCanceled,
+	}, nil
 }
 
 func setSSEHeaders(c *gin.Context) {
@@ -410,7 +439,13 @@ func writeWebSearchNonStreamResponse(
 	}
 	c.Data(http.StatusOK, "application/json", body)
 
-	return &ForwardResult{Model: model, Duration: time.Since(startTime), Usage: ClaudeUsage{}}, nil
+	reqCanceled := c != nil && c.Request != nil && c.Request.Context().Err() != nil
+	return &ForwardResult{
+		Model:            model,
+		Duration:         time.Since(startTime),
+		Usage:            ClaudeUsage{},
+		ClientDisconnect: reqCanceled,
+	}, nil
 }
 
 // --- Helpers ---

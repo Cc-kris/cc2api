@@ -211,6 +211,18 @@ func openAIStreamEventIsTerminal(data string) bool {
 	return openAIStreamEventTypeIsTerminal(gjson.Get(trimmed, "type").String())
 }
 
+// openAIStreamEventIsTerminalWithType 复用已提取的 type，避免 SSE 热路径重复扫描 JSON。
+func openAIStreamEventIsTerminalWithType(data, eventType string) bool {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" {
+		return false
+	}
+	if trimmed == "[DONE]" {
+		return true
+	}
+	return openAIStreamEventTypeIsTerminal(eventType)
+}
+
 func openAIStreamEventTypeIsTerminal(eventType string) bool {
 	switch eventType {
 	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
@@ -599,11 +611,12 @@ type AccountWaitPlan struct {
 }
 
 type AccountSelectionResult struct {
-	stickySessionHit bool
-	Account          *Account
-	Acquired         bool
-	ReleaseFunc      func()
-	WaitPlan         *AccountWaitPlan // nil means no wait allowed
+	stickySessionHit     bool
+	Account              *Account
+	Acquired             bool
+	ReleaseFunc          func()
+	WaitPlan             *AccountWaitPlan // nil means no wait allowed
+	SessionLeaseAcquired bool             // true iff this selection acquired a tentative session-limit lease
 }
 
 // ClaudeUsage 表示Claude API返回的usage信息
@@ -695,8 +708,9 @@ const (
 type GatewayFailureReason string
 
 const (
-	GatewayFailureReasonPoolStatus GatewayFailureReason = "pool_status"
-	GatewayFailureReasonPreOutput  GatewayFailureReason = "pre_output_failure"
+	GatewayFailureReasonPoolStatus      GatewayFailureReason = "pool_status"
+	GatewayFailureReasonNonJSONResponse GatewayFailureReason = "non_json_response"
+	GatewayFailureReasonPreOutput       GatewayFailureReason = "pre_output_failure"
 	// AnthropicMessagesForeignOAuthReason is a local protocol mismatch, not an upstream credential failure.
 	AnthropicMessagesForeignOAuthReason GatewayFailureReason = "anthropic_messages_foreign_oauth"
 )
@@ -776,7 +790,7 @@ func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
 // TempUnscheduleRetryableError 对 RetryableOnSameAccount 类型的 failover 错误触发临时封禁。
 // 由 handler 层在同账号重试全部用尽、切换账号时调用。
 func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accountID int64, failoverErr *UpstreamFailoverError) {
-	if failoverErr == nil || !failoverErr.RetryableOnSameAccount || failoverErr.RequestScopedTransient || failoverErr.Reason == GatewayFailureReasonPoolStatus || failoverErr.Reason == GatewayFailureReasonPreOutput || failoverErr.Reason == AnthropicMessagesForeignOAuthReason {
+	if failoverErr == nil || !failoverErr.RetryableOnSameAccount || failoverErr.RequestScopedTransient || failoverErr.Reason == GatewayFailureReasonPoolStatus || failoverErr.Reason == GatewayFailureReasonNonJSONResponse || failoverErr.Reason == GatewayFailureReasonPreOutput || failoverErr.Reason == AnthropicMessagesForeignOAuthReason {
 		return
 	}
 	// 根据状态码选择封禁策略
@@ -1769,16 +1783,18 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			result, err := s.tryAcquireAccountSlot(ctx, account.ID, account.Concurrency)
 			if err == nil && result.Acquired {
 				// 获取槽位后检查会话限制（使用 sessionHash 作为会话标识符）
-				if !s.checkAndRegisterSession(ctx, account, sessionHash) {
+				allowed, sessionLeased := s.checkAndRegisterSession(ctx, account, sessionHash)
+				if !allowed {
 					result.ReleaseFunc()                   // 释放槽位
 					localExcluded[account.ID] = struct{}{} // 排除此账号
 					continue                               // 重新选择
 				}
-				return s.newSelectionResult(ctx, account, true, result.ReleaseFunc, nil)
+				return s.newSelectionResultWithSession(ctx, account, true, result.ReleaseFunc, nil, sessionHash, sessionLeased)
 			}
 
 			// 对于等待计划的情况，也需要先检查会话限制
-			if !s.checkAndRegisterSession(ctx, account, sessionHash) {
+			allowed, sessionLeased := s.checkAndRegisterSession(ctx, account, sessionHash)
+			if !allowed {
 				localExcluded[account.ID] = struct{}{}
 				continue
 			}
@@ -1786,20 +1802,20 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			if stickyAccountID > 0 && stickyAccountID == account.ID && s.concurrencyService != nil {
 				waitingCount, _ := s.concurrencyService.GetAccountWaitingCount(ctx, account.ID)
 				if waitingCount < cfg.StickySessionMaxWaiting {
-					return s.newSelectionResult(ctx, account, false, nil, &AccountWaitPlan{
+					return s.newSelectionResultWithSession(ctx, account, false, nil, &AccountWaitPlan{
 						AccountID:      account.ID,
 						MaxConcurrency: account.Concurrency,
 						Timeout:        cfg.StickySessionWaitTimeout,
 						MaxWaiting:     cfg.StickySessionMaxWaiting,
-					})
+					}, sessionHash, sessionLeased)
 				}
 			}
-			return s.newSelectionResult(ctx, account, false, nil, &AccountWaitPlan{
+			return s.newSelectionResultWithSession(ctx, account, false, nil, &AccountWaitPlan{
 				AccountID:      account.ID,
 				MaxConcurrency: account.Concurrency,
 				Timeout:        cfg.FallbackWaitTimeout,
 				MaxWaiting:     cfg.FallbackMaxWaiting,
-			})
+			}, sessionHash, sessionLeased)
 		}
 	}
 
@@ -1835,6 +1851,13 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		return excluded
 	}
 
+	// upstream 计费基准的渠道模型限制以账号映射后的上游模型为准，只能逐账号判定；
+	// 负载感知各层的候选过滤与粘性 gate 共用这一判定。
+	needsUpstreamCheck := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
+	isChannelRestricted := func(account *Account) bool {
+		return needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, account, requestedModel)
+	}
+
 	// 获取模型路由配置（仅 anthropic 平台）
 	var routingAccountIDs []int64
 	if group != nil && requestedModel != "" && group.Platform == PlatformAnthropic {
@@ -1861,7 +1884,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	if len(routingAccountIDs) > 0 && s.concurrencyService != nil {
 		// 1. 过滤出路由列表中可调度的账号
 		var routingCandidates []*Account
-		var filteredExcluded, filteredMissing, filteredUnsched, filteredPlatform, filteredModelScope, filteredModelMapping, filteredWindowCost int
+		var filteredExcluded, filteredMissing, filteredUnsched, filteredPlatform, filteredModelScope, filteredModelMapping, filteredChannelRestricted, filteredWindowCost int
 		var modelScopeSkippedIDs []int64 // 记录因模型限流被跳过的账号 ID
 		for _, routingAccountID := range routingAccountIDs {
 			if isExcluded(routingAccountID) {
@@ -1883,6 +1906,10 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			}
 			if requestedModel != "" && !s.isModelSupportedByAccountWithContext(ctx, account, requestedModel) {
 				filteredModelMapping++
+				continue
+			}
+			if isChannelRestricted(account) {
+				filteredChannelRestricted++
 				continue
 			}
 			if !s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) {
@@ -1907,9 +1934,9 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		}
 
 		if s.debugModelRoutingEnabled() {
-			logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed candidates: group_id=%v model=%s routed=%d candidates=%d filtered(excluded=%d missing=%d unsched=%d platform=%d model_scope=%d model_mapping=%d window_cost=%d)",
+			logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed candidates: group_id=%v model=%s routed=%d candidates=%d filtered(excluded=%d missing=%d unsched=%d platform=%d model_scope=%d model_mapping=%d channel_restricted=%d window_cost=%d)",
 				derefGroupID(groupID), requestedModel, len(routingAccountIDs), len(routingCandidates),
-				filteredExcluded, filteredMissing, filteredUnsched, filteredPlatform, filteredModelScope, filteredModelMapping, filteredWindowCost)
+				filteredExcluded, filteredMissing, filteredUnsched, filteredPlatform, filteredModelScope, filteredModelMapping, filteredChannelRestricted, filteredWindowCost)
 			if len(modelScopeSkippedIDs) > 0 {
 				logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] model_rate_limited accounts skipped: group_id=%v model=%s account_ids=%v",
 					derefGroupID(groupID), requestedModel, modelScopeSkippedIDs)
@@ -1934,6 +1961,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 						gatePass := s.isAccountSchedulableForSelection(stickyAccount) &&
 							s.isAccountAllowedForPlatform(stickyAccount, platform, useMixed) &&
 							(requestedModel == "" || s.isModelSupportedByAccountWithContext(ctx, stickyAccount, requestedModel)) &&
+							!isChannelRestricted(stickyAccount) &&
 							s.isAccountSchedulableForModelSelection(ctx, stickyAccount, requestedModel) &&
 							s.isAccountSchedulableForQuota(stickyAccount) &&
 							s.isAccountSchedulableForWindowCost(ctx, stickyAccount, true)
@@ -1944,7 +1972,8 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 							result, err := s.tryAcquireAccountSlot(ctx, stickyAccountID, stickyAccount.Concurrency)
 							if err == nil && result.Acquired {
 								// 会话数量限制检查
-								if !s.checkAndRegisterSession(ctx, stickyAccount, sessionHash) {
+								allowed, sessionLeased := s.checkAndRegisterSession(ctx, stickyAccount, sessionHash)
+								if !allowed {
 									result.ReleaseFunc() // 释放槽位
 									stickyCacheMissReason = "session_limit"
 									// 继续到负载感知选择
@@ -1957,7 +1986,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 									if s.debugModelRoutingEnabled() {
 										logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed sticky hit: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), stickyAccountID)
 									}
-									return s.newSelectionResult(ctx, stickyAccount, true, result.ReleaseFunc, nil)
+									return s.newSelectionResultWithSession(ctx, stickyAccount, true, result.ReleaseFunc, nil, sessionHash, sessionLeased)
 								}
 							}
 
@@ -1965,19 +1994,17 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 								waitingCount, _ := s.concurrencyService.GetAccountWaitingCount(ctx, stickyAccountID)
 								if waitingCount < cfg.StickySessionMaxWaiting {
 									// 会话数量限制检查（等待计划也需要占用会话配额）
-									if !s.checkAndRegisterSession(ctx, stickyAccount, sessionHash) {
+									allowed, sessionLeased := s.checkAndRegisterSession(ctx, stickyAccount, sessionHash)
+									if !allowed {
 										stickyCacheMissReason = "session_limit"
 										// 会话限制已满，继续到负载感知选择
 									} else {
-										return &AccountSelectionResult{
-											Account: stickyAccount,
-											WaitPlan: &AccountWaitPlan{
-												AccountID:      stickyAccountID,
-												MaxConcurrency: stickyAccount.Concurrency,
-												Timeout:        cfg.StickySessionWaitTimeout,
-												MaxWaiting:     cfg.StickySessionMaxWaiting,
-											},
-										}, nil
+										return s.newSelectionResultWithSession(ctx, stickyAccount, false, nil, &AccountWaitPlan{
+											AccountID:      stickyAccountID,
+											MaxConcurrency: stickyAccount.Concurrency,
+											Timeout:        cfg.StickySessionWaitTimeout,
+											MaxWaiting:     cfg.StickySessionMaxWaiting,
+										}, sessionHash, sessionLeased)
 									}
 								} else {
 									stickyCacheMissReason = "wait_queue_full"
@@ -2058,7 +2085,8 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 					result, err := s.tryAcquireAccountSlot(ctx, item.account.ID, item.account.Concurrency)
 					if err == nil && result.Acquired {
 						// 会话数量限制检查
-						if !s.checkAndRegisterSession(ctx, item.account, sessionHash) {
+						allowed, sessionLeased := s.checkAndRegisterSession(ctx, item.account, sessionHash)
+						if !allowed {
 							result.ReleaseFunc() // 释放槽位，继续尝试下一个账号
 							continue
 						}
@@ -2068,25 +2096,26 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 						if s.debugModelRoutingEnabled() {
 							logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed select: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), item.account.ID)
 						}
-						return s.newSelectionResult(ctx, item.account, true, result.ReleaseFunc, nil)
+						return s.newSelectionResultWithSession(ctx, item.account, true, result.ReleaseFunc, nil, sessionHash, sessionLeased)
 					}
 				}
 
 				// 5. 所有路由账号槽位满，尝试返回等待计划（选择负载最低的）
 				// 遍历找到第一个满足会话限制的账号
 				for _, item := range routingAvailable {
-					if !s.checkAndRegisterSession(ctx, item.account, sessionHash) {
+					allowed, sessionLeased := s.checkAndRegisterSession(ctx, item.account, sessionHash)
+					if !allowed {
 						continue // 会话限制已满，尝试下一个
 					}
 					if s.debugModelRoutingEnabled() {
 						logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed wait: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), item.account.ID)
 					}
-					return s.newSelectionResult(ctx, item.account, false, nil, &AccountWaitPlan{
+					return s.newSelectionResultWithSession(ctx, item.account, false, nil, &AccountWaitPlan{
 						AccountID:      item.account.ID,
 						MaxConcurrency: item.account.Concurrency,
 						Timeout:        cfg.StickySessionWaitTimeout,
 						MaxWaiting:     cfg.StickySessionMaxWaiting,
-					})
+					}, sessionHash, sessionLeased)
 				}
 				// 所有路由账号会话限制都已满，继续到 Layer 2 回退
 			}
@@ -2117,6 +2146,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				// 反序列化后 AccountGroups 字段为空，导致 isAccountInGroup 永远返回 false。
 				platformOK := s.isAccountAllowedForPlatform(account, platform, useMixed)
 				modelSupported := requestedModel == "" || s.isModelSupportedByAccountWithContext(ctx, account, requestedModel)
+				channelOK := !isChannelRestricted(account)
 				modelSchedulable := s.isAccountSchedulableForModelSelection(ctx, account, requestedModel)
 				quotaOK := s.isAccountSchedulableForQuota(account)
 				windowCostOK := s.isAccountSchedulableForWindowCost(ctx, account, true)
@@ -2130,17 +2160,19 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 					"schedulable", schedulable,
 					"platform_ok", platformOK,
 					"model_supported", modelSupported,
+					"channel_ok", channelOK,
 					"model_schedulable", modelSchedulable,
 					"quota_ok", quotaOK,
 					"window_cost_ok", windowCostOK,
 					"rpm_ok", rpmOK,
 				)
 
-				if !clearSticky && platformOK && modelSupported && modelSchedulable && quotaOK && windowCostOK && rpmOK && schedulable {
+				if !clearSticky && platformOK && modelSupported && channelOK && modelSchedulable && quotaOK && windowCostOK && rpmOK && schedulable {
 					result, err := s.tryAcquireAccountSlot(ctx, accountID, account.Concurrency)
 					if err == nil && result.Acquired {
 						// 会话数量限制检查
-						if !s.checkAndRegisterSession(ctx, account, sessionHash) {
+						allowed, sessionLeased := s.checkAndRegisterSession(ctx, account, sessionHash)
+						if !allowed {
 							result.ReleaseFunc() // 释放槽位，继续到 Layer 2
 							slog.Debug("sticky.layer1_5_no_routing_miss",
 								"account_id", accountID,
@@ -2156,7 +2188,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 							if s.cache != nil {
 								_ = s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), sessionHash, stickySessionTTL)
 							}
-							return s.newSelectionResult(ctx, account, true, result.ReleaseFunc, nil)
+							return s.newSelectionResultWithSession(ctx, account, true, result.ReleaseFunc, nil, sessionHash, sessionLeased)
 						}
 					} else {
 						slog.Debug("sticky.layer1_5_no_routing_slot_busy",
@@ -2168,7 +2200,8 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 					waitingCount, _ := s.concurrencyService.GetAccountWaitingCount(ctx, accountID)
 					if waitingCount < cfg.StickySessionMaxWaiting {
 						// 会话数量限制检查（等待计划也需要占用会话配额）
-						if !s.checkAndRegisterSession(ctx, account, sessionHash) {
+						allowed, sessionLeased := s.checkAndRegisterSession(ctx, account, sessionHash)
+						if !allowed {
 							// 会话限制已满，继续到 Layer 2
 						} else {
 							slog.Debug("sticky.layer1_5_no_routing_hit",
@@ -2176,12 +2209,12 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 								"session", shortSessionHash(sessionHash),
 								"result", "wait_plan",
 							)
-							return s.newSelectionResult(ctx, account, false, nil, &AccountWaitPlan{
+							return s.newSelectionResultWithSession(ctx, account, false, nil, &AccountWaitPlan{
 								AccountID:      accountID,
 								MaxConcurrency: account.Concurrency,
 								Timeout:        cfg.StickySessionWaitTimeout,
 								MaxWaiting:     cfg.StickySessionMaxWaiting,
-							})
+							}, sessionHash, sessionLeased)
 						}
 					}
 				} else if !clearSticky {
@@ -2221,6 +2254,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		"total_accounts", len(accounts),
 	)
 	candidates := make([]*Account, 0, len(accounts))
+	channelRestrictedCount := 0
 	for i := range accounts {
 		acc := &accounts[i]
 		if isExcluded(acc.ID) {
@@ -2236,6 +2270,10 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			continue
 		}
 		if requestedModel != "" && !s.isModelSupportedByAccountWithContext(ctx, acc, requestedModel) {
+			continue
+		}
+		if isChannelRestricted(acc) {
+			channelRestrictedCount++
 			continue
 		}
 		if !s.isAccountSchedulableForModelSelection(ctx, acc, requestedModel) {
@@ -2257,6 +2295,14 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	}
 
 	if len(candidates) == 0 {
+		if channelRestrictedCount > 0 {
+			slog.Warn("channel pricing restriction blocked request",
+				"group_id", derefGroupID(groupID),
+				"model", requestedModel,
+				"restricted_accounts", channelRestrictedCount,
+				"total_accounts", len(accounts))
+			return nil, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
+		}
 		return nil, ErrNoAvailableAccounts
 	}
 
@@ -2308,13 +2354,14 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			result, err := s.tryAcquireAccountSlot(ctx, selected.account.ID, selected.account.Concurrency)
 			if err == nil && result.Acquired {
 				// 会话数量限制检查
-				if !s.checkAndRegisterSession(ctx, selected.account, sessionHash) {
+				allowed, sessionLeased := s.checkAndRegisterSession(ctx, selected.account, sessionHash)
+				if !allowed {
 					result.ReleaseFunc() // 释放槽位，继续尝试下一个账号
 				} else {
 					if sessionHash != "" && s.cache != nil {
 						_ = s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, selected.account.ID, stickySessionTTL)
 					}
-					return s.newSelectionResult(ctx, selected.account, true, result.ReleaseFunc, nil)
+					return s.newSelectionResultWithSession(ctx, selected.account, true, result.ReleaseFunc, nil, sessionHash, sessionLeased)
 				}
 			}
 
@@ -2334,15 +2381,16 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	s.sortCandidatesForFallback(candidates, preferOAuth, cfg.FallbackSelectionMode)
 	for _, acc := range candidates {
 		// 会话数量限制检查（等待计划也需要占用会话配额）
-		if !s.checkAndRegisterSession(ctx, acc, sessionHash) {
+		allowed, sessionLeased := s.checkAndRegisterSession(ctx, acc, sessionHash)
+		if !allowed {
 			continue // 会话限制已满，尝试下一个账号
 		}
-		return s.newSelectionResult(ctx, acc, false, nil, &AccountWaitPlan{
+		return s.newSelectionResultWithSession(ctx, acc, false, nil, &AccountWaitPlan{
 			AccountID:      acc.ID,
 			MaxConcurrency: acc.Concurrency,
 			Timeout:        cfg.FallbackWaitTimeout,
 			MaxWaiting:     cfg.FallbackMaxWaiting,
-		})
+		}, sessionHash, sessionLeased)
 	}
 	return nil, ErrNoAvailableAccounts
 }
@@ -2355,14 +2403,15 @@ func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates
 		result, err := s.tryAcquireAccountSlot(ctx, acc.ID, acc.Concurrency)
 		if err == nil && result.Acquired {
 			// 会话数量限制检查
-			if !s.checkAndRegisterSession(ctx, acc, sessionHash) {
+			allowed, sessionLeased := s.checkAndRegisterSession(ctx, acc, sessionHash)
+			if !allowed {
 				result.ReleaseFunc() // 释放槽位，继续尝试下一个账号
 				continue
 			}
 			if sessionHash != "" && s.cache != nil {
 				_ = s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, acc.ID, stickySessionTTL)
 			}
-			selection, err := s.newSelectionResult(ctx, acc, true, result.ReleaseFunc, nil)
+			selection, err := s.newSelectionResultWithSession(ctx, acc, true, result.ReleaseFunc, nil, sessionHash, sessionLeased)
 			if err != nil {
 				return nil, false, err
 			}
@@ -2535,14 +2584,16 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 				"platform", platform,
 				"use_mixed", useMixed,
 				"count", len(accounts))
-			for _, acc := range accounts {
-				slog.Debug("account_scheduling_account_detail",
-					"account_id", acc.ID,
-					"name", acc.Name,
-					"platform", acc.Platform,
-					"type", acc.Type,
-					"status", acc.Status,
-					"tls_fingerprint", acc.IsTLSFingerprintEnabled())
+			if slog.Default().Enabled(ctx, slog.LevelDebug) {
+				for _, acc := range accounts {
+					slog.Debug("account_scheduling_account_detail",
+						"account_id", acc.ID,
+						"name", acc.Name,
+						"platform", acc.Platform,
+						"type", acc.Type,
+						"status", acc.Status,
+						"tls_fingerprint", acc.IsTLSFingerprintEnabled())
+				}
 			}
 		}
 		return accounts, useMixed, err
@@ -2578,14 +2629,16 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 			"platform", platform,
 			"raw_count", len(accounts),
 			"filtered_count", len(filtered))
-		for _, acc := range filtered {
-			slog.Debug("account_scheduling_account_detail",
-				"account_id", acc.ID,
-				"name", acc.Name,
-				"platform", acc.Platform,
-				"type", acc.Type,
-				"status", acc.Status,
-				"tls_fingerprint", acc.IsTLSFingerprintEnabled())
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			for _, acc := range filtered {
+				slog.Debug("account_scheduling_account_detail",
+					"account_id", acc.ID,
+					"name", acc.Name,
+					"platform", acc.Platform,
+					"type", acc.Type,
+					"status", acc.Status,
+					"tls_fingerprint", acc.IsTLSFingerprintEnabled())
+			}
 		}
 		return filtered, useMixed, nil
 	}
@@ -2612,22 +2665,41 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 		"group_id", derefGroupID(groupID),
 		"platform", platform,
 		"count", len(accounts))
-	for _, acc := range accounts {
-		slog.Debug("account_scheduling_account_detail",
-			"account_id", acc.ID,
-			"name", acc.Name,
-			"platform", acc.Platform,
-			"type", acc.Type,
-			"status", acc.Status,
-			"tls_fingerprint", acc.IsTLSFingerprintEnabled())
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		for _, acc := range accounts {
+			slog.Debug("account_scheduling_account_detail",
+				"account_id", acc.ID,
+				"name", acc.Name,
+				"platform", acc.Platform,
+				"type", acc.Type,
+				"status", acc.Status,
+				"tls_fingerprint", acc.IsTLSFingerprintEnabled())
+		}
 	}
 	return accounts, useMixed, nil
 }
 
+// WithSingleAntigravityAccountGroupProbe 为请求挂载「分组是否只有一个 antigravity 可调度账号」的延迟判定。
+// 只有 antigravity 账号遇到 503 或模型限流预检查时才会查询；其他平台的请求不读取该判定。
+func (s *GatewayService) WithSingleAntigravityAccountGroupProbe(ctx context.Context, groupID *int64) context.Context {
+	var probeGroupID *int64
+	if groupID != nil {
+		id := *groupID
+		probeGroupID = &id
+	}
+	return WithSingleAccountRetryProbe(ctx, func(probeCtx context.Context) bool {
+		return s.isSingleAntigravityAccountGroup(probeCtx, probeGroupID)
+	})
+}
+
 // IsSingleAntigravityAccountGroup 检查指定分组是否只有一个 antigravity 平台的可调度账号。
-// 用于 Handler 层在首次请求时提前设置 SingleAccountRetry context，
-// 避免单账号分组收到 503 时错误地设置模型限流标记导致后续请求连续快速失败。
 func (s *GatewayService) IsSingleAntigravityAccountGroup(ctx context.Context, groupID *int64) bool {
+	return s.isSingleAntigravityAccountGroup(ctx, groupID)
+}
+
+// isSingleAntigravityAccountGroup 检查指定分组是否只有一个 antigravity 平台的可调度账号。
+// 单账号分组收到 503 时原地重试而不设置模型限流，避免后续请求连续快速失败。
+func (s *GatewayService) isSingleAntigravityAccountGroup(ctx context.Context, groupID *int64) bool {
 	if target, pinned := compositePlatformForGroup(ctx, groupID); pinned && target != PlatformAntigravity {
 		return false
 	}
@@ -2990,30 +3062,90 @@ func (s *GatewayService) IncrementAccountRPM(ctx context.Context, accountID int6
 // checkAndRegisterSession 检查并注册会话，用于会话数量限制
 // 仅适用于 Anthropic OAuth/SetupToken 账号
 // sessionID: 会话标识符（使用粘性会话的 hash）
-// 返回 true 表示允许（在限制内或会话已存在），false 表示拒绝（超出限制且是新会话）
-func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *Account, sessionID string) bool {
+// 返回:
+//   - allowed: true 表示允许（在限制内或会话已存在），false 表示拒绝（超出限制且是新会话）
+//   - leased: true 表示本次调用实际获取了可回滚的待确认会话租约；复用已确认会话、不适用账号或缓存 fail-open 时为 false
+func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *Account, sessionID string) (allowed bool, leased bool) {
 	// 只检查 Anthropic OAuth/SetupToken 账号
 	if !account.IsAnthropicOAuthOrSetupToken() {
-		return true
+		return true, false
 	}
 
 	maxSessions := account.GetMaxSessions()
 	if maxSessions <= 0 || sessionID == "" {
-		return true // 未启用会话限制或无会话ID
+		return true, false // 未启用会话限制或无会话ID
 	}
 
 	if s.sessionLimitCache == nil {
-		return true // 缓存不可用时允许通过
+		return true, false // 缓存不可用时允许通过
 	}
 
 	idleTimeout := time.Duration(account.GetSessionIdleTimeoutMinutes()) * time.Minute
 
-	allowed, err := s.sessionLimitCache.RegisterSession(ctx, account.ID, sessionID, maxSessions, idleTimeout)
+	allowed, leased, err := s.sessionLimitCache.RegisterSessionLease(ctx, account.ID, sessionID, maxSessions, idleTimeout)
 	if err != nil {
-		// 失败开放：缓存错误时允许通过
-		return true
+		// 失败开放：缓存错误时允许通过，但不持有可释放租约
+		return true, false
 	}
-	return allowed
+	return allowed, leased
+}
+
+const sessionLimitReleaseTimeout = 5 * time.Second
+
+// ReleaseAccountSession 释放一次待确认会话租约（不等待空闲超时）
+// 供选号 hydrate 失败回滚及 handler 在请求最终失败（未由上游服务）时调用：
+// 上游从未真正服务该会话，若继续占槽，max_sessions 受限的账号会被失败请求的
+// session hash 卡满整个空闲窗口，后续新会话全部被拒。
+// 适用条件与 checkAndRegisterSession 对齐；不适用账号为 no-op，且底层条件释放
+// 不会删除已确认或仍有并发在途请求的会话。
+// 释放操作始终基于 context.WithoutCancel(ctx) / context.Background() 派生有界超时，
+// 独立于请求取消与剩余截止时间。
+func (s *GatewayService) ReleaseAccountSession(ctx context.Context, account *Account, sessionID string) {
+	if s == nil || s.sessionLimitCache == nil || account == nil || sessionID == "" {
+		return
+	}
+	if !account.IsAnthropicOAuthOrSetupToken() {
+		return
+	}
+	if account.GetMaxSessions() <= 0 {
+		return
+	}
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	releaseCtx, cancel := context.WithTimeout(baseCtx, sessionLimitReleaseTimeout)
+	defer cancel()
+	if err := s.sessionLimitCache.UnregisterSession(releaseCtx, account.ID, sessionID); err != nil {
+		slog.Warn("session_limit.release_failed",
+			"account_id", account.ID,
+			"error", err)
+	}
+}
+
+// ConfirmAccountSession 确认会话已由上游实际服务/计量，清除待确认租约计数，
+// 确保后续或并发失败请求不会误删该有效会话。
+func (s *GatewayService) ConfirmAccountSession(ctx context.Context, account *Account, sessionID string) {
+	if s == nil || s.sessionLimitCache == nil || account == nil || sessionID == "" {
+		return
+	}
+	if !account.IsAnthropicOAuthOrSetupToken() {
+		return
+	}
+	if account.GetMaxSessions() <= 0 {
+		return
+	}
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	confirmCtx, cancel := context.WithTimeout(baseCtx, sessionLimitReleaseTimeout)
+	defer cancel()
+	if err := s.sessionLimitCache.ConfirmSession(confirmCtx, account.ID, sessionID); err != nil {
+		slog.Warn("session_limit.confirm_failed",
+			"account_id", account.ID,
+			"error", err)
+	}
 }
 
 func (s *GatewayService) getSchedulableAccount(ctx context.Context, accountID int64) (*Account, error) {
@@ -3038,15 +3170,28 @@ func (s *GatewayService) hydrateSelectedAccount(ctx context.Context, account *Ac
 }
 
 func (s *GatewayService) newSelectionResult(ctx context.Context, account *Account, acquired bool, release func(), waitPlan *AccountWaitPlan) (*AccountSelectionResult, error) {
+	return s.newSelectionResultWithSession(ctx, account, acquired, release, waitPlan, "", false)
+}
+
+func (s *GatewayService) newSelectionResultWithSession(ctx context.Context, account *Account, acquired bool, release func(), waitPlan *AccountWaitPlan, sessionID string, sessionLeased bool) (*AccountSelectionResult, error) {
 	hydrated, err := s.hydrateSelectedAccount(ctx, account)
 	if err != nil {
+		// release 只在成功结果里返回给调用方；hydrate 失败时这里不释放的话，
+		// 已从 Redis 占用的槽位会一直泄漏到 TTL 到期。
+		if release != nil {
+			release()
+		}
+		if sessionLeased {
+			s.ReleaseAccountSession(ctx, account, sessionID)
+		}
 		return nil, err
 	}
 	return &AccountSelectionResult{
-		Account:     hydrated,
-		Acquired:    acquired,
-		ReleaseFunc: release,
-		WaitPlan:    waitPlan,
+		Account:              hydrated,
+		Acquired:             acquired,
+		ReleaseFunc:          release,
+		WaitPlan:             waitPlan,
+		SessionLeaseAcquired: sessionLeased,
 	}, nil
 }
 
@@ -3325,10 +3470,10 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 	preferOAuth := platform == PlatformGemini
 	routingAccountIDs := s.routingAccountIDsForRequest(ctx, groupID, requestedModel, platform)
 
-	// require_privacy_set: 获取分组信息
+	// require_privacy_set: 获取分组配置。GetByID 会聚合账号计数，旧选号路径不能用它。
 	var schedGroup *Group
 	if groupID != nil && s.groupRepo != nil {
-		schedGroup, _ = s.groupRepo.GetByID(ctx, *groupID)
+		schedGroup, _ = s.groupRepo.GetByIDLite(ctx, *groupID)
 	}
 
 	var accounts []Account
@@ -3585,10 +3730,10 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 	preferOAuth := nativePlatform == PlatformGemini
 	routingAccountIDs := s.routingAccountIDsForRequest(ctx, groupID, requestedModel, nativePlatform)
 
-	// require_privacy_set: 获取分组信息
+	// require_privacy_set: 获取分组配置。GetByID 会聚合账号计数，旧选号路径不能用它。
 	var schedGroup *Group
 	if groupID != nil && s.groupRepo != nil {
-		schedGroup, _ = s.groupRepo.GetByID(ctx, *groupID)
+		schedGroup, _ = s.groupRepo.GetByIDLite(ctx, *groupID)
 	}
 
 	var accounts []Account
@@ -5380,32 +5525,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			// Ensure the client receives an error response (handlers assume Forward writes on non-failover errors).
-			safeErr := sanitizeUpstreamErrorMessage(err.Error())
-			setOpsUpstreamError(c, 0, safeErr, "")
-			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-				ProxyID:            opsUpstreamProxyID(account),
-				ProxyName:          opsUpstreamProxyName(account),
-				Platform:           account.Platform,
-				AccountID:          account.ID,
-				AccountName:        account.Name,
-				UpstreamStatusCode: 0,
-				UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
-				Kind:               "request_error",
-				Message:            safeErr,
+			return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
+				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
 			})
-			s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
-			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
-				return nil, foErr
-			}
-			c.JSON(http.StatusBadGateway, gin.H{
-				"type": "error",
-				"error": gin.H{
-					"type":    "upstream_error",
-					"message": "Upstream request failed",
-				},
-			})
-			return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 		}
 		acceptedWireBody = wireBody
 
@@ -5509,17 +5631,12 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 										if retryResp2 != nil && retryResp2.Body != nil {
 											_ = retryResp2.Body.Close()
 										}
-										appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-											ProxyID:            opsUpstreamProxyID(account),
-											ProxyName:          opsUpstreamProxyName(account),
-											Platform:           account.Platform,
-											AccountID:          account.ID,
-											AccountName:        account.Name,
-											UpstreamStatusCode: 0,
-											UpstreamURL:        safeUpstreamURL(retryReq2.URL.String()),
-											Kind:               "signature_retry_tools_request_error",
-											Message:            sanitizeUpstreamErrorMessage(retryErr2.Error()),
-										})
+										if s.handleInternalRetryTransportError(ctx, c, account, retryErr2, OpsUpstreamErrorEvent{
+											UpstreamURL: safeUpstreamURL(retryReq2.URL.String()),
+											Kind:        "signature_retry_tools_request_error",
+										}) {
+											return nil, retryErr2
+										}
 										logger.LegacyPrintf("service.gateway", "Account %d: tool-downgrade signature retry failed: %v", account.ID, retryErr2)
 									} else {
 										logger.LegacyPrintf("service.gateway", "Account %d: tool-downgrade signature retry build failed: %v", account.ID, buildErr2)
@@ -5537,6 +5654,12 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 						}
 						if retryResp != nil && retryResp.Body != nil {
 							_ = retryResp.Body.Close()
+						}
+						if s.handleInternalRetryTransportError(ctx, c, account, retryErr, OpsUpstreamErrorEvent{
+							UpstreamURL: safeUpstreamURL(retryReq.URL.String()),
+							Kind:        "signature_retry_request_error",
+						}) {
+							return nil, retryErr
 						}
 						logger.LegacyPrintf("service.gateway", "Account %d: signature error retry failed: %v", account.ID, retryErr)
 					} else {
@@ -5584,6 +5707,12 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 							}
 							if budgetRetryResp != nil && budgetRetryResp.Body != nil {
 								_ = budgetRetryResp.Body.Close()
+							}
+							if s.handleInternalRetryTransportError(ctx, c, account, retryErr, OpsUpstreamErrorEvent{
+								UpstreamURL: safeUpstreamURL(budgetRetryReq.URL.String()),
+								Kind:        "budget_rectifier_retry_request_error",
+							}) {
+								return nil, retryErr
 							}
 							logger.LegacyPrintf("service.gateway", "Account %d: budget rectifier retry failed: %v", account.ID, retryErr)
 						} else {
@@ -5946,32 +6075,10 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			safeErr := sanitizeUpstreamErrorMessage(err.Error())
-			setOpsUpstreamError(c, 0, safeErr, "")
-			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-				ProxyID:            opsUpstreamProxyID(account),
-				ProxyName:          opsUpstreamProxyName(account),
-				Platform:           account.Platform,
-				AccountID:          account.ID,
-				AccountName:        account.Name,
-				UpstreamStatusCode: 0,
-				UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
-				Passthrough:        true,
-				Kind:               "request_error",
-				Message:            safeErr,
+			return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
+				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
+				Passthrough: true,
 			})
-			s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
-			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
-				return nil, foErr
-			}
-			c.JSON(http.StatusBadGateway, gin.H{
-				"type": "error",
-				"error": gin.H{
-					"type":    "upstream_error",
-					"message": "Upstream request failed",
-				},
-			})
-			return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 		}
 
 		// 透传分支禁止 400 请求体降级重试（该重试会改写请求体）
@@ -6794,8 +6901,8 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 		return nil, nil, "", err
 	}
 	observeAnthropicResponseModel(c, body) // V03-R11 审计：只读观测
-	if !gjson.ValidBytes(body) {
-		return nil, nil, "", s.handleNonStreamingNonJSONFailover(ctx, resp, c, account, body, true)
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && !json.Valid(body) {
+		return nil, nil, "", s.handleNonStreamingNonJSONFailover(ctx, resp, c, account, body, true, errors.New("invalid JSON response body"))
 	}
 
 	usage := parseClaudeUsageFromResponseBody(body)
@@ -7019,31 +7126,9 @@ func (s *GatewayService) executeBedrockUpstream(
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			safeErr := sanitizeUpstreamErrorMessage(err.Error())
-			setOpsUpstreamError(c, 0, safeErr, "")
-			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-				ProxyID:            opsUpstreamProxyID(account),
-				ProxyName:          opsUpstreamProxyName(account),
-				Platform:           account.Platform,
-				AccountID:          account.ID,
-				AccountName:        account.Name,
-				UpstreamStatusCode: 0,
-				UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
-				Kind:               "request_error",
-				Message:            safeErr,
+			return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
+				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
 			})
-			s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
-			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
-				return nil, foErr
-			}
-			c.JSON(http.StatusBadGateway, gin.H{
-				"type": "error",
-				"error": gin.H{
-					"type":    "upstream_error",
-					"message": "Upstream request failed",
-				},
-			})
-			return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 		}
 
 		if account.IsPoolMode() && resp.StatusCode >= 400 && account.IsPoolModeRetryableStatus(resp.StatusCode) && !peekUserContentRejection(resp) {
@@ -9439,8 +9524,8 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	observeAnthropicResponseModel(c, body) // V03-R11 审计：只读观测
 
 	// 解析usage
-	if !gjson.ValidBytes(body) {
-		return nil, nil, s.handleNonStreamingNonJSONFailover(ctx, resp, c, account, body, false)
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && !json.Valid(body) {
+		return nil, nil, s.handleNonStreamingNonJSONFailover(ctx, resp, c, account, body, false, errors.New("invalid JSON response body"), mappedModel)
 	}
 	var response struct {
 		Usage ClaudeUsage `json:"usage"`
@@ -9514,10 +9599,33 @@ func (s *GatewayService) handleNonStreamingNonJSONFailover(
 	account *Account,
 	body []byte,
 	passthrough bool,
+	parseErr error,
+	requestedModel ...string,
 ) error {
 	const message = "Upstream returned an invalid non-streaming response"
+	var platform string
+	var accountID int64
+	var accountName string
+	if account != nil {
+		platform = account.Platform
+		accountID = account.ID
+		accountName = account.Name
+	}
+	logger.LegacyPrintf(
+		"service.gateway",
+		"Account %d(%s): upstream returned non-JSON 2xx response, attempting failover: status=%d request_id=%s error=%v",
+		accountID,
+		accountName,
+		resp.StatusCode,
+		resp.Header.Get("x-request-id"),
+		parseErr,
+	)
 	if s.rateLimitService != nil && account != nil {
-		s.rateLimitService.HandleUpstreamError(ctx, account, http.StatusBadGateway, resp.Header, body)
+		if len(requestedModel) > 0 && requestedModel[0] != "" {
+			s.rateLimitService.HandleUpstreamError(ctx, account, http.StatusBadGateway, resp.Header, body, requestedModel[0])
+		} else {
+			s.rateLimitService.HandleUpstreamError(ctx, account, http.StatusBadGateway, resp.Header, body)
+		}
 	}
 	upstreamDetail := ""
 	if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
@@ -9526,14 +9634,6 @@ func (s *GatewayService) handleNonStreamingNonJSONFailover(
 			maxBytes = 2048
 		}
 		upstreamDetail = truncateString(string(body), maxBytes)
-	}
-	var platform string
-	var accountID int64
-	var accountName string
-	if account != nil {
-		platform = account.Platform
-		accountID = account.ID
-		accountName = account.Name
 	}
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 		ProxyID:            opsUpstreamProxyID(account),
@@ -9548,11 +9648,19 @@ func (s *GatewayService) handleNonStreamingNonJSONFailover(
 		Message:            message,
 		Detail:             upstreamDetail,
 	})
+	var respBody []byte
+	if body != nil {
+		respBody = make([]byte, len(body))
+		copy(respBody, body)
+	}
+	poolRetryable := account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(http.StatusBadGateway)
 	return &UpstreamFailoverError{
-		StatusCode:             http.StatusBadGateway,
-		ResponseBody:           append([]byte(nil), body...),
-		ResponseHeaders:        resp.Header.Clone(),
-		RetryableOnSameAccount: account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(http.StatusBadGateway),
+		StatusCode:                      http.StatusBadGateway,
+		ResponseBody:                    respBody,
+		ResponseHeaders:                 resp.Header.Clone(),
+		Reason:                          GatewayFailureReasonNonJSONResponse,
+		RetryableOnSameAccount:          poolRetryable,
+		SameAccountRetryBudgetExhausted: !poolRetryable,
 	}
 }
 
@@ -9647,6 +9755,7 @@ type postUsageBillingParams struct {
 	AccountRateMultiplier         float64
 	APIKeyService                 APIKeyQuotaUpdater
 	Platform                      string // 来自 APIKey 关联 Group 的平台标识
+	BillingLegacyRequestID        string // 65..255 rune 原始旧键（用于升级兼容查重，不落新库）
 	BillingMutexKey               string
 	BillingSkipIfAppliedRequestID string
 	BillingTxHook                 func(ctx context.Context, tx *sql.Tx) error
@@ -9783,12 +9892,12 @@ func isForcedUsageBillingRequestID(requestID string) bool {
 func StableGrokAudioBillingRequestID(upstreamRequestID string) string {
 	upstreamRequestID = strings.TrimSpace(upstreamRequestID)
 	if strings.HasPrefix(upstreamRequestID, "grok_audio:") {
-		return upstreamRequestID
+		return NormalizeUsageLogRequestID(upstreamRequestID, MaxUsageLogRequestIDRunes)
 	}
 	if upstreamRequestID == "" {
 		upstreamRequestID = generateRequestID()
 	}
-	return "grok_audio:" + upstreamRequestID
+	return NormalizeUsageLogRequestID("grok_audio:"+upstreamRequestID, MaxUsageLogRequestIDRunes)
 }
 
 // StableGrokRealtimeBillingRequestID is the durable usage_logs / dedup key for
@@ -9796,15 +9905,15 @@ func StableGrokAudioBillingRequestID(upstreamRequestID string) string {
 func StableGrokRealtimeBillingRequestID(sessionID string) string {
 	sessionID = strings.TrimSpace(sessionID)
 	if strings.HasPrefix(sessionID, "grok_realtime:") {
-		return sessionID
+		return NormalizeUsageLogRequestID(sessionID, MaxUsageLogRequestIDRunes)
 	}
 	if sessionID == "" {
 		sessionID = generateRequestID()
 	}
-	return "grok_realtime:" + sessionID
+	return NormalizeUsageLogRequestID("grok_realtime:"+sessionID, MaxUsageLogRequestIDRunes)
 }
 
-func resolveUsageBillingRequestID(ctx context.Context, upstreamRequestID string) string {
+func resolveRawUsageBillingRequestID(ctx context.Context, upstreamRequestID string) string {
 	// V06-T33 AC95/R07/R15/R17：forced 事件 ID 优先于 client/local context，
 	// 否则两个携带相同 client ID 的独立调用会被 usage_logs 的唯一键合并扣款。
 	if requestID := strings.TrimSpace(upstreamRequestID); isForcedUsageBillingRequestID(requestID) {
@@ -9825,6 +9934,15 @@ func resolveUsageBillingRequestID(ctx context.Context, upstreamRequestID string)
 		return requestID
 	}
 	return "generated:" + generateRequestID()
+}
+
+func resolveUsageBillingRequestIDPair(ctx context.Context, upstreamRequestID string) (normalized, legacy string) {
+	return NormalizeUsageBillingRequestID(resolveRawUsageBillingRequestID(ctx, upstreamRequestID))
+}
+
+func resolveUsageBillingRequestID(ctx context.Context, upstreamRequestID string) string {
+	normalized, _ := resolveUsageBillingRequestIDPair(ctx, upstreamRequestID)
+	return normalized
 }
 
 func resolveUsageBillingPayloadFingerprint(ctx context.Context, requestPayloadHash string) string {
@@ -9849,6 +9967,7 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 
 	cmd := &UsageBillingCommand{
 		RequestID:              requestID,
+		LegacyRequestID:        strings.TrimSpace(p.BillingLegacyRequestID),
 		APIKeyID:               p.APIKey.ID,
 		UserID:                 p.User.ID,
 		AccountID:              p.Account.ID,
@@ -10443,7 +10562,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 
 	// 创建使用日志
 	accountRateMultiplier := account.BillingRateMultiplier()
-	usageLog := s.buildRecordUsageLog(pricingCtx, input, result, apiKey, user, account, subscription,
+	usageLog, legacyBillingRequestID := s.buildRecordUsageLog(pricingCtx, input, result, apiKey, user, account, subscription,
 		requestedModel, multiplier, imageMultiplier, accountRateMultiplier, billingType, cacheTTLOverridden, cost, opts)
 	if !pricingAt.IsZero() {
 		usageLog.pricingStartedAt = pricingAt
@@ -10548,6 +10667,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		AccountRateMultiplier:         accountRateMultiplier,
 		APIKeyService:                 input.APIKeyService,
 		Platform:                      quotaPlatform,
+		BillingLegacyRequestID:        legacyBillingRequestID,
 		BillingMutexKey:               input.BillingMutexKey,
 		BillingSkipIfAppliedRequestID: input.BillingSkipIfAppliedRequestID,
 		BillingTxHook:                 input.BillingTxHook,
@@ -10984,9 +11104,9 @@ func (s *GatewayService) buildRecordUsageLog(
 	cacheTTLOverridden bool,
 	cost *CostBreakdown,
 	opts *recordUsageOpts,
-) *UsageLog {
+) (*UsageLog, string) {
 	durationMs := int(result.Duration.Milliseconds())
-	requestID := resolveUsageBillingRequestID(ctx, result.RequestID)
+	requestID, legacyRequestID := resolveUsageBillingRequestIDPair(ctx, result.RequestID)
 	userID := int64(0)
 	if user != nil {
 		userID = user.ID
@@ -11071,7 +11191,7 @@ func (s *GatewayService) buildRecordUsageLog(
 	}
 	ApplyAccountFinanceEvidenceToUsageLog(usageLog, account)
 
-	return usageLog
+	return usageLog, legacyRequestID
 }
 
 // resolveBillingMode 根据计费结果和请求类型确定计费模式。
@@ -11843,6 +11963,19 @@ func (s *GatewayService) HasSchedulableOAuthAccount(ctx context.Context, groupID
 	return false
 }
 
+// mixedListingAccountAllowed mirrors the mixed-scheduling rule in
+// GeminiMessagesCompatService.listSchedulableAccountsOnce: a gemini group may be
+// served by antigravity accounts, so model listing must consider them too.
+func mixedListingAccountAllowed(groupPlatform string, account *Account) bool {
+	return groupPlatform == PlatformGemini && account.IsMixedSchedulingEnabled()
+}
+
+// mixedListingModelAllowed limits what a mixed-scheduling account may advertise
+// on the group's platform: only gemini-* wire IDs are meaningful on a gemini group.
+func mixedListingModelAllowed(groupPlatform, model string) bool {
+	return groupPlatform == PlatformGemini && isAntigravityGeminiModel(model)
+}
+
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
 	// TypeSafe model visibility depends on live servable account availability, so
 	// skip modelsListCache reads/writes to prevent 15s stale listings after account
@@ -11886,12 +12019,14 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		return nil
 	}
 
-	// Filter by platform if specified
+	// Filter by platform if specified. Mixed scheduling (a gemini group routing
+	// to antigravity accounts) is honoured here as well, so the advertised list
+	// stays in sync with what the request path can actually serve.
 	if platform != "" {
 		filtered := make([]Account, 0)
 		for i := range accounts {
 			acc := accounts[i]
-			if acc.Platform != platform {
+			if acc.Platform != platform && !mixedListingAccountAllowed(platform, &acc) {
 				continue
 			}
 			if platform == PlatformTypeSafe && !isServableTypeSafeAccount(&acc) {
@@ -11910,6 +12045,8 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	// source of public model IDs.
 	modelSet := make(map[string]struct{})
 	hasAnyMapping := false
+	hasNativeGeminiMapping := false
+	hasUnmappedNativeGemini := false
 	openAIPassthrough := false
 
 	for i := range accounts {
@@ -11919,11 +12056,22 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 			continue
 		}
 		mapping := acc.GetModelMapping()
-		if len(mapping) > 0 {
-			hasAnyMapping = true
-			for model := range mapping {
-				modelSet[model] = struct{}{}
+		if platform == PlatformGemini && acc.Platform == PlatformGemini {
+			if len(mapping) == 0 {
+				hasUnmappedNativeGemini = true
+			} else {
+				hasNativeGeminiMapping = true
 			}
+		}
+		for model := range mapping {
+			// Accounts pulled in through mixed scheduling only contribute the
+			// models that belong to the listing platform (e.g. an antigravity
+			// account's claude-* mappings must not surface on a gemini group).
+			if platform != "" && acc.Platform != platform && !mixedListingModelAllowed(platform, model) {
+				continue
+			}
+			modelSet[model] = struct{}{}
+			hasAnyMapping = true
 		}
 	}
 
@@ -11931,6 +12079,13 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	// catalog, even if another account has a mapping. For a cross-platform
 	// listing, keep mappings from the other accounts.
 	if platform == PlatformOpenAI && openAIPassthrough {
+		hasAnyMapping = false
+	}
+	// A Gemini group with an unmapped native Gemini account (and no explicit
+	// native Gemini whitelist) keeps its unrestricted native catalog; mixed
+	// Antigravity mappings (which always fall back to defaults) must not turn
+	// it into a finite whitelist that bypasses native /v1beta/models discovery.
+	if platform == PlatformGemini && hasUnmappedNativeGemini && !hasNativeGeminiMapping {
 		hasAnyMapping = false
 	}
 	// OpenAI 分组没有任何映射时，回落的默认列表也要去掉对本组已退役的模型（V02-T18，

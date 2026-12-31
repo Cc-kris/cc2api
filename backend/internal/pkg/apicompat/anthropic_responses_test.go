@@ -1954,3 +1954,83 @@ func TestGPT61SolChatBridgeDropsSamplingAndKeepsEffort(t *testing.T) {
 		require.Equal(t, effort, out.Reasoning.Effort)
 	}
 }
+
+func TestHaiku55ResponsesThinkingAndSampling(t *testing.T) {
+	temperature := 0.7
+	_, err := ResponsesToAnthropicRequest(&ResponsesRequest{
+		Model:       "claude-haiku-5-5",
+		Input:       json.RawMessage(`"hello"`),
+		Temperature: &temperature,
+	})
+	require.ErrorContains(t, err, "temperature")
+
+	for _, topP := range []float64{0.5, 0.995, 1} {
+		v := topP
+		_, err = ResponsesToAnthropicRequest(&ResponsesRequest{
+			Model: "claude-haiku-5-5",
+			Input: json.RawMessage(`"hello"`),
+			TopP:  &v,
+		})
+		require.ErrorContains(t, err, "top_p", "top_p=%v", topP)
+	}
+
+	_, err = ResponsesToAnthropicRequest(&ResponsesRequest{
+		Model:     "claude-haiku-5-5",
+		Input:     json.RawMessage(`"hello"`),
+		Reasoning: &ResponsesReasoning{Effort: "minimal"},
+	})
+	require.ErrorContains(t, err, "reasoning effort")
+
+	temperature = 1
+	topP := 0.99
+	outTemp, err := ResponsesToAnthropicRequest(&ResponsesRequest{
+		Model:       "claude-haiku-5-5",
+		Input:       json.RawMessage(`"hello"`),
+		Temperature: &temperature,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, outTemp.Temperature)
+	require.Equal(t, 1.0, *outTemp.Temperature)
+	require.Equal(t, "adaptive", outTemp.Thinking.Type)
+	require.Equal(t, "medium", outTemp.OutputConfig.Effort)
+
+	outTopP, err := ResponsesToAnthropicRequest(&ResponsesRequest{
+		Model: "claude-haiku-5-5",
+		Input: json.RawMessage(`"hello"`),
+		TopP:  &topP,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, outTopP.TopP)
+	require.Equal(t, 0.99, *outTopP.TopP)
+	require.Nil(t, outTopP.Temperature)
+
+	_, err = ResponsesToAnthropicRequest(&ResponsesRequest{
+		Model:       "claude-haiku-5-5",
+		Input:       json.RawMessage(`"hello"`),
+		Temperature: &temperature,
+		TopP:        &topP,
+	})
+	require.ErrorContains(t, err, "together")
+
+	outNone, err := ResponsesToAnthropicRequest(&ResponsesRequest{
+		Model:     "claude-haiku-5-5",
+		Input:     json.RawMessage(`"hello"`),
+		Reasoning: &ResponsesReasoning{Effort: "none"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "disabled", outNone.Thinking.Type)
+	require.Equal(t, "low", outNone.OutputConfig.Effort)
+
+	// Sonnet 5.5 keeps [0.99, 1] range unaffected by Haiku 5.5 strict top_p=0.99 rule.
+	for _, sonnetTopP := range []float64{0.99, 0.995, 1} {
+		v := sonnetTopP
+		outSonnet, err := ResponsesToAnthropicRequest(&ResponsesRequest{
+			Model: "claude-sonnet-5-5",
+			Input: json.RawMessage(`"hello"`),
+			TopP:  &v,
+		})
+		require.NoError(t, err, "sonnet top_p=%v", sonnetTopP)
+		require.NotNil(t, outSonnet.TopP)
+		require.Equal(t, sonnetTopP, *outSonnet.TopP)
+	}
+}

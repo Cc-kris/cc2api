@@ -161,6 +161,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	parsedReq, err := service.ParseGatewayRequest(body, domain.PlatformAnthropic)
 	if err != nil {
+		if errors.Is(err, service.ErrHaiku55TopPInvalid) {
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
 		logRequestBodyParseFailure(reqLog, body, err)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
@@ -237,39 +241,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	routingStart := time.Now()
 
-	// 0. 检查wait队列是否已满
-	maxWait := service.CalculateMaxWait(subject.Concurrency)
-	canWait, err := h.concurrencyHelper.IncrementWaitCount(c.Request.Context(), subject.UserID, maxWait)
-	waitCounted := false
-	if err != nil {
-		reqLog.Warn("gateway.user_wait_counter_increment_failed", zap.Error(err))
-		// On error, allow request to proceed
-	} else if !canWait {
-		reqLog.Info("gateway.user_wait_queue_full", zap.Int("max_wait", maxWait))
-		h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", "Too many pending requests, please retry later")
-		return
-	}
-	if err == nil && canWait {
-		waitCounted = true
-	}
-	// Ensure we decrement if we exit before acquiring the user slot.
-	defer func() {
-		if waitCounted {
-			h.concurrencyHelper.DecrementWaitCount(c.Request.Context(), subject.UserID)
-		}
-	}()
-
 	// 1. 首先获取用户并发槽位
 	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted)
 	if err != nil {
 		reqLog.Warn("gateway.user_slot_acquire_failed", zap.Error(err))
 		h.handleConcurrencyError(c, err, "user", streamStarted)
 		return
-	}
-	// User slot acquired: no longer waiting in the queue.
-	if waitCounted {
-		h.concurrencyHelper.DecrementWaitCount(c.Request.Context(), subject.UserID)
-		waitCounted = false
 	}
 	// 在请求结束或 Context 取消时确保释放槽位，避免客户端断开造成泄漏
 	userReleaseFunc = wrapReleaseOnDone(c.Request.Context(), userReleaseFunc)
@@ -360,16 +337,20 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		c.Request = c.Request.WithContext(service.WithProfitVetoBudget(c.Request.Context()))
 		fs := NewFailoverState(h.maxAccountSwitchesGemini, hasBoundSession).WithAnyErrorFailover(c.Request.Context(), h.cfg)
 
-		// 单账号分组提前设置 SingleAccountRetry 标记，让 Service 层首次 503 就不设模型限流标记。
-		// 避免单账号分组收到 503 (MODEL_CAPACITY_EXHAUSTED) 时设 29s 限流，导致后续请求连续快速失败。
-		if h.gatewayService.IsSingleAntigravityAccountGroup(c.Request.Context(), apiKey.GroupID) {
-			ctx := service.WithSingleAccountRetry(c.Request.Context(), true, h.metadataBridgeEnabled())
-			c.Request = c.Request.WithContext(ctx)
-		}
+		// 单账号分组首次 503 就不设模型限流标记，避免设 29s 限流导致后续请求连续快速失败；
+		// 是否单账号分组在 antigravity 账号遇到 503 或模型限流预检查时才判定。
+		c.Request = c.Request.WithContext(h.gatewayService.WithSingleAntigravityAccountGroupProbe(c.Request.Context(), apiKey.GroupID))
 
 		for {
+			if clientDisconnectedBeforeCommit(c) {
+				return
+			}
 			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, sessionKey, selectionModel, fs.FailedAccountIDs, "", int64(0)) // Gemini 不使用会话限制
 			if err != nil {
+				if clientDisconnectedBeforeCommit(c) {
+					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
+					return
+				}
 				if len(fs.FailedAccountIDs) == 0 {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 					reqLog.Warn("gateway.select_account_no_available",
@@ -389,6 +370,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					c.Request = c.Request.WithContext(ctx)
 					continue
 				case FailoverCanceled:
+					markGatewayClientCanceledStatus(c)
 					return
 				default: // FailoverExhausted
 					if fs.LastFailoverErr != nil {
@@ -432,7 +414,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					return
 				}
 				accountWaitCounted := false
-				canWait, err := h.concurrencyHelper.IncrementAccountWaitCount(c.Request.Context(), account.ID, selection.WaitPlan.MaxWaiting)
+				canWait, counted, err := h.concurrencyHelper.TryIncrementAccountWaitCount(c.Request.Context(), account.ID, selection.WaitPlan.MaxWaiting)
 				if err != nil {
 					reqLog.Warn("gateway.account_wait_counter_increment_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				} else if !canWait {
@@ -440,12 +422,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.Int64("account_id", account.ID),
 						zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
 					)
-					h.handleStreamingAwareError(c, http.StatusTooManyRequests, "rate_limit_error", "Too many pending requests, please retry later", streamStarted)
+					h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "Too many pending requests, please retry later", streamStarted)
 					return
 				}
-				if err == nil && canWait {
-					accountWaitCounted = true
-				}
+				accountWaitCounted = counted
 				releaseWait := func() {
 					if accountWaitCounted {
 						h.concurrencyHelper.DecrementAccountWaitCount(c.Request.Context(), account.ID)
@@ -485,7 +465,17 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := c.Writer.Size()
 			if account.Platform == service.PlatformAntigravity {
-				result, err = h.antigravityGatewayService.ForwardGemini(requestCtx, c, account, reqModel, "generateContent", reqStream, body, hasBoundSession)
+				result, err = h.antigravityGatewayService.ForwardGemini(
+					requestCtx,
+					c,
+					account,
+					reqModel,
+					"generateContent",
+					reqStream,
+					body,
+					hasBoundSession,
+					service.WithForwardGeminiSession(derefGroupID(apiKey.GroupID), sessionKey),
+				)
 			} else {
 				result, err = h.geminiCompatService.Forward(requestCtx, c, account, body)
 			}
@@ -509,27 +499,28 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, service.PlatformGemini, streamStarted)
 						return
 					case FailoverCanceled:
+						markGatewayClientCanceledStatus(c)
 						return
 					}
 				}
-				wroteFallback := h.ensureForwardErrorResponse(c, streamStarted)
+				if isGatewayClientCanceled(c, err) {
+					markGatewayClientCanceledStatus(c)
+					return
+				}
+				upstreamErrorAlreadyCommunicated := gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+				wroteFallback := false
+				if !upstreamErrorAlreadyCommunicated {
+					wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
+				}
 				forwardFailedFields := []zap.Field{
 					zap.Int64("account_id", account.ID),
 					zap.String("account_name", account.Name),
 					zap.String("account_platform", account.Platform),
 					zap.Bool("fallback_error_response_written", wroteFallback),
+					zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
 					zap.Error(err),
 				}
-				if account.Proxy != nil {
-					forwardFailedFields = append(forwardFailedFields,
-						zap.Int64("proxy_id", account.Proxy.ID),
-						zap.String("proxy_name", account.Proxy.Name),
-						zap.String("proxy_host", account.Proxy.Host),
-						zap.Int("proxy_port", account.Proxy.Port),
-					)
-				} else if account.ProxyID != nil {
-					forwardFailedFields = append(forwardFailedFields, zap.Int64p("proxy_id", account.ProxyID))
-				}
+				forwardFailedFields = appendSanitizedProxyLogFields(forwardFailedFields, account)
 				reqLog.Error("gateway.forward_failed", forwardFailedFields...)
 				return
 			}
@@ -607,12 +598,15 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 	fallbackUsed := false
 
-	// 单账号分组提前设置 SingleAccountRetry 标记，让 Service 层首次 503 就不设模型限流标记。
-	// 避免单账号分组收到 503 (MODEL_CAPACITY_EXHAUSTED) 时设 29s 限流，导致后续请求连续快速失败。
-	if h.gatewayService.IsSingleAntigravityAccountGroup(c.Request.Context(), currentAPIKey.GroupID) {
-		ctx := service.WithSingleAccountRetry(c.Request.Context(), true, h.metadataBridgeEnabled())
-		c.Request = c.Request.WithContext(ctx)
-	}
+	// 单账号分组首次 503 就不设模型限流标记，避免设 29s 限流导致后续请求连续快速失败；
+	// 是否单账号分组在 antigravity 账号遇到 503 或模型限流预检查时才判定。
+	c.Request = c.Request.WithContext(h.gatewayService.WithSingleAntigravityAccountGroupProbe(c.Request.Context(), currentAPIKey.GroupID))
+
+	// 会话槽按账号维度跟踪待确认租约：仅对本次选号真实新获取/递增待确认租约的账号做失败释放，
+	// 复用已确认会话或 fail-open 时不登记释放；流式续写中已有观测用量并可能成为最终计费归属的账号
+	// 不得提前释放，直到其他账号接管最终计费或确认该账号非计费归属；成功/计费归属账号调用 ConfirmAccountSession。
+	sessionTracker := newSessionLeaseTracker(h.gatewayService, sessionKey)
+	defer sessionTracker.releaseUnserved(context.Background())
 
 	for {
 		c.Request = c.Request.WithContext(service.WithProfitVetoBudget(c.Request.Context()))
@@ -680,6 +674,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if !streamStarted || fs.LastObservedResult == nil || lastObservedAccount == nil {
 				return
 			}
+			sessionTracker.markServed(c.Request.Context(), lastObservedAccount)
 			reqLog.Warn("gateway.stream_continuation_exhausted_bill_last_observed",
 				zap.Int64("account_id", lastObservedAccount.ID),
 				zap.Int("input_tokens", fs.LastObservedResult.Usage.InputTokens),
@@ -708,8 +703,17 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				zap.Bool("has_bound_session", hasBoundSession),
 				zap.Int("failed_account_count", len(fs.FailedAccountIDs)),
 			)
+			if clientDisconnectedBeforeCommit(c) {
+				billLastObservedAttempt()
+				return
+			}
 			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), currentAPIKey.GroupID, sessionKey, selectionModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
 			if err != nil {
+				if clientDisconnectedBeforeCommit(c) {
+					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
+					billLastObservedAttempt()
+					return
+				}
 				if len(fs.FailedAccountIDs) == 0 {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 					reqLog.Warn("gateway.select_account_no_available",
@@ -730,6 +734,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					c.Request = c.Request.WithContext(ctx)
 					continue
 				case FailoverCanceled:
+					markGatewayClientCanceledStatus(c)
 					return
 				default: // FailoverExhausted
 					billLastObservedAttempt()
@@ -742,6 +747,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			account := selection.Account
+			sessionTracker.track(selection)
 			setOpsSelectedAccount(c, account.ID, account.Platform)
 
 			// [DEBUG-STICKY] 打印账号选择结果
@@ -784,7 +790,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					return
 				}
 				accountWaitCounted := false
-				canWait, err := h.concurrencyHelper.IncrementAccountWaitCount(c.Request.Context(), account.ID, selection.WaitPlan.MaxWaiting)
+				canWait, counted, err := h.concurrencyHelper.TryIncrementAccountWaitCount(c.Request.Context(), account.ID, selection.WaitPlan.MaxWaiting)
 				if err != nil {
 					reqLog.Warn("gateway.account_wait_counter_increment_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				} else if !canWait {
@@ -792,12 +798,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.Int64("account_id", account.ID),
 						zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
 					)
-					h.handleStreamingAwareError(c, http.StatusTooManyRequests, "rate_limit_error", "Too many pending requests, please retry later", streamStarted)
+					h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "Too many pending requests, please retry later", streamStarted)
 					return
 				}
-				if err == nil && canWait {
-					accountWaitCounted = true
-				}
+				accountWaitCounted = counted
 				releaseWait := func() {
 					if accountWaitCounted {
 						h.concurrencyHelper.DecrementAccountWaitCount(c.Request.Context(), account.ID)
@@ -914,7 +918,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					// Antigravity 转发路径不支持流拼接，换下一个账号
 					err = service.NewStreamContinuationUnsupportedFailover()
 				} else {
-					result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, body, hasBoundSession)
+					result, err = h.antigravityGatewayService.Forward(
+						requestCtx, c, account, body, hasBoundSession,
+						service.WithForwardGeminiSession(derefGroupID(currentAPIKey.GroupID), sessionKey),
+					)
 				}
 			} else {
 				result, err = h.gatewayService.Forward(requestCtx, c, account, parsedReq)
@@ -1000,13 +1007,17 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						}
 						prevDone := inflightDone
 						inflightDone = func() { fallbackDone(); prevDone() }
-						// 兜底重试按"直接请求兜底分组"处理：清除强制平台，允许按分组平台调度
+						// 兜底重试按"直接请求兜底分组"处理：清除强制平台，允许按分组平台调度，
+						// 并安装绑定到兜底分组的延迟单账号探针（保留显式 SingleAccountRetry 优先级）。
 						ctx := context.WithValue(c.Request.Context(), ctxkey.ForcePlatform, "")
+						ctx = h.gatewayService.WithSingleAntigravityAccountGroupProbe(ctx, fallbackAPIKey.GroupID)
 						c.Request = c.Request.WithContext(ctx)
 						currentAPIKey = fallbackAPIKey
 						currentSubscription = nil
 						fallbackUsed = true
 						retryWithFallback = true
+						// 原分组账号已确定性失败（prompt too long），先释放其待确认会话租约再走兜底分组
+						sessionTracker.releaseUnserved(c.Request.Context())
 						break
 					}
 					_ = h.antigravityGatewayService.WriteMappedClaudeError(c, account, promptTooLongErr.StatusCode, promptTooLongErr.RequestID, promptTooLongErr.Body)
@@ -1027,44 +1038,62 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					if wroteDuringForward || streamCont.Active() {
 						streamStarted = true
 					}
+					prevObservedID := fs.LastObservedAccountID
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, failoverErr, account)
-					if failoverErr.ObservedUsage != nil && fs.LastObservedAccountID == account.ID {
+					if failoverErr.ObservedUsage != nil && fs.LastObservedResult != nil && fs.LastObservedAccountID == account.ID {
 						lastObservedAccount = account
+						if prevObservedID != 0 && prevObservedID != account.ID {
+							sessionTracker.release(c.Request.Context(), prevObservedID)
+						}
 					}
 					switch action {
 					case FailoverContinue:
+						// 若当前账号已有观测用量并仍是最终计费候选归属，暂不提前释放其会话槽；
+						// 直到后续账号接管计费或最终确认非计费归属时再释放。
+						if fs.LastObservedResult == nil || fs.LastObservedAccountID != account.ID {
+							sessionTracker.release(c.Request.Context(), account.ID)
+						}
 						continue
 					case FailoverExhausted:
 						billLastObservedAttempt()
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, account.Platform, streamStarted)
 						return
 					case FailoverCanceled:
+						markGatewayClientCanceledStatus(c)
 						billLastObservedAttempt()
 						return
 					}
 				}
-				wroteFallback := h.ensureForwardErrorResponse(c, streamStarted)
+				if isGatewayClientCanceled(c, err) {
+					markGatewayClientCanceledStatus(c)
+					if result != nil {
+						sessionTracker.markServed(c.Request.Context(), account)
+						submitUsage(result)
+					} else {
+						billLastObservedAttempt()
+					}
+					return
+				}
+				upstreamErrorAlreadyCommunicated := gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+				wroteFallback := false
+				if !upstreamErrorAlreadyCommunicated {
+					wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
+				}
 				forwardFailedFields := []zap.Field{
 					zap.Int64("account_id", account.ID),
 					zap.String("account_name", account.Name),
 					zap.String("account_platform", account.Platform),
 					zap.Bool("fallback_error_response_written", wroteFallback),
+					zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
 					zap.Error(err),
 				}
-				if account.Proxy != nil {
-					forwardFailedFields = append(forwardFailedFields,
-						zap.Int64("proxy_id", account.Proxy.ID),
-						zap.String("proxy_name", account.Proxy.Name),
-						zap.String("proxy_host", account.Proxy.Host),
-						zap.Int("proxy_port", account.Proxy.Port),
-					)
-				} else if account.ProxyID != nil {
-					forwardFailedFields = append(forwardFailedFields, zap.Int64p("proxy_id", account.ProxyID))
-				}
+				forwardFailedFields = appendSanitizedProxyLogFields(forwardFailedFields, account)
 				reqLog.Error("gateway.forward_failed", forwardFailedFields...)
 				// Forward 与错误一起返回的部分结果：流中断前上游已计量的 usage 照常入账。
 				// 失败转移错误（含续写中断）恒定 result=nil，已在上面的分支处理，不会走到这里重复计费。
 				if result != nil {
+					// 上游已接受并计量本次会话（流中断），确认并保留该账号会话槽
+					sessionTracker.markServed(c.Request.Context(), account)
 					submitUsage(result)
 				} else {
 					// 续写尝试以普通错误结束且自身没有观测用量：按最后一个有用量的续写中断尝试收费。
@@ -1093,6 +1122,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 
+			// 转发成功，确认并保留当前账号会话槽（同时由 defer 释放先前未计费候选账号的待确认租约）
+			sessionTracker.markServed(c.Request.Context(), account)
 			submitUsage(result)
 			return
 		}
@@ -1712,10 +1743,10 @@ func (h *GatewayHandler) calculateSubscriptionRemaining(group *service.Group, su
 	return min
 }
 
-// handleConcurrencyError handles concurrency-related errors with proper 429 response
+// handleConcurrencyError handles concurrency-related acquire errors.
 func (h *GatewayHandler) handleConcurrencyError(c *gin.Context, err error, slotType string, streamStarted bool) {
-	h.handleStreamingAwareError(c, http.StatusTooManyRequests, "rate_limit_error",
-		fmt.Sprintf("Concurrency limit exceeded for %s, please retry later", slotType), streamStarted)
+	status, errType, code, message := concurrencyErrorResponse(err, slotType)
+	h.handleStreamingAwareErrorWithCode(c, status, errType, code, message, streamStarted)
 }
 
 func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, platform string, streamStarted bool) {
@@ -1786,17 +1817,24 @@ func (h *GatewayHandler) mapUpstreamError(statusCode int) (int, string, string) 
 
 // handleStreamingAwareError handles errors that may occur after streaming has started
 func (h *GatewayHandler) handleStreamingAwareError(c *gin.Context, status int, errType, message string, streamStarted bool) {
+	h.handleStreamingAwareErrorWithCode(c, status, errType, "", message, streamStarted)
+}
+
+func (h *GatewayHandler) handleStreamingAwareErrorWithCode(c *gin.Context, status int, errType, code, message string, streamStarted bool) {
 	if streamStarted {
 		// 响应状态码已固化为 200（ping/部分数据已 flush），错误只能就地以 SSE 帧回传。
 		// 标记本次流内错误，供 ops_error_logger 补记——否则该中间件按 status>=400 采集，
 		// 这类挂在 200 流上的失败（如并发限流回退）不会进错误看板。
 		service.MarkOpsStreamError(c, errType, message, status)
+		if service.IsResponseCommitted(c) {
+			return
+		}
 
 		// /v1/responses 的严格 SDK（Codex CLI）要求终止事件必须属于
 		// response.completed/failed/incomplete/cancelled 集合。
 		// Anthropic-backed Responses 路径同样会因为通用 error 帧被拒。
 		if inboundIsResponses(c) {
-			if writeResponsesFailedSSE(c, errType, message) {
+			if writeResponsesFailedSSE(c, errType, code, message) {
 				return
 			}
 		}
@@ -1804,25 +1842,38 @@ func (h *GatewayHandler) handleStreamingAwareError(c *gin.Context, status int, e
 		flusher, ok := c.Writer.(http.Flusher)
 		if ok {
 			// SSE 错误事件固定 schema，使用 Quote 直拼可避免额外 Marshal 分配。
-			errorEvent := `data: {"type":"error","error":{"type":` + strconv.Quote(errType) + `,"message":` + strconv.Quote(message) + `}}` + "\n\n"
+			errorCode := ""
+			if code != "" {
+				errorCode = `,"code":` + strconv.Quote(code)
+			}
+			errorEvent := `data: {"type":"error","error":{"type":` + strconv.Quote(errType) + errorCode + `,"message":` + strconv.Quote(message) + `}}` + "\n\n"
 			if _, err := fmt.Fprint(c.Writer, errorEvent); err != nil {
 				_ = c.Error(err)
 			}
 			flusher.Flush()
+			service.MarkResponseCommitted(c)
 		}
 		return
 	}
 
 	// Normal case: return JSON response with proper status code
-	h.errorResponse(c, status, errType, message)
+	h.errorResponseWithCode(c, status, errType, code, message)
 }
 
 // ensureForwardErrorResponse 在 Forward 返回错误但尚未写响应时补写统一错误响应。
 // Writer 已被写过时（ping 已 flush）走 streamStarted 分支，
 // 让 handleStreamingAwareError 通过 SSE 发协议合规的终止事件，
 // 否则下游收到的就是 silent EOF。
+// 客户端已断开时不补写，响应未提交则标记 499。
 func (h *GatewayHandler) ensureForwardErrorResponse(c *gin.Context, streamStarted bool) bool {
-	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
+	if c == nil || c.Writer == nil {
+		return false
+	}
+	if c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled) {
+		markGatewayClientCanceledStatus(c)
+		return false
+	}
+	if service.IsResponseCommitted(c) {
 		return false
 	}
 	if c.Writer.Written() {
@@ -1830,6 +1881,140 @@ func (h *GatewayHandler) ensureForwardErrorResponse(c *gin.Context, streamStarte
 	}
 	h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", "Upstream request failed", streamStarted)
 	return true
+}
+
+// gatewayForwardErrorAlreadyCommunicated reports whether a Forward implementation
+// has already written a complete error response to the client before returning
+// an error to the handler.
+//
+// This is intentionally narrower than "writer size changed": a stream may have
+// only emitted keepalive pings or partial data, in which case the handler still
+// needs to append a protocol-level terminal error. Non-SSE output from Forward
+// is different: service-level helpers such as handleErrorResponse/writeClaudeError
+// already wrote the client-visible JSON body, so adding the generic streaming
+// fallback would corrupt the response by appending a second `data: ...` frame.
+func gatewayForwardErrorAlreadyCommunicated(c *gin.Context, writerSizeBeforeForward int, err error) bool {
+	if err == nil || c == nil || c.Writer == nil {
+		return false
+	}
+	if c.Writer.Size() == writerSizeBeforeForward {
+		return false
+	}
+
+	contentType := strings.ToLower(strings.TrimSpace(c.Writer.Header().Get("Content-Type")))
+	if contentType == "" {
+		return false
+	}
+	return !strings.Contains(contentType, "text/event-stream")
+}
+
+func clientDisconnectedBeforeCommit(c *gin.Context) bool {
+	if !failoverClientGone(c) {
+		return false
+	}
+	markGatewayClientCanceledStatus(c)
+	return true
+}
+
+func isGatewayClientCanceled(c *gin.Context, err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	return c != nil && c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled)
+}
+
+func markGatewayClientCanceledStatus(c *gin.Context) {
+	if c != nil && !c.Writer.Written() && !service.IsResponseCommitted(c) {
+		c.Status(statusClientClosedRequest)
+		c.Writer.WriteHeaderNow()
+	}
+}
+
+type sessionLeaseEntry struct {
+	account *service.Account
+	leases  int
+	served  bool
+}
+
+// sessionLeaseTracker 按账号维度跟踪本次请求通过 SelectAccountWithLoadAwareness 获取的
+// 待确认会话槽租约，确保：
+//   - 仅释放本次真实持有待确认租约的账号（复用已确认会话或 fail-open 时不释放）；
+//   - 确认并保留最终服务/计费归属账号的会话槽（包括流式续写耗尽后按最后观测尝试计费的账号）；
+//   - 其他未成为最终计费归属的候选账号在明确放弃或请求结束时对称释放。
+type sessionLeaseTracker struct {
+	gw        *service.GatewayService
+	sessionID string
+	entries   map[int64]*sessionLeaseEntry
+}
+
+func newSessionLeaseTracker(gw *service.GatewayService, sessionID string) *sessionLeaseTracker {
+	return &sessionLeaseTracker{
+		gw:        gw,
+		sessionID: sessionID,
+		entries:   make(map[int64]*sessionLeaseEntry),
+	}
+}
+
+func (t *sessionLeaseTracker) track(selection *service.AccountSelectionResult) {
+	if t == nil || selection == nil || selection.Account == nil || !selection.SessionLeaseAcquired {
+		return
+	}
+	entry, ok := t.entries[selection.Account.ID]
+	if !ok {
+		t.entries[selection.Account.ID] = &sessionLeaseEntry{
+			account: selection.Account,
+			leases:  1,
+		}
+		return
+	}
+	entry.account = selection.Account
+	if !entry.served {
+		entry.leases++
+	}
+}
+
+func (t *sessionLeaseTracker) release(ctx context.Context, accountID int64) {
+	if t == nil || t.gw == nil {
+		return
+	}
+	entry, ok := t.entries[accountID]
+	if !ok || entry.served {
+		return
+	}
+	for i := 0; i < entry.leases; i++ {
+		t.gw.ReleaseAccountSession(ctx, entry.account, t.sessionID)
+	}
+	delete(t.entries, accountID)
+}
+
+func (t *sessionLeaseTracker) markServed(ctx context.Context, account *service.Account) {
+	if t == nil || t.gw == nil || account == nil {
+		return
+	}
+	entry, ok := t.entries[account.ID]
+	if !ok {
+		return
+	}
+	if !entry.served {
+		entry.served = true
+		entry.leases = 0
+		t.gw.ConfirmAccountSession(ctx, entry.account, t.sessionID)
+	}
+}
+
+func (t *sessionLeaseTracker) releaseUnserved(ctx context.Context) {
+	if t == nil || t.gw == nil {
+		return
+	}
+	for accountID, entry := range t.entries {
+		if entry.served {
+			continue
+		}
+		for i := 0; i < entry.leases; i++ {
+			t.gw.ReleaseAccountSession(ctx, entry.account, t.sessionID)
+		}
+		delete(t.entries, accountID)
+	}
 }
 
 // checkClaudeCodeVersion 检查 Claude Code 客户端版本是否满足版本要求
@@ -1878,12 +2063,20 @@ func (h *GatewayHandler) checkClaudeCodeVersion(c *gin.Context) bool {
 
 // errorResponse 返回Claude API格式的错误响应
 func (h *GatewayHandler) errorResponse(c *gin.Context, status int, errType, message string) {
+	h.errorResponseWithCode(c, status, errType, "", message)
+}
+
+func (h *GatewayHandler) errorResponseWithCode(c *gin.Context, status int, errType, code, message string) {
+	errorObject := gin.H{
+		"type":    errType,
+		"message": message,
+	}
+	if code != "" {
+		errorObject["code"] = code
+	}
 	c.JSON(status, gin.H{
-		"type": "error",
-		"error": gin.H{
-			"type":    errType,
-			"message": message,
-		},
+		"type":  "error",
+		"error": errorObject,
 	})
 }
 
@@ -1932,6 +2125,10 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 
 	parsedReq, err := service.ParseGatewayRequest(body, domain.PlatformAnthropic)
 	if err != nil {
+		if errors.Is(err, service.ErrHaiku55TopPInvalid) {
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
 		logRequestBodyParseFailure(reqLog, body, err)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
@@ -1996,6 +2193,8 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	}
 
 	// 转发请求（不记录使用量）
+	// 注意：CountTokens 通过 SelectAccountForModel 选号，不注册会话数量限制槽位；
+	// 转发失败时绝不可调用 ReleaseAccountSession，以免误删同会话 Messages 已建立的有效会话。
 	if err := h.gatewayService.ForwardCountTokens(c.Request.Context(), c, account, parsedReq); err != nil {
 		reqLog.Error("gateway.count_tokens_forward_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		// 错误响应已在 ForwardCountTokens 中处理

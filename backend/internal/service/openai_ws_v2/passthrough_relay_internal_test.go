@@ -45,8 +45,11 @@ func TestRunClientToUpstream_ErrorPaths(t *testing.T) {
 		runClientToUpstream(
 			context.Background(),
 			newPassthroughTestFrameConn(nil, true),
+			nil,
+			nil,
 			func(_ coderws.MessageType, _ []byte) error { return nil },
 			func() {},
+			nil,
 			nil,
 			nil,
 			exitCh,
@@ -65,8 +68,11 @@ func TestRunClientToUpstream_ErrorPaths(t *testing.T) {
 			newPassthroughTestFrameConn([]passthroughTestFrame{
 				{msgType: coderws.MessageText, payload: []byte(`{"x":1}`)},
 			}, true),
+			nil,
+			nil,
 			func(_ coderws.MessageType, _ []byte) error { return errors.New("boom") },
 			func() {},
+			nil,
 			nil,
 			nil,
 			exitCh,
@@ -87,9 +93,12 @@ func TestRunClientToUpstream_ErrorPaths(t *testing.T) {
 			newPassthroughTestFrameConn([]passthroughTestFrame{
 				{msgType: coderws.MessageText, payload: []byte(`{"x":1}`)},
 			}, true),
+			nil,
+			nil,
 			func(_ coderws.MessageType, _ []byte) error { return nil },
 			func() {},
 			forwarded,
+			nil,
 			func(event RelayTraceEvent) {
 				traces = append(traces, event)
 			},
@@ -121,7 +130,11 @@ func TestRunUpstreamToClient_ErrorAndDropPaths(t *testing.T) {
 			nil,
 			nil,
 			nil,
+			nil,
+			nil,
+			nil,
 			drop,
+			nil,
 			nil,
 			nil,
 			func() {},
@@ -151,7 +164,11 @@ func TestRunUpstreamToClient_ErrorAndDropPaths(t *testing.T) {
 			nil,
 			nil,
 			nil,
+			nil,
+			nil,
+			nil,
 			drop,
+			nil,
 			nil,
 			nil,
 			func() {},
@@ -184,7 +201,11 @@ func TestRunUpstreamToClient_ErrorAndDropPaths(t *testing.T) {
 			nil,
 			nil,
 			nil,
+			nil,
+			nil,
+			nil,
 			drop,
+			nil,
 			nil,
 			dropped,
 			func() {},
@@ -207,7 +228,7 @@ func TestRunIdleWatchdog_NoTimeoutWhenDisabled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	go runIdleWatchdog(ctx, time.Now, 0, lastActivity, nil, exitCh)
+	go runIdleWatchdog(ctx, time.Now, 0, lastActivity, nil, nil, exitCh)
 	select {
 	case <-exitCh:
 		t.Fatal("unexpected idle timeout signal")

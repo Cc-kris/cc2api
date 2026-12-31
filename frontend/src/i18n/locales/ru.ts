@@ -820,6 +820,7 @@ export default {
     },
     "costDetails": "Расход средств",
     "resetNow": "Сейчас",
+    "resetPending": "Ожидает обновления",
     "tokenDetails": "Token Breakdown скачать",
     "cacheTtlOverriddenHint": "Cache TTL Овертайд включен",
     "cacheTtlOverriddenLabel": "TTL Override",
@@ -1533,6 +1534,57 @@ export default {
           "showQuota": "Показывать использование квоты клиентам",
           "showQuotaHint": "Показывать использование квоты и время сброса в статусе каналов при наличии данных. Доступ к статусу каналов управляется отдельным переключателем."
         }
+      },
+      "scheduling": {
+        "oauthSchedulingRateMultiplier": "Эталонный коэффициент выбора OAuth",
+        "oauthSchedulingRateMultiplierHint": "Оставьте пустым, чтобы использовать собственный коэффициент биллинга каждого OAuth-аккаунта. Явный 0 разрешён; отрицательные значения и NaN отклоняются. Используется строго как ориентир ранжирования в стандартном и расширенном планировании, но не как фактическая ставка биллинга.",
+        "oauthSchedulingRateMultiplierInvalid": "Эталонный коэффициент выбора OAuth должен быть конечным неотрицательным числом (0 разрешён) или пустым для использования коэффициента аккаунта."
+      },
+      "webSearchEmulation": {
+        "title": "Эмуляция Web Search",
+        "description": "Эмулирует web_search через сторонние поисковые системы для аккаунтов Anthropic и OpenAI API Key, не поддерживающих его нативно",
+        "enabled": "Включить эмуляцию Web Search",
+        "enabledHint": "Глобальный переключатель. При отключении эмуляция Web Search неактивна для всех каналов и аккаунтов.",
+        "providers": "Провайдеры поиска",
+        "addProvider": "Добавить провайдера",
+        "providerType": "Тип провайдера",
+        "apiKey": "API-ключ",
+        "apiKeyPlaceholder": "Введите API-ключ",
+        "apiKeyConfigured": "Настроен",
+        "showApiKey": "Показать",
+        "hideApiKey": "Скрыть",
+        "copyApiKey": "Копировать",
+        "copied": "Скопировано",
+        "quotaLimit": "Лимит квоты",
+        "quotaLimitHint": "Оставьте пустым для безлимита; если указано, должно быть > 0",
+        "quotaLimitMustBePositive": "Лимит квоты должен быть больше 0",
+        "subscribedAt": "Дата подписки",
+        "subscribedAtHint": "Квота сбрасывается ежемесячно с этой даты; оставьте пустым, чтобы отключить автосброс",
+        "quotaUsage": "Использование",
+        "resetUsage": "Сбросить",
+        "resetUsageConfirm": "Сбросить счётчик использования для этого провайдера?",
+        "resetUsageSuccess": "Счётчик использования сброшен",
+        "proxy": "Прокси",
+        "removeProvider": "Удалить",
+        "noProviders": "Провайдеры поиска не настроены",
+        "test": "Тест",
+        "testDefaultQuery": "Главные мировые события этого года",
+        "testing": "Поиск...",
+        "testResultTitle": "Результаты поиска",
+        "testResultProvider": "Провайдер",
+        "testNoResults": "Ничего не найдено"
+      }
+    },
+    "ops": {
+      "settings": {
+        "openaiQuotaAutoPause": "Автопауза по квоте аккаунтов OpenAI",
+        "openaiQuotaAutoPauseHint": "Когда использование 5h / 7d аккаунта OpenAI достигает порога, планировщик автоматически пропускает его и возобновляет после сброса окна. Порог конкретного аккаунта имеет приоритет над глобальным значением.",
+        "openaiQuotaAutoPauseDefault5h": "Глобальный порог использования 5h (%)",
+        "openaiQuotaAutoPauseDefault7d": "Глобальный порог использования 7d (%)",
+        "openaiQuotaAutoPauseThresholdHint": "Значение 0–100; оставьте пустым или 0, чтобы отключить глобальный порог по умолчанию.",
+        "validation": {
+          "openaiQuotaAutoPauseRange": "Порог автопаузы квоты OpenAI должен быть от 0 до 100"
+        }
       }
     },
     "backup": {
@@ -1695,6 +1747,20 @@ export default {
     },
     "accounts": {
       "vertexGeminiLabel": "Agent Platform (Vertex)",
+      "anthropic": {
+        "webSearchEmulation": "Эмуляция Web Search",
+        "webSearchEmulationDesc": "Выберите, как этот аккаунт API Key обрабатывает подходящие запросы Messages web_search. При включённой эмуляции шлюз использует настроенного провайдера поиска. При наследовании применяется настройка канала.",
+        "webSearchDefault": "Наследовать настройку канала",
+        "webSearchEnabled": "Включено",
+        "webSearchDisabled": "Отключено"
+      },
+      "autoPause5hThreshold": "Порог использования 5h (%)",
+      "autoPause7dThreshold": "Порог использования 7d (%)",
+      "autoPauseThresholdHint": "Оставьте пустым или укажите 0 для использования глобального порога по умолчанию (в настройках Ops); конкретное значение переопределяет глобальный порог. При достижении порога аккаунт только пропускается планировщиком без изменения schedulable.",
+      "autoPause5hDisabled": "Отключить автопаузу 5h",
+      "autoPause7dDisabled": "Отключить автопаузу 7d",
+      "autoPauseDisabledHint": "При включении пороги автопаузы уровня аккаунта и глобальные пороги для данного окна игнорируются; независимые правила планирования, такие как автоматическое использование карт сброса, продолжают действовать.",
+      "autoPauseThresholdInvalid": "Пороги использования для автопаузы должны быть в диапазоне от 0% до 100%.",
       "gemini": {
         "explicitCache": {
           "upstreamLabel": "Upstream поддерживает явное кэширование контекста",
@@ -1909,6 +1975,9 @@ export default {
         "cacheReadMultiplier": "Множитель чтения из кэша"
       },
       "form": {
+        "webSearchEmulation": "Эмуляция Web Search",
+        "webSearchEmulationHint": "⚠️ При включении аккаунты API Key в группах {platform} этого канала будут перехватывать запросы web_search (кроме OAuth/setup-token; отключение на уровне аккаунта имеет приоритет). Используйте с осторожностью.",
+        "webSearchEmulationGlobalDisabled": "Сначала включите глобальный переключатель в разделе Настройки → Шлюз → Эмуляция Web Search",
         "timePricing": "Множители времени суток и уровня сервиса",
         "timePricingHint": "Интервалы замкнуты слева и открыты справа; при отсутствии совпадения множитель равен 1."
       }

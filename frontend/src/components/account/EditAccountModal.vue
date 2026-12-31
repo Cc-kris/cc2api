@@ -2489,6 +2489,87 @@
         </div>
       </div>
 
+      <!-- OpenAI 账号级 5h/7d 自动暂停配额阈值与独立豁免 -->
+      <div
+        v-if="account?.platform === 'openai'"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600 space-y-4"
+      >
+        <div class="space-y-2">
+          <div class="flex items-center justify-between">
+            <label class="input-label mb-0">{{ t('admin.accounts.autoPause5hDisabled') }}</label>
+            <button
+              type="button"
+              @click="autoPause5hDisabled = !autoPause5hDisabled; autoPause5hDisabledDirty = true"
+              :class="[
+                'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+                autoPause5hDisabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+              ]"
+              data-testid="auto-pause-5h-disabled"
+            >
+              <span
+                :class="[
+                  'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+                  autoPause5hDisabled ? 'translate-x-5' : 'translate-x-0'
+                ]"
+              />
+            </button>
+          </div>
+          <p class="input-hint">{{ t('admin.accounts.autoPauseDisabledHint') }}</p>
+        </div>
+        <div>
+          <label class="input-label">{{ t('admin.accounts.autoPause5hThreshold') }}</label>
+          <input
+            v-model.number="autoPause5hThreshold"
+            type="number"
+            min="0"
+            max="100"
+            step="0.1"
+            class="input"
+            :disabled="autoPause5hDisabled"
+            data-testid="auto-pause-5h-threshold"
+            @input="autoPause5hThresholdDirty = true"
+          />
+          <p class="input-hint">{{ t('admin.accounts.autoPauseThresholdHint') }}</p>
+        </div>
+        <div class="space-y-2">
+          <div class="flex items-center justify-between">
+            <label class="input-label mb-0">{{ t('admin.accounts.autoPause7dDisabled') }}</label>
+            <button
+              type="button"
+              @click="autoPause7dDisabled = !autoPause7dDisabled; autoPause7dDisabledDirty = true"
+              :class="[
+                'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+                autoPause7dDisabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+              ]"
+              data-testid="auto-pause-7d-disabled"
+            >
+              <span
+                :class="[
+                  'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+                  autoPause7dDisabled ? 'translate-x-5' : 'translate-x-0'
+                ]"
+              />
+            </button>
+          </div>
+          <p class="input-hint">{{ t('admin.accounts.autoPauseDisabledHint') }}</p>
+        </div>
+        <div>
+          <label class="input-label">{{ t('admin.accounts.autoPause7dThreshold') }}</label>
+          <input
+            v-model.number="autoPause7dThreshold"
+            type="number"
+            min="0"
+            max="100"
+            step="0.1"
+            class="input"
+            :disabled="autoPause7dDisabled"
+            data-testid="auto-pause-7d-threshold"
+            @input="autoPause7dThresholdDirty = true"
+          />
+          <p class="input-hint">{{ t('admin.accounts.autoPauseThresholdHint') }}</p>
+        </div>
+      </div>
+
       <!-- 配额控制 (Anthropic OAuth/SetupToken: 亲和 + 窗口费用 + 会话 + RPM 等) -->
       <div
         v-if="account?.platform === 'anthropic' && (account?.type === 'oauth' || account?.type === 'setup-token')"
@@ -3043,6 +3124,12 @@ import {
   type OpenAIImageSizeTier
 } from '@/components/account/openaiImageSizeTiers'
 import { applyUpstreamRequestIdHeader, isValidUpstreamRequestIdHeader, readUpstreamRequestIdHeader } from '@/utils/upstreamRequestIdHeader'
+import {
+  parseQuotaDisabledExtra,
+  parseQuotaThresholdExtra,
+  percentToQuotaThreshold,
+  quotaThresholdToPercent
+} from '@/utils/quotaThreshold'
 import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
@@ -3332,6 +3419,14 @@ const grokMediaError = ref('')
 let grokMediaVersion = 0
 const interceptWarmupRequests = ref(false)
 const autoPauseOnExpired = ref(false)
+const autoPause5hThreshold = ref<number | string | null>(null)
+const autoPause7dThreshold = ref<number | string | null>(null)
+const autoPause5hDisabled = ref(false)
+const autoPause7dDisabled = ref(false)
+const autoPause5hThresholdDirty = ref(false)
+const autoPause7dThresholdDirty = ref(false)
+const autoPause5hDisabledDirty = ref(false)
+const autoPause7dDisabledDirty = ref(false)
 const autoResetCreditEnabled = ref(false)
 const autoResetCredit5hThreshold = ref(100)
 const autoResetCredit7dThreshold = ref(100)
@@ -4066,6 +4161,23 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   const credentials = newAccount.credentials as Record<string, unknown> | undefined
   interceptWarmupRequests.value = credentials?.intercept_warmup_requests === true
   autoPauseOnExpired.value = newAccount.auto_pause_on_expired === true
+  {
+    const pauseExtra = newAccount.extra as Record<string, unknown> | undefined
+    autoPause5hThreshold.value = quotaThresholdToPercent(
+      parseQuotaThresholdExtra(pauseExtra?.auto_pause_5h_threshold),
+      { positiveOnly: true }
+    )
+    autoPause7dThreshold.value = quotaThresholdToPercent(
+      parseQuotaThresholdExtra(pauseExtra?.auto_pause_7d_threshold),
+      { positiveOnly: true }
+    )
+    autoPause5hDisabled.value = parseQuotaDisabledExtra(pauseExtra?.auto_pause_5h_disabled)
+    autoPause7dDisabled.value = parseQuotaDisabledExtra(pauseExtra?.auto_pause_7d_disabled)
+    autoPause5hThresholdDirty.value = false
+    autoPause7dThresholdDirty.value = false
+    autoPause5hDisabledDirty.value = false
+    autoPause7dDisabledDirty.value = false
+  }
   {
     const resetExtra = newAccount.extra as Record<string, unknown> | undefined
     autoResetCreditEnabled.value = resetExtra?.auto_reset_credit_enabled === true
@@ -5158,6 +5270,21 @@ const handleSubmit = async () => {
     }
   }
 
+  if (props.account?.platform === 'openai') {
+    const thresholdEntries: Array<[boolean, number | string | null]> = [
+      [autoPause5hThresholdDirty.value, autoPause5hThreshold.value],
+      [autoPause7dThresholdDirty.value, autoPause7dThreshold.value]
+    ]
+    for (const [isDirty, raw] of thresholdEntries) {
+      if (!isDirty) continue
+      const parsed = percentToQuotaThreshold(raw)
+      if (parsed !== null && !Number.isFinite(parsed)) {
+        appStore.showError(t('admin.accounts.autoPauseThresholdInvalid'))
+        return
+      }
+    }
+  }
+
   if (props.account?.platform === 'antigravity') {
     if (antigravityModelMappingValidationMessage.value) {
       appStore.showError(antigravityModelMappingValidationMessage.value)
@@ -5825,6 +5952,60 @@ const handleSubmit = async () => {
       }
 
       updatePayload.extra = newExtra
+    }
+
+    // OpenAI 平台级（含 setup-token）自动暂停阈值与豁免开关持久化，未修改字段保持后端原值不变
+    if (props.account.platform === 'openai') {
+      const currentExtra = (props.account.extra as Record<string, unknown>) || {}
+      const newExtra: Record<string, unknown> = {
+        ...((updatePayload.extra as Record<string, unknown> | undefined) ?? currentExtra)
+      }
+      const hasLegacyLimits =
+        Object.prototype.hasOwnProperty.call(newExtra, 'auto_pause_5h_limit') ||
+        Object.prototype.hasOwnProperty.call(newExtra, 'auto_pause_7d_limit')
+      const hasAnyDirty =
+        autoPause5hThresholdDirty.value ||
+        autoPause7dThresholdDirty.value ||
+        autoPause5hDisabledDirty.value ||
+        autoPause7dDisabledDirty.value
+
+      delete newExtra.auto_pause_5h_limit
+      delete newExtra.auto_pause_7d_limit
+
+      if (autoPause5hThresholdDirty.value) {
+        const nextAutoPause5h = percentToQuotaThreshold(autoPause5hThreshold.value)
+        if (nextAutoPause5h !== null && Number.isFinite(nextAutoPause5h) && nextAutoPause5h > 0) {
+          newExtra.auto_pause_5h_threshold = nextAutoPause5h
+        } else {
+          delete newExtra.auto_pause_5h_threshold
+        }
+      }
+      if (autoPause7dThresholdDirty.value) {
+        const nextAutoPause7d = percentToQuotaThreshold(autoPause7dThreshold.value)
+        if (nextAutoPause7d !== null && Number.isFinite(nextAutoPause7d) && nextAutoPause7d > 0) {
+          newExtra.auto_pause_7d_threshold = nextAutoPause7d
+        } else {
+          delete newExtra.auto_pause_7d_threshold
+        }
+      }
+      if (autoPause5hDisabledDirty.value) {
+        if (autoPause5hDisabled.value) {
+          newExtra.auto_pause_5h_disabled = true
+        } else {
+          delete newExtra.auto_pause_5h_disabled
+        }
+      }
+      if (autoPause7dDisabledDirty.value) {
+        if (autoPause7dDisabled.value) {
+          newExtra.auto_pause_7d_disabled = true
+        } else {
+          delete newExtra.auto_pause_7d_disabled
+        }
+      }
+
+      if (updatePayload.extra || hasAnyDirty || hasLegacyLimits) {
+        updatePayload.extra = newExtra
+      }
     }
 
     // For apikey/bedrock/service_account accounts, handle quota_limit in extra

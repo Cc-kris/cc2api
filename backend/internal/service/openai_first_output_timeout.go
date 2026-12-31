@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 )
 
@@ -39,9 +41,66 @@ func (s *OpenAIGatewayService) openAIFirstOutputTimeout(ctx context.Context) tim
 	if high, _ := ctx.Value(openAIHighEffortContextKey{}).(bool); high && s.cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds > 0 {
 		seconds = s.cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds
 	}
+	if seconds <= 0 {
+		return 0
+	}
 	return time.Duration(seconds) * time.Second
 }
-func (s *OpenAIGatewayService) guardResponsesFirstOutput(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, passthrough bool) error {
+func (s *OpenAIGatewayService) openAIFirstOutputTimeoutForEffort(reasoningEffort string) time.Duration {
+	if s == nil || s.cfg == nil {
+		return 0
+	}
+	seconds := s.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds
+	switch strings.ToLower(strings.TrimSpace(reasoningEffort)) {
+	case "high", "xhigh", "max":
+		if override := s.cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds; override > 0 {
+			seconds = override
+		}
+	}
+	if seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func (s *OpenAIGatewayService) newOpenAIFirstOutputTimeoutError(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	startTime time.Time,
+	originalModel string,
+	reasoningEffort string,
+	timeout time.Duration,
+	phase string,
+	responseHeaders http.Header,
+) *UpstreamFailoverError {
+	elapsed := time.Since(startTime)
+	logger.LegacyPrintf(
+		"service.openai_gateway",
+		"OpenAI first output timeout: account=%d model=%s effort=%s phase=%s elapsed=%s limit=%s",
+		account.ID, originalModel, reasoningEffort, phase, elapsed, timeout,
+	)
+	requestID := ""
+	if responseHeaders != nil {
+		requestID = strings.TrimSpace(responseHeaders.Get("x-request-id"))
+	}
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
+		UpstreamStatusCode: http.StatusGatewayTimeout, UpstreamRequestID: requestID,
+		Kind: "first_output_timeout", Message: "OpenAI upstream produced no semantic output before the deadline",
+		Detail: fmt.Sprintf("phase=%s elapsed_ms=%d timeout_ms=%d", phase, elapsed.Milliseconds(), timeout.Milliseconds()),
+	})
+	if s.rateLimitService != nil {
+		s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
+	}
+	return &UpstreamFailoverError{
+		StatusCode:               http.StatusGatewayTimeout,
+		ResponseBody:             []byte(`{"error":{"type":"first_output_timeout","message":"Upstream produced no output before the deadline"}}`),
+		ResponseHeaders:          cloneHeader(responseHeaders),
+		SafeToFailoverAfterWrite: true,
+	}
+}
+func (s *OpenAIGatewayService) guardResponsesFirstOutput(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, passthrough bool, canonicalModel ...string) error {
 	var idle time.Duration
 	if s.cfg != nil {
 		idle = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
@@ -84,13 +143,18 @@ func (s *OpenAIGatewayService) guardResponsesFirstOutput(ctx context.Context, re
 	if message == "" {
 		message = r.reason
 	}
-	failure := s.newOpenAIStreamFailoverError(c, account, passthrough, resp.Header.Get("x-request-id"), r.payload, message)
+	model := firstRequestedModel(canonicalModel)
+	failure := s.newOpenAIStreamFailoverErrorWithModel(c, account, passthrough, resp.Header.Get("x-request-id"), r.payload, message, model, resp.Header)
 	failure.StatusCode = r.status
 	failure.Reason = GatewayFailureReasonPreOutput
 	failure.ResponseHeaders = resp.Header.Clone()
 	// Metadata and capacity are not account health failures. Let the common
 	// handler own the sole retry budget; don't enter the internal disconnect loop.
-	failure.RetryableOnSameAccount = account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(r.status)
+	// Preserve explicit model-cooldown denials (!RetryableOnSameAccount) and
+	// OAuth 429 bounded retry windows (!SameAccountRetryDeadline.IsZero()).
+	if failure.RetryableOnSameAccount && failure.SameAccountRetryDeadline.IsZero() {
+		failure.RetryableOnSameAccount = account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(r.status)
+	}
 	// Keep the canonical error envelope produced above. Replacing it with a
 	// response.failed event loses error.type and breaks V02 failover diagnostics.
 	return failure

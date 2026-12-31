@@ -158,27 +158,10 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
-			safeErr := sanitizeUpstreamErrorMessage(err.Error())
-			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-				ProxyID:            opsUpstreamProxyID(account),
-				ProxyName:          opsUpstreamProxyName(account),
-				Platform:           account.Platform,
-				AccountID:          account.ID,
-				AccountName:        account.Name,
-				UpstreamStatusCode: 0,
-				Kind:               "request_error",
-				Message:            safeErr,
-			})
-			if attempt < maxAttempts {
-				logger.LegacyPrintf("service.gemini_chat_completions", "Gemini account %d: upstream request failed, retry %d/%d: %v", account.ID, attempt, maxAttempts, err)
-				sleepGeminiBackoff(attempt)
-				continue
-			}
-			setOpsUpstreamError(c, 0, safeErr, "")
-			return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "Upstream request failed after retries: "+safeErr)
+			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}
 
-		if account.IsPoolMode() && resp.StatusCode >= 400 && account.IsPoolModeRetryableStatus(resp.StatusCode) && !peekUserContentRejection(resp) {
+		if account.IsPoolMode() && resp.StatusCode >= 400 && (account.IsPoolModeRetryableStatus(resp.StatusCode) || failoverOnAnyHTTPError(ctx, s.cfg, resp.StatusCode)) && !peekUserContentRejection(resp) {
 			return nil, poolModeStatusFailover(resp, account)
 		}
 		checked, rebuilt := s.checkErrorPolicyInLoop(ctx, account, resp)
@@ -262,11 +245,21 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		}
 		evBody := unwrapIfNeeded(account.Type == AccountTypeOAuth, respBody)
 
+		if policy == ErrorPolicySkipped {
+			if failoverErr := s.skippedErrorPolicyFailoverError(ctx, c, account, resp.StatusCode, evBody, requestID); failoverErr != nil {
+				return nil, failoverErr
+			}
+			if account.IsCustomErrorCodesEnabled() {
+				return nil, s.writeGeminiCustomCodeSkippedError(c, account, resp.StatusCode, requestID, evBody, func() {
+					_ = s.writeChatCompletionsError(c, http.StatusInternalServerError, "api_error", geminiCustomCodeSkippedClientMessage)
+				})
+			}
+			return nil, s.writeGeminiChatCompletionsMappedError(c, account, resp.StatusCode, requestID, evBody)
+		}
+
 		if s.shouldFailoverGeminiUpstreamError(ctx, resp.StatusCode) {
 			upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(evBody)))
-			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-				ProxyID:            opsUpstreamProxyID(account),
-				ProxyName:          opsUpstreamProxyName(account),
+			event := OpsUpstreamErrorEvent{
 				Platform:           account.Platform,
 				AccountID:          account.ID,
 				AccountName:        account.Name,
@@ -274,15 +267,21 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 				UpstreamRequestID:  requestID,
 				Kind:               "failover",
 				Message:            upstreamMsg,
-			})
-			return nil, &UpstreamFailoverError{SameAccountRetryBudgetExhausted: budgetExhausted, StatusCode: resp.StatusCode, ResponseBody: evBody}
+			}
+			event.ProxyID, event.ProxyName = opsUpstreamProxyAttribution(account)
+			appendOpsUpstreamError(c, event)
+			failoverErr := &UpstreamFailoverError{
+				SameAccountRetryBudgetExhausted: budgetExhausted,
+				StatusCode:                      resp.StatusCode,
+				ResponseBody:                    evBody,
+				RetryableOnSameAccount:          account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+			}
+			if account.IsPoolMode() {
+				failoverErr.Reason = GatewayFailureReasonPoolStatus
+			}
+			return nil, failoverErr
 		}
 
-		if policy == ErrorPolicySkipped && account.IsCustomErrorCodesEnabled() {
-			return nil, s.writeGeminiCustomCodeSkippedError(c, account, resp.StatusCode, requestID, evBody, func() {
-				_ = s.writeChatCompletionsError(c, http.StatusInternalServerError, "api_error", geminiCustomCodeSkippedClientMessage)
-			})
-		}
 		return nil, s.writeGeminiChatCompletionsMappedError(c, account, resp.StatusCode, requestID, evBody)
 	}
 

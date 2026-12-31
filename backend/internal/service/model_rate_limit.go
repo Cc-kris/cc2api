@@ -7,16 +7,26 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 )
 
 const (
 	modelRateLimitsKey                 = "model_rate_limits"
 	antigravityGeminiModelRateLimitKey = "antigravity:gemini"
 	antigravityArgonModelRateLimitKey  = "antigravity:gemini:argon"
+	// openAIImageGenerationRateLimitKey isolates OpenAI image generation
+	// cooldowns (429 / capability loss / balance) from text-only requests.
+	openAIImageGenerationRateLimitKey = "openai:image_generation"
 	// anthropicFableRateLimitKey 是 Anthropic 7d_oi（Fable 专属 7d 窗口）限流的
 	// 家族级 scope：命中后所有 Fable 变体（含 [1m] 等后缀）都不再调度到该账号。
 	anthropicFableRateLimitKey = "claude-fable-5"
 )
+
+func openAIImageGenerationRateLimitApplies(ctx context.Context, requestedModel, modelKey string) bool {
+	return OpenAIImageGenerationIntentFromContext(ctx) ||
+		IsGPTImageGenerationModel(requestedModel) ||
+		IsGPTImageGenerationModel(modelKey)
+}
 
 // isAnthropicFableFamilyLimited reports whether a Fable model (any variant) is
 // limited by the family-level scope. Non-Fable models are never affected.
@@ -54,6 +64,9 @@ func (a *Account) isModelRateLimitedWithContext(ctx context.Context, requestedMo
 		modelKey = resolveFinalAntigravityModelKey(ctx, a, requestedModel)
 	}
 	modelKey = strings.TrimSpace(modelKey)
+	if a.Platform == PlatformOpenAI && openAIImageGenerationRateLimitApplies(ctx, requestedModel, modelKey) && a.isRateLimitActiveForKey(openAIImageGenerationRateLimitKey) {
+		return true
+	}
 	if modelKey == "" {
 		return false
 	}
@@ -84,13 +97,19 @@ func (a *Account) GetModelRateLimitRemainingTimeWithContext(ctx context.Context,
 		modelKey = resolveFinalAntigravityModelKey(ctx, a, requestedModel)
 	}
 	modelKey = strings.TrimSpace(modelKey)
+	remaining := time.Duration(0)
+	if a.Platform == PlatformOpenAI && openAIImageGenerationRateLimitApplies(ctx, requestedModel, modelKey) {
+		remaining = a.getRateLimitRemainingForKey(openAIImageGenerationRateLimitKey)
+	}
 	if modelKey == "" {
-		return 0
+		return remaining
 	}
 	if a.IsGrokOAuth() {
 		return a.grokModelQuotaRemaining(modelKey)
 	}
-	remaining := a.getRateLimitRemainingForKey(modelKey)
+	if modelRemaining := a.getRateLimitRemainingForKey(modelKey); modelRemaining > remaining {
+		remaining = modelRemaining
+	}
 	if a.Platform == PlatformAntigravity {
 		familyKey := antigravityFamilyRateLimitKey(a, modelKey)
 		if familyRemaining := a.getRateLimitRemainingForKey(familyKey); familyRemaining > remaining {
@@ -110,6 +129,40 @@ func (a *Account) GetModelRateLimitRemainingTimeWithContext(ctx context.Context,
 		}
 	}
 	return remaining
+}
+
+// WithOpenAIImageGenerationIntent 标记当前 OpenAI 请求会触发生图能力。
+func WithOpenAIImageGenerationIntent(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, ctxkey.OpenAIImageGenerationIntent, true)
+}
+
+// OpenAIImageGenerationIntentFromContext 报告当前 OpenAI 请求是否带有生图意图。
+func OpenAIImageGenerationIntentFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	enabled, ok := ctx.Value(ctxkey.OpenAIImageGenerationIntent).(bool)
+	return ok && enabled
+}
+
+// WithOpenAIImagesEndpoint 标记请求从 /v1/images/* 专用生图端点入站。
+func WithOpenAIImagesEndpoint(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, ctxkey.OpenAIImagesEndpoint, true)
+}
+
+// OpenAIImagesEndpointFromContext 报告请求是否来自 /v1/images/*。
+func OpenAIImagesEndpointFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	enabled, ok := ctx.Value(ctxkey.OpenAIImagesEndpoint).(bool)
+	return ok && enabled
 }
 
 func resolveFinalAntigravityModelKey(ctx context.Context, account *Account, requestedModel string) string {

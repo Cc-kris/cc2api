@@ -16,6 +16,14 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func recordGatewayStreamHeartbeat(c *gin.Context, written int) {
+	service.RecordGatewayStreamHeartbeat(c, written)
+}
+
+func gatewayStreamHasOnlyHeartbeats(c *gin.Context) bool {
+	return service.GatewayStreamHasOnlyHeartbeats(c)
+}
+
 // claudeCodeValidator is a singleton validator for Claude Code client detection
 var claudeCodeValidator = service.NewClaudeCodeValidator()
 
@@ -124,6 +132,14 @@ func (e *ConcurrencyError) Error() string {
 	return fmt.Sprintf("%s concurrency limit reached", e.SlotType)
 }
 
+type WaitQueueFullError struct {
+	SlotType string
+}
+
+func (e *WaitQueueFullError) Error() string {
+	return "Too many pending requests, please retry later"
+}
+
 // ConcurrencyHelper provides common concurrency slot management for gateway handlers
 type ConcurrencyHelper struct {
 	concurrencyService *service.ConcurrencyService
@@ -160,6 +176,12 @@ func wrapReleaseOnDone(ctx context.Context, releaseFunc func()) func() {
 	}
 }
 
+// TryIncrementWaitCount attempts to increment the user wait queue counter and
+// reports (allowed, counted, err). Callers must only decrement when counted is true.
+func (h *ConcurrencyHelper) TryIncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, bool, error) {
+	return h.concurrencyService.TryIncrementWaitCount(ctx, userID, maxWait)
+}
+
 // IncrementWaitCount increments the wait count for a user
 func (h *ConcurrencyHelper) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
 	return h.concurrencyService.IncrementWaitCount(ctx, userID, maxWait)
@@ -168,6 +190,12 @@ func (h *ConcurrencyHelper) IncrementWaitCount(ctx context.Context, userID int64
 // DecrementWaitCount decrements the wait count for a user
 func (h *ConcurrencyHelper) DecrementWaitCount(ctx context.Context, userID int64) {
 	h.concurrencyService.DecrementWaitCount(ctx, userID)
+}
+
+// TryIncrementAccountWaitCount attempts to increment the account wait queue counter
+// and reports (allowed, counted, err). Callers must only decrement when counted is true.
+func (h *ConcurrencyHelper) TryIncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, bool, error) {
+	return h.concurrencyService.TryIncrementAccountWaitCount(ctx, accountID, maxWait)
 }
 
 // IncrementAccountWaitCount increments the wait count for an account
@@ -215,10 +243,26 @@ func (h *ConcurrencyHelper) TryAcquireAccountSlot(ctx context.Context, accountID
 	return result.ReleaseFunc, true, nil
 }
 
+// AcquireOpenAIWSIngressLease acquires a per-API-key WebSocket ingress capacity
+// lease (V12-R65). Returns (leaseCtx, releaseFunc, acquired, err).
+func (h *ConcurrencyHelper) AcquireOpenAIWSIngressLease(ctx context.Context, apiKeyID int64, maxConns int) (context.Context, func(), bool, error) {
+	if h == nil || h.concurrencyService == nil {
+		if maxConns <= 0 {
+			return ctx, func() {}, true, nil
+		}
+		return nil, nil, false, service.ErrWSIngressLeaseUnsupported
+	}
+	return h.concurrencyService.AcquireWSIngressLease(ctx, apiKeyID, maxConns)
+}
+
 // AcquireUserSlotWithWait acquires a user concurrency slot, waiting if necessary.
 // For streaming requests, sends ping events during the wait.
 // streamStarted is updated if streaming response has begun.
 func (h *ConcurrencyHelper) AcquireUserSlotWithWait(c *gin.Context, userID int64, maxConcurrency int, isStream bool, streamStarted *bool) (func(), error) {
+	return h.acquireUserSlotWithWaitTimeout(c, userID, maxConcurrency, maxConcurrencyWait, isStream, streamStarted)
+}
+
+func (h *ConcurrencyHelper) acquireUserSlotWithWaitTimeout(c *gin.Context, userID int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool) (func(), error) {
 	ctx := c.Request.Context()
 
 	// Try to acquire immediately
@@ -231,8 +275,23 @@ func (h *ConcurrencyHelper) AcquireUserSlotWithWait(c *gin.Context, userID int64
 		return h.withAPIKeySlotFromGin(c, releaseFunc), nil
 	}
 
+	queueLimit := service.CalculateMaxWait(maxConcurrency) - maxConcurrency
+	if queueLimit < 1 {
+		queueLimit = 1
+	}
+	canWait, counted, err := h.TryIncrementWaitCount(ctx, userID, queueLimit)
+	if err != nil {
+		return nil, err
+	}
+	if !canWait {
+		return nil, &WaitQueueFullError{SlotType: "user"}
+	}
+	if counted {
+		defer h.DecrementWaitCount(ctx, userID)
+	}
+
 	// Need to wait - handle streaming ping if needed
-	releaseFunc, err = h.waitForSlotWithPing(c, "user", userID, maxConcurrency, isStream, streamStarted)
+	releaseFunc, err = h.waitForSlotWithPingTimeout(c, "user", userID, maxConcurrency, timeout, isStream, streamStarted, false)
 	if err != nil {
 		return nil, err
 	}
@@ -347,6 +406,9 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 	for {
 		select {
 		case <-ctx.Done():
+			if parentErr := c.Request.Context().Err(); parentErr != nil {
+				return nil, parentErr
+			}
 			return nil, &ConcurrencyError{
 				SlotType:  slotType,
 				IsTimeout: true,
@@ -361,9 +423,11 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 				c.Header("X-Accel-Buffering", "no")
 				*streamStarted = true
 			}
-			if _, err := fmt.Fprint(c.Writer, string(h.pingFormat)); err != nil {
+			written, err := fmt.Fprint(c.Writer, string(h.pingFormat))
+			if err != nil {
 				return nil, err
 			}
+			recordGatewayStreamHeartbeat(c, written)
 			flusher.Flush()
 
 		case <-timer.C:

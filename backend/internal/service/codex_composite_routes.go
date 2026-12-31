@@ -18,6 +18,8 @@ const (
 	CompositeRouteMatchExact  = "exact"
 	CompositeRouteMatchPrefix = "prefix"
 
+	CompositeRouteSourceAccount = "account_model"
+
 	CompositeRouteEndpointAny             = "any"
 	CompositeRouteEndpointMessages        = "messages"
 	CompositeRouteEndpointCountTokens     = "count_tokens"
@@ -334,7 +336,7 @@ func resolveCompositeAccountModel(model string, accounts []Account) *CompositeRo
 	}
 	sort.Strings(decision.CandidatePlatforms)
 	if len(platforms) == 1 {
-		decision.Matched, decision.Source, decision.TargetPlatform = true, "account_model", decision.CandidatePlatforms[0]
+		decision.Matched, decision.Source, decision.TargetPlatform = true, CompositeRouteSourceAccount, decision.CandidatePlatforms[0]
 	} else if len(platforms) > 1 {
 		decision.Ambiguous, decision.Source = true, "ambiguity"
 	}

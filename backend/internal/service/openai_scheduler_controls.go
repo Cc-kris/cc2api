@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -16,28 +17,29 @@ import (
 )
 
 const (
-	openAIOAuthSchedulingRateMultiplierSettingKey = "openai_oauth_scheduling_rate_multiplier"
-	// defaultOpenAIOAuthSchedulingRateMultiplier 是 OAuth 参考倍率默认值；显式 0 是合法覆盖值。
+	SettingKeyOpenAIOAuthSchedulingRateMultiplier = "openai_oauth_scheduling_rate_multiplier"
+	openAIOAuthSchedulingRateMultiplierSettingKey = SettingKeyOpenAIOAuthSchedulingRateMultiplier
+	// defaultOpenAIOAuthSchedulingRateMultiplier 是 OAuth 参考倍率默认值；显式 0 是合法覆盖值，nil 表示回退账号自身倍率。
 	defaultOpenAIOAuthSchedulingRateMultiplier = 1.0
 )
 
 // Blank overrides inherit the deployment configuration. Quota headroom remains
 // YAML-only: gateway.openai_ws.scheduler_score_weights.quota_headroom.
 type OpenAISchedulerSettings struct {
-	StickyWeighted                 bool    `json:"openai_advanced_scheduler_sticky_weighted_enabled"`
-	SubscriptionPriority           bool    `json:"openai_advanced_scheduler_subscription_priority_enabled"`
-	LowUpstreamRatePriorityEnabled bool    `json:"openai_low_upstream_rate_priority_enabled"`
-	OAuthSchedulingRateMultiplier  float64 `json:"openai_oauth_scheduling_rate_multiplier"`
-	LBTopK                         string  `json:"openai_advanced_scheduler_lb_top_k"`
-	Priority                       string  `json:"openai_advanced_scheduler_weight_priority"`
-	Load                           string  `json:"openai_advanced_scheduler_weight_load"`
-	Queue                          string  `json:"openai_advanced_scheduler_weight_queue"`
-	ErrorRate                      string  `json:"openai_advanced_scheduler_weight_error_rate"`
-	TTFT                           string  `json:"openai_advanced_scheduler_weight_ttft"`
-	Reset                          string  `json:"openai_advanced_scheduler_weight_reset"`
-	PreviousResponse               string  `json:"openai_advanced_scheduler_weight_previous_response"`
-	SessionSticky                  string  `json:"openai_advanced_scheduler_weight_session_sticky"`
-	UpstreamCost                   string  `json:"openai_advanced_scheduler_weight_upstream_cost"`
+	StickyWeighted                 bool     `json:"openai_advanced_scheduler_sticky_weighted_enabled"`
+	SubscriptionPriority           bool     `json:"openai_advanced_scheduler_subscription_priority_enabled"`
+	LowUpstreamRatePriorityEnabled bool     `json:"openai_low_upstream_rate_priority_enabled"`
+	OAuthSchedulingRateMultiplier  *float64 `json:"openai_oauth_scheduling_rate_multiplier"`
+	LBTopK                         string   `json:"openai_advanced_scheduler_lb_top_k"`
+	Priority                       string   `json:"openai_advanced_scheduler_weight_priority"`
+	Load                           string   `json:"openai_advanced_scheduler_weight_load"`
+	Queue                          string   `json:"openai_advanced_scheduler_weight_queue"`
+	ErrorRate                      string   `json:"openai_advanced_scheduler_weight_error_rate"`
+	TTFT                           string   `json:"openai_advanced_scheduler_weight_ttft"`
+	Reset                          string   `json:"openai_advanced_scheduler_weight_reset"`
+	PreviousResponse               string   `json:"openai_advanced_scheduler_weight_previous_response"`
+	SessionSticky                  string   `json:"openai_advanced_scheduler_weight_session_sticky"`
+	UpstreamCost                   string   `json:"openai_advanced_scheduler_weight_upstream_cost"`
 }
 
 type OpenAISchedulerSettingsUpdate struct {
@@ -58,6 +60,12 @@ type OpenAISchedulerSettingsUpdate struct {
 }
 
 func (u OpenAISchedulerSettingsUpdate) Merge(previous OpenAISchedulerSettings) OpenAISchedulerSettings {
+	// Clone nullable pointer fields before json.Unmarshal so updating a numeric
+	// override never mutates the caller's previous snapshot (needed for audit diff).
+	if previous.OAuthSchedulingRateMultiplier != nil {
+		copied := *previous.OAuthSchedulingRateMultiplier
+		previous.OAuthSchedulingRateMultiplier = &copied
+	}
 	raw, _ := json.Marshal(u)
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &fields)
@@ -77,7 +85,7 @@ func validOAuthSchedulingRateMultiplier(n float64) bool {
 
 func (v OpenAISchedulerSettings) settingValues() (map[string]string, error) {
 	// Validate the numeric OAuth value before marshaling: json.Marshal fails on NaN/Inf.
-	if !validOAuthSchedulingRateMultiplier(v.OAuthSchedulingRateMultiplier) {
+	if v.OAuthSchedulingRateMultiplier != nil && !validOAuthSchedulingRateMultiplier(*v.OAuthSchedulingRateMultiplier) {
 		return nil, infraerrors.BadRequest("INVALID_SCHEDULER_OVERRIDE", openAIOAuthSchedulingRateMultiplierSettingKey+" must be a nonnegative finite number")
 	}
 	raw, _ := json.Marshal(v)
@@ -85,6 +93,14 @@ func (v OpenAISchedulerSettings) settingValues() (map[string]string, error) {
 	_ = json.Unmarshal(raw, &values)
 	out := make(map[string]string, len(values))
 	for k, value := range values {
+		if k == openAIOAuthSchedulingRateMultiplierSettingKey {
+			if v.OAuthSchedulingRateMultiplier == nil {
+				out[k] = ""
+			} else {
+				out[k] = strconv.FormatFloat(*v.OAuthSchedulingRateMultiplier, 'f', -1, 64)
+			}
+			continue
+		}
 		switch typed := value.(type) {
 		case bool:
 			out[k] = strconv.FormatBool(typed)
@@ -120,16 +136,18 @@ func (v OpenAISchedulerSettings) settingValues() (map[string]string, error) {
 	return out, nil
 }
 
-func parseOAuthSchedulingRateMultiplier(raw string) float64 {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return defaultOpenAIOAuthSchedulingRateMultiplier
+func parseOpenAIOAuthSchedulingRateMultiplier(values map[string]string) *float64 {
+	raw, exists := values[openAIOAuthSchedulingRateMultiplierSettingKey]
+	if !exists {
+		// Preserve the legacy default (1.0) until an administrator explicitly clears it.
+		value := defaultOpenAIOAuthSchedulingRateMultiplier
+		return &value
 	}
 	n, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
 	if err != nil || !validOAuthSchedulingRateMultiplier(n) {
-		return defaultOpenAIOAuthSchedulingRateMultiplier
+		return nil
 	}
-	return n
+	return &n
 }
 
 func parseOpenAISchedulerSettings(values map[string]string) OpenAISchedulerSettings {
@@ -138,7 +156,7 @@ func parseOpenAISchedulerSettings(values map[string]string) OpenAISchedulerSetti
 	for k := range defaults {
 		switch {
 		case k == openAIOAuthSchedulingRateMultiplierSettingKey:
-			// Numeric key: decoded separately so a blank or invalid value falls back to the default.
+			// Nullable numeric key: decoded separately to distinguish absent (1.0) vs cleared/invalid (nil).
 			continue
 		case strings.HasSuffix(k, "enabled"):
 			raw[k] = values[k] == "true"
@@ -149,13 +167,13 @@ func parseOpenAISchedulerSettings(values map[string]string) OpenAISchedulerSetti
 	blob, _ := json.Marshal(raw)
 	var result OpenAISchedulerSettings
 	_ = json.Unmarshal(blob, &result)
-	result.OAuthSchedulingRateMultiplier = parseOAuthSchedulingRateMultiplier(values[openAIOAuthSchedulingRateMultiplierSettingKey])
+	result.OAuthSchedulingRateMultiplier = parseOpenAIOAuthSchedulingRateMultiplier(values)
 	return result
 }
 
 // defaultOpenAISchedulerSettings returns the settings used when no stored values exist.
 func defaultOpenAISchedulerSettings() OpenAISchedulerSettings {
-	return OpenAISchedulerSettings{OAuthSchedulingRateMultiplier: defaultOpenAIOAuthSchedulingRateMultiplier}
+	return OpenAISchedulerSettings{OAuthSchedulingRateMultiplier: parseOpenAIOAuthSchedulingRateMultiplier(nil)}
 }
 
 type openAISchedulerControlsCacheEntry struct {
@@ -176,8 +194,9 @@ func (s *OpenAIGatewayService) schedulerControls(ctx context.Context) OpenAISche
 		return c.value
 	}
 	result, _, _ := openAISchedulerControlsSF.Do(fmt.Sprintf("%p", owner), func() (any, error) {
-		if c := openAISchedulerControlsCache.Load(); c != nil && c.owner == owner && time.Now().Before(c.expires) {
-			return c.value, nil
+		prior := openAISchedulerControlsCache.Load()
+		if prior != nil && prior.owner == owner && time.Now().Before(prior.expires) {
+			return prior.value, nil
 		}
 		if owner.settingRepo == nil {
 			return defaultOpenAISchedulerSettings(), nil
@@ -190,14 +209,21 @@ func (s *OpenAIGatewayService) schedulerControls(ctx context.Context) OpenAISche
 		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		values, err := owner.settingRepo.GetMultiple(dbCtx, keys)
+		readFailed := false
 		if err != nil {
 			slog.Warn("openai_scheduler_settings_batch_failed")
 			values = map[string]string{}
 			for _, key := range keys {
 				if raw, getErr := owner.settingRepo.GetValue(dbCtx, key); getErr == nil {
 					values[key] = raw
+				} else if !errors.Is(getErr, ErrSettingNotFound) {
+					readFailed = true
 				}
 			}
+		}
+		if readFailed && prior != nil && prior.owner == owner {
+			openAISchedulerControlsCache.Store(&openAISchedulerControlsCacheEntry{owner: owner, value: prior.value, expires: time.Now().Add(time.Second)})
+			return prior.value, nil
 		}
 		value := parseOpenAISchedulerSettings(values)
 		ttl := 5 * time.Second
