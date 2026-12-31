@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -454,9 +456,29 @@ func TestOpenAIRequestPatches_RejectUnavailableOutputBudget(t *testing.T) {
 	}
 }
 
+type countingOpenAIRequestPatchMarshaler struct {
+	payload string
+	calls   *atomic.Int32
+}
+
+func (m countingOpenAIRequestPatchMarshaler) MarshalJSON() ([]byte, error) {
+	if m.calls != nil {
+		m.calls.Add(1)
+	}
+	return json.Marshal(map[string]string{"blob": m.payload})
+}
+
 func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *testing.T) {
 	body := []byte(`{"model":"old","input":[]}`)
 	bigPayload := strings.Repeat("x", 64<<10)
+	type largeStructPatch struct {
+		Blob string `json:"blob"`
+	}
+	// Build a deeply nested map exceeding maxDepth (32) with a 64 KiB leaf.
+	deepNested := any(bigPayload)
+	for range 40 {
+		deepNested = map[string]any{"next": deepNested}
+	}
 	// Budget is far larger than len(body) (26 B) yet smaller than the expanded output (>64 KiB).
 	const budgetLimit = 32 << 10
 	for _, tt := range []struct {
@@ -483,6 +505,36 @@ func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *tes
 				{path: "metadata", value: map[string]any{"blob": bigPayload}},
 			},
 		},
+		{
+			name: "expanding struct",
+			patches: []openAIRequestPatch{
+				{path: "metadata", value: largeStructPatch{Blob: bigPayload}},
+			},
+		},
+		{
+			name: "expanding string slice",
+			patches: []openAIRequestPatch{
+				{path: "metadata", value: []string{bigPayload[:32<<10], bigPayload[32<<10:]}},
+			},
+		},
+		{
+			name: "expanding string map",
+			patches: []openAIRequestPatch{
+				{path: "metadata", value: map[string]string{"blob": bigPayload}},
+			},
+		},
+		{
+			name: "expanding custom json.Marshaler",
+			patches: []openAIRequestPatch{
+				{path: "metadata", value: countingOpenAIRequestPatchMarshaler{payload: bigPayload}},
+			},
+		},
+		{
+			name: "expanding deep nested beyond maxDepth",
+			patches: []openAIRequestPatch{
+				{path: "metadata", value: deepNested},
+			},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			budget := httputil.NewBodyMemoryBudget(budgetLimit)
@@ -498,6 +550,57 @@ func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *tes
 			require.NoError(t, httputil.ReserveRequestBodyMemory(probe, budgetLimit), "rejected expanding patch must leave budget at zero")
 		})
 	}
+
+	t.Run("custom marshaler encodes once and settles to exact cap(out)", func(t *testing.T) {
+		const limit = 1 << 20
+		budget := httputil.NewBodyMemoryBudget(limit)
+		ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+		t.Cleanup(release)
+		scope, releaseScope := httputil.WithRequestBodyMemoryScope(ctx)
+		t.Cleanup(releaseScope)
+
+		var calls atomic.Int32
+		val := countingOpenAIRequestPatchMarshaler{payload: "hello<tag>", calls: &calls}
+		patches := []openAIRequestPatch{
+			{path: "model", value: "mapped"},
+			{path: "metadata", value: val},
+		}
+		got, err := requestViewWithPatches(body, patches).ApplyPatches(scope)
+		require.NoError(t, err)
+		require.Equal(t, int32(1), calls.Load(), "pre-encoded custom marshaler must be invoked only once")
+		require.JSONEq(t, `{"model":"mapped","input":[],"metadata":{"blob":"hello<tag>"}}`, string(got))
+
+		probe, releaseProbe := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+		t.Cleanup(releaseProbe)
+		require.NoError(t, httputil.ReserveRequestBodyMemory(probe, limit-int64(cap(got))))
+		require.ErrorIs(t, httputil.ReserveRequestBodyMemory(probe, 1), httputil.ErrRequestBodyMemoryBudget)
+		releaseProbe()
+		releaseScope()
+
+		probe2, releaseProbe2 := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+		t.Cleanup(releaseProbe2)
+		require.NoError(t, httputil.ReserveRequestBodyMemory(probe2, limit))
+	})
+
+	t.Run("base64 length upper bound rejects overflow safely", func(t *testing.T) {
+		got, kind := estimateBase64JSONStringLen(0)
+		require.Equal(t, openAIPatchBoundExact, kind)
+		require.Equal(t, int64(4), got)
+
+		got, kind = estimateBase64JSONStringLen(1)
+		require.Equal(t, openAIPatchBoundExact, kind)
+		require.Equal(t, int64(6), got) // 4 base64 chars + 2 quotes
+
+		got, kind = estimateBase64JSONStringLen(3)
+		require.Equal(t, openAIPatchBoundExact, kind)
+		require.Equal(t, int64(6), got)
+
+		_, kind = estimateBase64JSONStringLen(math.MaxInt64)
+		require.Equal(t, openAIPatchBoundOverflow, kind)
+
+		_, kind = estimateBase64JSONStringLen(math.MaxInt64 - 1)
+		require.Equal(t, openAIPatchBoundOverflow, kind)
+	})
 }
 
 func TestOpenAIRequestPatches_MovePatchesToDecodedBody(t *testing.T) {
