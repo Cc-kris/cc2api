@@ -414,9 +414,10 @@ func (v openAIRequestView) ApplyPatches(ctx context.Context) ([]byte, error) {
 		return nil, errors.New("openai request patches disabled")
 	}
 	hasBudget := httputil.HasRequestBodyMemoryBudget(ctx)
-	// Compute a provable zero-allocation upper bound on the rewritten output
-	// BEFORE materializing out (or invoking any custom json.Marshaler). When an
-	// active budget is present, opaque unbounded marshalers are rejected upfront.
+	// Compute a provable upper bound on the rewritten output without
+	// pre-allocating a JSON output buffer (and before invoking any custom
+	// json.Marshaler). When an active budget is present, any value without a
+	// provable bound is rejected upfront.
 	reserved, err := v.estimatePatchReservationForContext(hasBudget)
 	if err != nil {
 		return nil, err
@@ -445,35 +446,25 @@ type openAIPatchBoundKind uint8
 
 const (
 	openAIPatchBoundExact openAIPatchBoundKind = iota
-	openAIPatchBoundOpaque
 	openAIPatchBoundUnsupported
 	openAIPatchBoundOverflow
 )
 
-// openAIBoundedJSONMarshaler can be implemented by custom json.Marshaler or
-// encoding.TextMarshaler patch values that declare a provable upper bound on
-// their encoded byte length (JSON output including HTML escaping for
-// json.Marshaler, or raw text bytes before JSON escaping for TextMarshaler).
-type openAIBoundedJSONMarshaler interface {
-	MaxJSONBytes() int64
-}
-
 var (
-	jsonMarshalerType    = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
-	textMarshalerType    = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
-	jsonRawMessageType   = reflect.TypeOf(json.RawMessage(nil))
-	jsonNumberType       = reflect.TypeOf(json.Number(""))
-	timeTimeType         = reflect.TypeOf(time.Time{})
-	boundedMarshalerType = reflect.TypeOf((*openAIBoundedJSONMarshaler)(nil)).Elem()
+	jsonMarshalerType  = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
+	textMarshalerType  = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
+	jsonRawMessageType = reflect.TypeOf(json.RawMessage(nil))
+	jsonNumberType     = reflect.TypeOf(json.Number(""))
+	timeTimeType       = reflect.TypeOf(time.Time{})
 )
 
 // estimatePatchReservation returns the provable output upper bound assuming an
-// active memory budget (rejecting opaque unbounded marshalers).
+// active memory budget (rejecting unprovable/opaque/unsupported patch values).
 func (v openAIRequestView) estimatePatchReservation() (int64, error) {
 	return v.estimatePatchReservationForContext(true)
 }
 
-func (v openAIRequestView) estimatePatchReservationForContext(enforceOpaqueBound bool) (int64, error) {
+func (v openAIRequestView) estimatePatchReservationForContext(hasBudget bool) (int64, error) {
 	total := int64(len(v.body))
 	var estimator reflectPatchBoundEstimator
 	for _, patch := range v.patches {
@@ -485,19 +476,16 @@ func (v openAIRequestView) estimatePatchReservationForContext(enforceOpaqueBound
 			return 0, httputil.ErrRequestBodyMemoryBudget
 		}
 		valBound, kind := estimator.estimateAny(patch.value)
-		switch kind {
-		case openAIPatchBoundOverflow:
-			return 0, httputil.ErrRequestBodyMemoryBudget
-		case openAIPatchBoundOpaque:
-			if enforceOpaqueBound {
+		if kind != openAIPatchBoundExact {
+			if hasBudget {
+				// Never downgrade unprovable/unsupported values (including
+				// omitempty func/chan fields, cycles, or opaque marshalers) to
+				// 0 under an active budget: encoding/json may skip nil omitempty
+				// fields and still allocate later large fields.
 				return 0, httputil.ErrRequestBodyMemoryBudget
 			}
-			// No active budget: allow sjson/encoding/json to invoke the custom
-			// marshaler and propagate any value error unchanged.
-			valBound = 0
-		case openAIPatchBoundUnsupported:
-			// Unsupported types (chan, func, complex, cycles) fail immediately
-			// inside encoding/json without allocating large outputs.
+			// Without an active budget, let sjson/encoding/json invoke custom
+			// marshalers or return its native error unchanged.
 			valBound = 0
 		}
 		patchBound, ok := addInt64Checked(pathBound, valBound)
@@ -785,15 +773,15 @@ func (e *reflectPatchBoundEstimator) estimateReflect(rv reflect.Value) (int64, o
 	if !rv.IsValid() {
 		return 4, openAIPatchBoundExact
 	}
-	// A nil pointer never invokes MarshalJSON/MarshalText and encodes as "null".
-	if rv.Kind() == reflect.Pointer && rv.IsNil() {
-		return 4, openAIPatchBoundExact
-	}
 	if rv.Kind() == reflect.Interface {
 		if rv.IsNil() {
 			return 4, openAIPatchBoundExact
 		}
 		return e.estimateReflect(rv.Elem())
+	}
+	// A nil pointer never invokes MarshalJSON/MarshalText and encodes as "null".
+	if rv.Kind() == reflect.Pointer && rv.IsNil() {
+		return 4, openAIPatchBoundExact
 	}
 
 	t := rv.Type()
@@ -821,15 +809,17 @@ func (e *reflectPatchBoundEstimator) estimateReflect(rv reflect.Value) (int64, o
 		}
 	}
 
-	// Check json.Marshaler / encoding.TextMarshaler on both T and *T (encoding/json
-	// uses pointer receivers whenever a value is addressable).
-	implementsJSON := t.Implements(jsonMarshalerType) || (rv.Kind() != reflect.Pointer && reflect.PointerTo(t).Implements(jsonMarshalerType))
-	implementsText := t.Implements(textMarshalerType) || (rv.Kind() != reflect.Pointer && reflect.PointerTo(t).Implements(textMarshalerType))
-	if implementsJSON || implementsText {
-		if bound, kind, handled := estimateBoundedMarshaler(rv, implementsJSON); handled {
-			return bound, kind
+	// Match encoding/json's exact custom Marshaler / TextMarshaler dispatch:
+	// value receivers apply to any value of type T; pointer receivers apply
+	// only when rv is addressable (rv.CanAddr()) or is already a pointer *T.
+	if t.Implements(jsonMarshalerType) || t.Implements(textMarshalerType) {
+		return 0, openAIPatchBoundUnsupported
+	}
+	if rv.Kind() != reflect.Pointer && rv.CanAddr() {
+		pt := reflect.PointerTo(t)
+		if pt.Implements(jsonMarshalerType) || pt.Implements(textMarshalerType) {
+			return 0, openAIPatchBoundUnsupported
 		}
-		return 0, openAIPatchBoundOpaque
 	}
 
 	switch rv.Kind() {
@@ -908,39 +898,6 @@ func (e *reflectPatchBoundEstimator) estimateReflect(rv reflect.Value) (int64, o
 	}
 }
 
-func estimateBoundedMarshaler(rv reflect.Value, implementsJSON bool) (int64, openAIPatchBoundKind, bool) {
-	var bounded openAIBoundedJSONMarshaler
-	if rv.CanInterface() {
-		if m, ok := rv.Interface().(openAIBoundedJSONMarshaler); ok {
-			bounded = m
-		}
-	}
-	if bounded == nil && rv.CanAddr() && rv.Addr().CanInterface() {
-		if m, ok := rv.Addr().Interface().(openAIBoundedJSONMarshaler); ok {
-			bounded = m
-		}
-	}
-	if bounded == nil {
-		return 0, openAIPatchBoundOpaque, false
-	}
-	declared := bounded.MaxJSONBytes()
-	if declared < 0 {
-		return 0, openAIPatchBoundOpaque, true
-	}
-	if implementsJSON {
-		if declared < 4 {
-			declared = 4
-		}
-		return declared, openAIPatchBoundExact, true
-	}
-	// TextMarshaler output is JSON-string-quoted and escaped (<= 6x + 2 quotes).
-	escaped, ok := mulAddInt64Checked(declared, 6, 2)
-	if !ok {
-		return 0, openAIPatchBoundOverflow, true
-	}
-	return escaped, openAIPatchBoundExact, true
-}
-
 func (e *reflectPatchBoundEstimator) estimateSequence(rv reflect.Value) (int64, openAIPatchBoundKind) {
 	n := rv.Len()
 	total := int64(2) // "[]"
@@ -977,14 +934,7 @@ func (e *reflectPatchBoundEstimator) estimateMap(rv reflect.Value) (int64, openA
 		if keyType == timeTimeType {
 			keyBound = 39
 		} else if keyImplementsText {
-			bound, kind, handled := estimateBoundedMarshaler(k, false)
-			if !handled {
-				return 0, openAIPatchBoundOpaque
-			}
-			if kind != openAIPatchBoundExact {
-				return 0, kind
-			}
-			keyBound = bound
+			return 0, openAIPatchBoundUnsupported
 		} else {
 			switch k.Kind() {
 			case reflect.String:
@@ -1031,17 +981,18 @@ func (e *reflectPatchBoundEstimator) estimateStructFields(rv reflect.Value, fiel
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
 		isUnexported := sf.PkgPath != ""
-		if isUnexported {
-			if !sf.Anonymous {
-				continue
-			}
+		if sf.Anonymous {
 			ft := sf.Type
 			if ft.Kind() == reflect.Pointer {
 				ft = ft.Elem()
 			}
-			if ft.Kind() != reflect.Struct {
+			// Match encoding/json: ignore embedded fields of unexported non-struct types,
+			// while keeping unexported embedded structs (both flattened and explicitly tagged).
+			if isUnexported && ft.Kind() != reflect.Struct {
 				continue
 			}
+		} else if isUnexported {
+			continue
 		}
 		tag := sf.Tag.Get("json")
 		if tag == "-" {
@@ -1055,17 +1006,16 @@ func (e *reflectPatchBoundEstimator) estimateStructFields(rv reflect.Value, fiel
 				if embedded.IsNil() {
 					continue
 				}
+				if embedded.Type().Implements(jsonMarshalerType) || embedded.Type().Implements(textMarshalerType) {
+					return 0, openAIPatchBoundUnsupported
+				}
 				key := reflectPatchCycleKey{ptr: embedded.Pointer(), typ: embedded.Type()}
 				pop, cycle := e.enterContainer(key)
 				if cycle {
 					return 0, openAIPatchBoundUnsupported
 				}
 				embedded = embedded.Elem()
-				if embedded.Kind() == reflect.Struct &&
-					!embedded.Type().Implements(jsonMarshalerType) &&
-					!embedded.Type().Implements(textMarshalerType) &&
-					!reflect.PointerTo(embedded.Type()).Implements(jsonMarshalerType) &&
-					!reflect.PointerTo(embedded.Type()).Implements(textMarshalerType) {
+				if embedded.Kind() == reflect.Struct {
 					subBound, kind := e.estimateStructFields(embedded, fieldCount)
 					pop()
 					if kind != openAIPatchBoundExact {
@@ -1079,11 +1029,11 @@ func (e *reflectPatchBoundEstimator) estimateStructFields(rv reflect.Value, fiel
 					continue
 				}
 				pop()
-			} else if embedded.Kind() == reflect.Struct &&
-				!embedded.Type().Implements(jsonMarshalerType) &&
-				!embedded.Type().Implements(textMarshalerType) &&
-				!reflect.PointerTo(embedded.Type()).Implements(jsonMarshalerType) &&
-				!reflect.PointerTo(embedded.Type()).Implements(textMarshalerType) {
+			} else if embedded.Kind() == reflect.Struct {
+				if embedded.Type().Implements(jsonMarshalerType) || embedded.Type().Implements(textMarshalerType) ||
+					(embedded.CanAddr() && (reflect.PointerTo(embedded.Type()).Implements(jsonMarshalerType) || reflect.PointerTo(embedded.Type()).Implements(textMarshalerType))) {
+					return 0, openAIPatchBoundUnsupported
+				}
 				subBound, kind := e.estimateStructFields(embedded, fieldCount)
 				if kind != openAIPatchBoundExact {
 					return 0, kind
@@ -1095,9 +1045,6 @@ func (e *reflectPatchBoundEstimator) estimateStructFields(rv reflect.Value, fiel
 				}
 				continue
 			}
-		}
-		if isUnexported {
-			continue
 		}
 		if name == "" {
 			name = sf.Name
@@ -1157,54 +1104,6 @@ func mulAddInt64Checked(a, mul, add int64) (int64, bool) {
 		return 0, false
 	}
 	return addInt64Checked(a*mul, add)
-}
-
-type checkedBoundedJSONMarshaler struct {
-	inner    json.Marshaler
-	maxBytes int64
-}
-
-func (c checkedBoundedJSONMarshaler) MarshalJSON() ([]byte, error) {
-	raw, err := c.inner.MarshalJSON()
-	if err != nil {
-		return nil, err
-	}
-	bound, kind := estimateRawMessageUpperBound(raw)
-	if kind != openAIPatchBoundExact || bound > c.maxBytes {
-		return nil, httputil.ErrRequestBodyMemoryBudget
-	}
-	return raw, nil
-}
-
-type checkedBoundedTextMarshaler struct {
-	inner    encoding.TextMarshaler
-	maxBytes int64
-}
-
-func (c checkedBoundedTextMarshaler) MarshalText() ([]byte, error) {
-	text, err := c.inner.MarshalText()
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(text)) > c.maxBytes {
-		return nil, httputil.ErrRequestBodyMemoryBudget
-	}
-	return text, nil
-}
-
-func wrapBoundedPatchValue(value any) any {
-	bounded, ok := value.(openAIBoundedJSONMarshaler)
-	if !ok {
-		return value
-	}
-	maxBytes := bounded.MaxJSONBytes()
-	if jm, ok := value.(json.Marshaler); ok {
-		return checkedBoundedJSONMarshaler{inner: jm, maxBytes: maxBytes}
-	}
-	if tm, ok := value.(encoding.TextMarshaler); ok {
-		return checkedBoundedTextMarshaler{inner: tm, maxBytes: maxBytes}
-	}
-	return value
 }
 
 // jsonStringEncodedLen computes an upper bound (exact for valid UTF-8) on the
@@ -1472,7 +1371,7 @@ func (v openAIRequestView) applyPatchesSequential() ([]byte, error) {
 		if patch.delete {
 			body, err = sjson.DeleteBytes(body, patch.path)
 		} else {
-			body, err = sjson.SetBytes(body, patch.path, wrapBoundedPatchValue(patch.value))
+			body, err = sjson.SetBytes(body, patch.path, patch.value)
 		}
 		if err != nil {
 			return nil, err
