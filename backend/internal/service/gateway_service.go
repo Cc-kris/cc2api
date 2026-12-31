@@ -5921,7 +5921,11 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 
 	// Commit attempt-local wire bytes only after receiving a successful upstream response.
-	parsed.Body = acceptedWireBody
+	prevModel, prevOutputEffort, prevSpeed := parsed.Model, parsed.OutputEffort, parsed.Speed
+	if err := parsed.ReplaceBody(acceptedWireBody); err != nil {
+		parsed.SyncRawBody(acceptedWireBody)
+		parsed.Model, parsed.OutputEffort, parsed.Speed = prevModel, prevOutputEffort, prevSpeed
+	}
 
 	// 处理正常响应
 

@@ -157,7 +157,40 @@ type gatewayRequestBodyState struct {
 	maxTokens                                  int
 	protocol                                   string
 	systemRange, messagesRange, inputRange     jsonRange
+	system                                     any
+	messages                                   []any
 	fingerprint                                uint64
+}
+
+func cloneGatewayJSONValue(v any) any {
+	switch typed := v.(type) {
+	case nil, bool, string, float64, int, int64, json.Number:
+		return typed
+	case []any:
+		return cloneGatewayJSONSlice(typed)
+	case map[string]any:
+		if typed == nil {
+			return nil
+		}
+		out := make(map[string]any, len(typed))
+		for k, elem := range typed {
+			out[k] = cloneGatewayJSONValue(elem)
+		}
+		return out
+	default:
+		return typed
+	}
+}
+
+func cloneGatewayJSONSlice(src []any) []any {
+	if src == nil {
+		return nil
+	}
+	out := make([]any, len(src))
+	for i, elem := range src {
+		out[i] = cloneGatewayJSONValue(elem)
+	}
+	return out
 }
 
 type ParsedRequest struct {
@@ -236,6 +269,8 @@ func (p *ParsedRequest) saveBodyState() {
 		model: p.Model, metadataUserID: p.MetadataUserID, outputEffort: p.OutputEffort, speed: p.Speed,
 		stream: p.Stream, hasSystem: p.HasSystem, thinkingEnabled: p.ThinkingEnabled, maxTokens: p.MaxTokens,
 		protocol: p.protocol, systemRange: p.systemRange, messagesRange: p.messagesRange, inputRange: p.inputRange,
+		system:      cloneGatewayJSONValue(p.System),
+		messages:    cloneGatewayJSONSlice(p.Messages),
 		fingerprint: maphash.Bytes(gatewayRequestBodySeed, p.Body),
 	}
 }
@@ -246,6 +281,8 @@ func (p *ParsedRequest) restoreBodyState(state *gatewayRequestBodyState) {
 	p.protocol = state.protocol
 	p.systemRange, p.messagesRange, p.inputRange = state.systemRange, state.messagesRange, state.inputRange
 	p.InputRaw = state.inputRange.slice(p.Body)
+	p.System = cloneGatewayJSONValue(state.system)
+	p.Messages = cloneGatewayJSONSlice(state.messages)
 }
 
 func (p *ParsedRequest) reusableBodyState(data []byte) *gatewayRequestBodyState {
@@ -307,6 +344,52 @@ func (p *ParsedRequest) ReplaceBody(data []byte) error {
 	return parseGatewayRequestInto(p, data, p.protocol)
 }
 
+// SyncRawBody replaces Body and synchronizes bodyRef and raw field offsets
+// without re-running ingress-only model normalization or Haiku 5.5 validation,
+// ensuring post-routing or wire-body updates never retain stale body references
+// or misaligned raw slices.
+func (p *ParsedRequest) SyncRawBody(data []byte) {
+	if p == nil {
+		return
+	}
+	p.Body = data
+	if p.bodyRef == nil {
+		p.bodyRef = NewRequestBodyRef(data)
+	} else {
+		p.bodyRef.Replace(data)
+	}
+	p.systemRange = missingJSONRange()
+	p.messagesRange = missingJSONRange()
+	p.inputRange = missingJSONRange()
+	p.InputRaw = nil
+	if !gjson.ValidBytes(data) {
+		return
+	}
+	jsonStr := openAIWSPayloadStringView(data)
+	if p.protocol == "responses" {
+		if input := gjson.Get(jsonStr, "input"); input.Exists() {
+			p.inputRange = makeJSONRange(data, input)
+			p.InputRaw = p.inputRange.slice(data)
+		}
+	}
+	switch p.protocol {
+	case domain.PlatformGemini:
+		if sysParts := gjson.Get(jsonStr, "systemInstruction.parts"); sysParts.Exists() && sysParts.IsArray() {
+			p.systemRange = makeJSONRange(data, sysParts)
+		}
+		if contents := gjson.Get(jsonStr, "contents"); contents.Exists() && contents.IsArray() {
+			p.messagesRange = makeJSONRange(data, contents)
+		}
+	default:
+		if sys := gjson.Get(jsonStr, "system"); sys.Exists() {
+			p.systemRange = makeJSONRange(data, sys)
+		}
+		if msgs := gjson.Get(jsonStr, "messages"); msgs.Exists() && msgs.IsArray() {
+			p.messagesRange = makeJSONRange(data, msgs)
+		}
+	}
+}
+
 // ReleaseParsedObjectGraph drops decoded request subtrees after synchronous forwarding is complete.
 // The raw request bytes and scalar routing fields remain available to the handler.
 func (p *ParsedRequest) ReleaseParsedObjectGraph() {
@@ -315,6 +398,9 @@ func (p *ParsedRequest) ReleaseParsedObjectGraph() {
 	}
 	p.System = nil
 	p.Messages = nil
+	if p.bodyRef != nil {
+		p.bodyRef.parsed = nil
+	}
 }
 
 // NormalizeSessionUserAgent reduces UA noise for sticky-session and digest hashing.
@@ -514,8 +600,9 @@ func parseGatewayRequestInto(parsed *ParsedRequest, body []byte, protocol string
 			case gjson.Null:
 				parsed.System = nil
 			case gjson.String:
-				// 与 encoding/json 的 Unmarshal 行为一致：返回解码后的字符串。
-				parsed.System = sys.String()
+				// 与 encoding/json 的 Unmarshal 行为一致：返回解码后的独立字符串副本，
+				// 避免零拷贝视图钉住多 MB 请求体底层数组。
+				parsed.System = strings.Clone(sys.String())
 			default:
 				var system any
 				if err := json.Unmarshal(parsed.systemRange.slice(body), &system); err != nil {

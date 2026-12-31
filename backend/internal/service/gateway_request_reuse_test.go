@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/stretchr/testify/require"
@@ -167,6 +168,93 @@ func TestGatewayRequestReuse_ConcurrentIndependentAttempts(t *testing.T) {
 	wg.Wait()
 	require.Equal(t, "original", parsed.Model)
 	require.Equal(t, body, parsed.Body)
+}
+
+func TestGatewayRequestReuse_CloneRestoresMutatedAndClearedSystemAndMessages(t *testing.T) {
+	t.Run("array system and messages survive source mutation and clearing", func(t *testing.T) {
+		body := []byte(`{"model":"claude-sonnet-4-5","system":[{"type":"text","text":"sys-1"}],"messages":[{"role":"user","content":"msg-1"}]}`)
+		parsed, err := ParseGatewayRequest(body, domain.PlatformAnthropic)
+		require.NoError(t, err)
+
+		// Mutate source decoded containers in place.
+		parsed.System.([]any)[0].(map[string]any)["text"] = "corrupted-sys"
+		parsed.Messages[0].(map[string]any)["content"] = "corrupted-msg"
+
+		clone1, err := parsed.CloneForBody(body)
+		require.NoError(t, err)
+		require.Equal(t, []any{map[string]any{"type": "text", "text": "sys-1"}}, clone1.System)
+		require.Equal(t, []any{map[string]any{"role": "user", "content": "msg-1"}}, clone1.Messages)
+
+		// Clear source System & Messages directly, then verify CloneForBody restores clean copies.
+		parsed.System = nil
+		parsed.Messages = nil
+		clone2, err := parsed.CloneForBody(body)
+		require.NoError(t, err)
+		require.Equal(t, []any{map[string]any{"type": "text", "text": "sys-1"}}, clone2.System)
+		require.Equal(t, []any{map[string]any{"role": "user", "content": "msg-1"}}, clone2.Messages)
+
+		// Mutating clone1 must not affect clone2.
+		clone1.System.([]any)[0].(map[string]any)["text"] = "mutated-clone1"
+		clone1.Messages[0].(map[string]any)["content"] = "mutated-clone1"
+		require.Equal(t, "sys-1", clone2.System.([]any)[0].(map[string]any)["text"])
+		require.Equal(t, "msg-1", clone2.Messages[0].(map[string]any)["content"])
+
+		// ReleaseParsedObjectGraph drops graph + snapshot; subsequent CloneForBody reparses cleanly.
+		parsed.ReleaseParsedObjectGraph()
+		require.Nil(t, parsed.System)
+		require.Nil(t, parsed.Messages)
+		clone3, err := parsed.CloneForBody(body)
+		require.NoError(t, err)
+		require.Equal(t, []any{map[string]any{"type": "text", "text": "sys-1"}}, clone3.System)
+		require.Equal(t, []any{map[string]any{"role": "user", "content": "msg-1"}}, clone3.Messages)
+	})
+
+	t.Run("string system is restored and never aliases body bytes", func(t *testing.T) {
+		body := []byte(`{"model":"claude-sonnet-4-5","system":"plain-sys","messages":[{"role":"user","content":"` + strings.Repeat("x", 16<<10) + `"}]}`)
+		parsed, err := ParseGatewayRequest(body, domain.PlatformAnthropic)
+		require.NoError(t, err)
+
+		sysStr, ok := parsed.System.(string)
+		require.True(t, ok)
+		require.Equal(t, "plain-sys", sysStr)
+		sAddr := uintptr(unsafe.Pointer(unsafe.StringData(sysStr)))
+		bStart := uintptr(unsafe.Pointer(unsafe.SliceData(body)))
+		bEnd := bStart + uintptr(cap(body))
+		require.False(t, sAddr >= bStart && sAddr < bEnd, "string system must not alias request body backing storage")
+
+		parsed.System = "mutated-sys"
+		clone, err := parsed.CloneForBody(body)
+		require.NoError(t, err)
+		require.Equal(t, "plain-sys", clone.System)
+	})
+}
+
+func TestGatewayRequestReuse_ReplaceAndSyncBodyAlignRangesAndDropOldBody(t *testing.T) {
+	oldBody := []byte(`{"model":"claude-sonnet-4-5","system":"old-sys","messages":[{"role":"user","content":"old-msg"}]}`)
+	parsed, err := ParseGatewayRequest(oldBody, domain.PlatformAnthropic)
+	require.NoError(t, err)
+
+	newBody := []byte(`{"extra_prefix":"padding-shifts-all-offsets","model":"claude-sonnet-4-5","system":"new-sys","messages":[{"role":"user","content":"new-msg"}]}`)
+	require.NoError(t, parsed.ReplaceBody(newBody))
+
+	// Corrupt oldBody completely; new raw views and bodyRef must never reference it.
+	for i := range oldBody {
+		oldBody[i] = '!'
+	}
+	require.Equal(t, newBody, parsed.Body)
+	require.Equal(t, newBody, parsed.bodyRef.Bytes())
+	require.Equal(t, `"new-sys"`, string(parsed.SystemRaw()))
+	require.Equal(t, `[{"role":"user","content":"new-msg"}]`, string(parsed.MessagesRaw()))
+
+	wireBody := []byte(`{"model":"mapped-wire-model","system":"wire-sys","messages":[{"role":"user","content":"wire-msg"}]}`)
+	parsed.SyncRawBody(wireBody)
+	for i := range newBody {
+		newBody[i] = '?'
+	}
+	require.Equal(t, wireBody, parsed.Body)
+	require.Equal(t, wireBody, parsed.bodyRef.Bytes())
+	require.Equal(t, `"wire-sys"`, string(parsed.SystemRaw()))
+	require.Equal(t, `[{"role":"user","content":"wire-msg"}]`, string(parsed.MessagesRaw()))
 }
 
 var benchmarkGatewayRequestReuseIntSink int

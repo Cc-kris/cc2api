@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/MoeForge/moego/ojson"
@@ -408,10 +410,13 @@ func (v openAIRequestView) ApplyPatches(ctx context.Context) ([]byte, error) {
 	if v.patchesDisabled || len(v.patches) == 0 {
 		return nil, errors.New("openai request patches disabled")
 	}
-	// Every strategy materializes one full output. Reserve the input size before
-	// editing so an exhausted budget rejects without wasted work, then settle the
-	// reservation to the exact output length.
-	reserved := int64(len(v.body))
+	// Reserve a deterministic upper bound on the rewritten output before
+	// materializing out, so large expanding patches fail before allocation.
+	// Once materialized, settle to the actual backing capacity cap(out).
+	reserved, err := v.estimatePatchReservation()
+	if err != nil {
+		return nil, err
+	}
 	if err := httputil.ReserveRequestBodyMemory(ctx, reserved); err != nil {
 		return nil, err
 	}
@@ -420,15 +425,207 @@ func (v openAIRequestView) ApplyPatches(ctx context.Context) ([]byte, error) {
 		httputil.ReleaseRequestBodyMemory(ctx, reserved)
 		return nil, err
 	}
-	if extra := int64(len(out)) - reserved; extra > 0 {
+	actualCharged := int64(cap(out))
+	if extra := actualCharged - reserved; extra > 0 {
 		if err := httputil.ReserveRequestBodyMemory(ctx, extra); err != nil {
 			httputil.ReleaseRequestBodyMemory(ctx, reserved)
 			return nil, err
 		}
-	} else {
+	} else if extra < 0 {
 		httputil.ReleaseRequestBodyMemory(ctx, -extra)
 	}
 	return out, nil
+}
+
+// estimatePatchReservation computes a deterministic upper bound on the output
+// byte length from len(v.body) and queued set patches without allocating or
+// invoking custom json.Marshaler implementations.
+func (v openAIRequestView) estimatePatchReservation() (int64, error) {
+	total := int64(len(v.body))
+	for _, patch := range v.patches {
+		if patch.delete {
+			continue
+		}
+		valBound, ok := estimateOpenAIPatchValueUpperBound(patch.value, 0)
+		if !ok {
+			return 0, httputil.ErrRequestBodyMemoryBudget
+		}
+		pathBound := int64(0)
+		rest := patch.path
+		for {
+			seg, next, nested := strings.Cut(rest, ".")
+			segLen, ok := jsonStringEncodedLen(seg)
+			if !ok {
+				return 0, httputil.ErrRequestBodyMemoryBudget
+			}
+			// Worst case inserts a new nested member: ,"seg":{...} (+4 punctuation bytes).
+			segBound, ok := addInt64Checked(segLen, 4)
+			if !ok {
+				return 0, httputil.ErrRequestBodyMemoryBudget
+			}
+			pathBound, ok = addInt64Checked(pathBound, segBound)
+			if !ok {
+				return 0, httputil.ErrRequestBodyMemoryBudget
+			}
+			if !nested {
+				break
+			}
+			rest = next
+		}
+		patchBound, ok := addInt64Checked(pathBound, valBound)
+		if !ok {
+			return 0, httputil.ErrRequestBodyMemoryBudget
+		}
+		total, ok = addInt64Checked(total, patchBound)
+		if !ok {
+			return 0, httputil.ErrRequestBodyMemoryBudget
+		}
+	}
+	return total, nil
+}
+
+func estimateOpenAIPatchValueUpperBound(value any, depth int) (int64, bool) {
+	const maxDepth = 32
+	if depth > maxDepth {
+		return 64, true
+	}
+	switch v := value.(type) {
+	case nil:
+		return 4, true
+	case bool:
+		return 5, true
+	case string:
+		return jsonStringEncodedLen(v)
+	case json.Number:
+		if len(v) == 0 {
+			return 1, true
+		}
+		return int64(len(v)), true
+	case json.RawMessage:
+		return int64(len(v)), true
+	case []byte:
+		// encoding/json base64-encodes []byte as a quoted string.
+		if len(v) == 0 {
+			return 2, true
+		}
+		groups := (int64(len(v)) + 2) / 3
+		if groups > (math.MaxInt64-2)/4 {
+			return 0, false
+		}
+		return groups*4 + 2, true
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return 20, true
+	case float32, float64:
+		return 24, true
+	case []any:
+		total := int64(2) // "[]"
+		for i, elem := range v {
+			elemBound, ok := estimateOpenAIPatchValueUpperBound(elem, depth+1)
+			if !ok {
+				return 0, false
+			}
+			if i > 0 {
+				var okComma bool
+				total, okComma = addInt64Checked(total, 1)
+				if !okComma {
+					return 0, false
+				}
+			}
+			var okElem bool
+			total, okElem = addInt64Checked(total, elemBound)
+			if !okElem {
+				return 0, false
+			}
+		}
+		return total, true
+	case map[string]any:
+		total := int64(2) // "{}"
+		first := true
+		for k, elem := range v {
+			keyBound, ok := jsonStringEncodedLen(k)
+			if !ok {
+				return 0, false
+			}
+			elemBound, ok := estimateOpenAIPatchValueUpperBound(elem, depth+1)
+			if !ok {
+				return 0, false
+			}
+			// ":" plus optional ","
+			overhead := int64(1)
+			if !first {
+				overhead = 2
+			}
+			first = false
+			entry, ok := addInt64Checked(keyBound, overhead)
+			if !ok {
+				return 0, false
+			}
+			entry, ok = addInt64Checked(entry, elemBound)
+			if !ok {
+				return 0, false
+			}
+			total, ok = addInt64Checked(total, entry)
+			if !ok {
+				return 0, false
+			}
+		}
+		return total, true
+	default:
+		// Do not invoke custom json.Marshaler prematurely; settle to exact cap(out) after materialization.
+		return 64, true
+	}
+}
+
+// jsonStringEncodedLen computes an upper bound (exact for valid UTF-8) on the
+// byte length of encoding/json.Marshal(s) without allocating.
+func jsonStringEncodedLen(s string) (int64, bool) {
+	total := int64(2) // surrounding quotes
+	for i := 0; i < len(s); {
+		b := s[i]
+		var add int64
+		if b < utf8.RuneSelf {
+			switch b {
+			case '"', '\\', '\b', '\f', '\n', '\r', '\t':
+				add = 2
+			case '<', '>', '&':
+				add = 6 // \u003c etc.
+			default:
+				if b < 0x20 {
+					add = 6 // \u00XX
+				} else {
+					add = 1
+				}
+			}
+			i++
+		} else {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && size == 1 {
+				// Invalid UTF-8 byte becomes \ufffd (or UTF-8 U+FFFD, <= 6 bytes).
+				add = 6
+			} else if r == '\u2028' || r == '\u2029' {
+				add = 6
+			} else {
+				add = int64(size)
+			}
+			i += size
+		}
+		var ok bool
+		total, ok = addInt64Checked(total, add)
+		if !ok {
+			return 0, false
+		}
+	}
+	return total, true
+}
+
+func addInt64Checked(a, b int64) (int64, bool) {
+	if b > 0 && a > math.MaxInt64-b {
+		return 0, false
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return 0, false
+	}
+	return a + b, true
 }
 
 func (v openAIRequestView) materializePatches() ([]byte, error) {

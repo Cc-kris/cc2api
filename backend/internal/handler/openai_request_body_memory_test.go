@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -56,4 +57,42 @@ func TestOpenAIRequestBodyMemoryOverloadLeavesOtherErrorsUntouched(t *testing.T)
 		require.Empty(t, recorder.Body.String())
 		require.Empty(t, recorder.Header().Get("Retry-After"))
 	}
+}
+
+func TestOpenAIRequestBodyMemoryOverloadRecordsCyberPolicyAndLatency(t *testing.T) {
+	c, recorder := newGinContextForEndpoint(t, EndpointResponses)
+	service.MarkOpsCyberPolicy(c, service.CyberPolicyMark{
+		Message:        "flagged before overload",
+		Body:           `{"error":{"code":"cyber_policy"}}`,
+		UpstreamStatus: http.StatusBadRequest,
+	})
+	h := &OpenAIGatewayHandler{}
+	body := []byte(`{"model":"gpt-5","input":"hello"}`)
+	overloadErr := fmt.Errorf("materialize rewritten body: %w", pkghttputil.ErrRequestBodyMemoryBudget)
+
+	handled := h.finalizeResponsesForwardAttempt(
+		c,
+		&service.APIKey{ID: 7, UserID: 11},
+		&service.Account{ID: 3, Platform: service.PlatformOpenAI},
+		nil,
+		"gpt-5",
+		body,
+		body,
+		service.ChannelUsageFields{},
+		time.Now().Add(-5*time.Millisecond),
+		nil,
+		overloadErr,
+		false,
+	)
+
+	require.True(t, handled)
+	require.True(t, c.IsAborted())
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	require.Equal(t, "1", recorder.Result().Header.Get("Retry-After"))
+	require.True(t, IsCyberPolicyRecorded(c), "cyber policy audit must run even when Forward returns ErrRequestBodyMemoryBudget")
+	entries := takeOpsDedicatedErrorEntries(c)
+	require.Len(t, entries, 1)
+	require.Equal(t, "cyber_policy", entries[0].ErrorType)
+	_, hasLatency := c.Get(service.OpsResponseLatencyMsKey)
+	require.True(t, hasLatency, "response latency must still be recorded on memory overload")
 }

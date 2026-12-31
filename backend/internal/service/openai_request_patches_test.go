@@ -356,24 +356,32 @@ func TestOpenAIRequestPatches_ReserveOutputUntilRequestRelease(t *testing.T) {
 	patches := []openAIRequestPatch{{path: "model", value: "mapped"}, {path: "reasoning.effort", value: "none"}}
 	want, err := applyOpenAIRequestPatchesSequential(body, patches)
 	require.NoError(t, err)
-	limit := int64(len(body) + len(want))
+	view := requestViewWithPatches(body, patches)
+	estimate, err := view.estimatePatchReservation()
+	require.NoError(t, err)
+	limit := int64(len(body)) + estimate
 	budget := httputil.NewBodyMemoryBudget(limit)
 	ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
 	t.Cleanup(release)
 	require.NoError(t, httputil.ReserveRequestBodyMemory(ctx, int64(len(body))))
-	view := requestViewWithPatches(body, patches)
 
 	got, err := view.ApplyPatches(ctx)
-	require.NoError(t, err, "the exact input plus output budget must suffice")
+	require.NoError(t, err, "pre-materialization upper bound budget must suffice")
 	require.Equal(t, want, got)
+	// After settling to cap(got), exactly len(body)+cap(got) bytes remain reserved.
+	remaining := limit - int64(len(body)) - int64(cap(got))
 	probe, releaseProbe := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
 	t.Cleanup(releaseProbe)
+	require.NoError(t, httputil.ReserveRequestBodyMemory(probe, remaining))
 	require.ErrorIs(t, httputil.ReserveRequestBodyMemory(probe, 1), httputil.ErrRequestBodyMemoryBudget)
+	releaseProbe()
 	release()
-	require.NoError(t, httputil.ReserveRequestBodyMemory(probe, limit))
+	probe2, releaseProbe2 := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+	t.Cleanup(releaseProbe2)
+	require.NoError(t, httputil.ReserveRequestBodyMemory(probe2, limit))
 	// A second release must not refund another request's reservation.
 	release()
-	require.ErrorIs(t, httputil.ReserveRequestBodyMemory(probe, 1), httputil.ErrRequestBodyMemoryBudget)
+	require.ErrorIs(t, httputil.ReserveRequestBodyMemory(probe2, 1), httputil.ErrRequestBodyMemoryBudget)
 }
 
 func TestOpenAIRequestPatches_RejectUnavailableOutputBudget(t *testing.T) {
@@ -388,14 +396,17 @@ func TestOpenAIRequestPatches_RejectUnavailableOutputBudget(t *testing.T) {
 	} {
 		want, err := applyOpenAIRequestPatchesSequential(body, tt.patches)
 		require.NoError(t, err)
+		viewForEstimate := requestViewWithPatches(body, tt.patches)
+		estimate, err := viewForEstimate.estimatePatchReservation()
+		require.NoError(t, err)
 		for _, scenario := range []string{"exhausted", "below input", "closed", "canceled and closed"} {
 			t.Run(tt.name+"/"+scenario, func(t *testing.T) {
-				limit := int64(len(want))
+				limit := estimate
 				switch scenario {
 				case "exhausted":
 					limit--
 				case "below input":
-					// Rejected by the up-front input-size reservation, before editing.
+					// Rejected by the up-front reservation, before editing.
 					limit = int64(len(body)) - 1
 				}
 				budget := httputil.NewBodyMemoryBudget(limit)
@@ -419,16 +430,72 @@ func TestOpenAIRequestPatches_RejectUnavailableOutputBudget(t *testing.T) {
 				require.NoError(t, httputil.ReserveRequestBodyMemory(probe, limit), "failed materialization must not consume the shared budget")
 			})
 		}
-		t.Run(tt.name+"/exact", func(t *testing.T) {
-			budget := httputil.NewBodyMemoryBudget(int64(len(want)))
+		t.Run(tt.name+"/exact_cap_settlement", func(t *testing.T) {
+			const limit = 1 << 20
+			budget := httputil.NewBodyMemoryBudget(limit)
 			ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
 			t.Cleanup(release)
-			got, err := requestViewWithPatches(body, tt.patches).ApplyPatches(ctx)
+			scope, releaseScope := httputil.WithRequestBodyMemoryScope(ctx)
+			t.Cleanup(releaseScope)
+			got, err := requestViewWithPatches(body, tt.patches).ApplyPatches(scope)
 			require.NoError(t, err)
 			require.Equal(t, want, got)
+			// Scope must retain exactly int64(cap(got)) bytes after settlement.
 			probe, releaseProbe := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
 			t.Cleanup(releaseProbe)
-			require.ErrorIs(t, httputil.ReserveRequestBodyMemory(probe, 1), httputil.ErrRequestBodyMemoryBudget, "the reservation must settle to the exact output")
+			require.NoError(t, httputil.ReserveRequestBodyMemory(probe, limit-int64(cap(got))))
+			require.ErrorIs(t, httputil.ReserveRequestBodyMemory(probe, 1), httputil.ErrRequestBodyMemoryBudget, "the reservation must settle to the exact cap(out)")
+			releaseProbe()
+			releaseScope()
+			probe2, releaseProbe2 := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+			t.Cleanup(releaseProbe2)
+			require.NoError(t, httputil.ReserveRequestBodyMemory(probe2, limit), "scope release must refund exact cap(out)")
+		})
+	}
+}
+
+func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *testing.T) {
+	body := []byte(`{"model":"old","input":[]}`)
+	bigPayload := strings.Repeat("x", 64<<10)
+	// Budget is far larger than len(body) (26 B) yet smaller than the expanded output (>64 KiB).
+	const budgetLimit = 32 << 10
+	for _, tt := range []struct {
+		name    string
+		patches []openAIRequestPatch
+	}{
+		{
+			name: "batched expanding string",
+			patches: []openAIRequestPatch{
+				{path: "model", value: "mapped"},
+				{path: "instructions", value: bigPayload},
+			},
+		},
+		{
+			name: "single expanding string",
+			patches: []openAIRequestPatch{
+				{path: "instructions", value: bigPayload},
+			},
+		},
+		{
+			name: "sequential expanding map",
+			patches: []openAIRequestPatch{
+				{path: "model", value: "mapped"},
+				{path: "metadata", value: map[string]any{"blob": bigPayload}},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			budget := httputil.NewBodyMemoryBudget(budgetLimit)
+			ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+			t.Cleanup(release)
+			view := requestViewWithPatches(body, tt.patches)
+			got, err := view.ApplyPatches(ctx)
+			require.ErrorIs(t, err, httputil.ErrRequestBodyMemoryBudget)
+			require.Nil(t, got)
+			// Rejected before materialization; full budget remains available.
+			probe, releaseProbe := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+			t.Cleanup(releaseProbe)
+			require.NoError(t, httputil.ReserveRequestBodyMemory(probe, budgetLimit), "rejected expanding patch must leave budget at zero")
 		})
 	}
 }

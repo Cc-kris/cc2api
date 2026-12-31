@@ -3957,7 +3957,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				releaseMarshal()
 				return nil, fmt.Errorf("serialize request body: %w", marshalErr)
 			}
-			if extra := int64(len(marshaled)) - reserved; extra > 0 {
+			actualCharged := int64(cap(marshaled))
+			if extra := actualCharged - reserved; extra > 0 {
 				if err := httputil.ReserveRequestBodyMemory(marshalCtx, extra); err != nil {
 					releaseMarshal()
 					return nil, err
