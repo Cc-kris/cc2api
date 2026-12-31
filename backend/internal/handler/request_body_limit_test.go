@@ -11,6 +11,7 @@ import (
 	"os"
 	"testing"
 
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -107,6 +108,38 @@ func TestHandleRequestBodyReadErrorCancellation(t *testing.T) {
 			}
 			require.Equal(t, status, c.Writer.Status())
 			require.Equal(t, bodyBefore, recorder.Body.String(), "cancelled clients must not receive an error body")
+		})
+	}
+}
+
+func TestHandleRequestBodyReadErrorMemoryBudgetOverload(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name      string
+		path      string
+		cancelled bool
+	}{
+		{name: "openai", path: "/v1/responses"},
+		{name: "anthropic", path: "/v1/messages"},
+		{name: "google", path: "/v1beta/models/gemini-2.5-pro:generateContent"},
+		{name: "overload_wins_over_cancelled_ctx", path: "/v1/messages", cancelled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancelled {
+				cancel()
+			}
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, nil).WithContext(ctx)
+
+			require.True(t, handleRequestBodyReadError(c, nil, pkghttputil.ErrRequestBodyMemoryBudget))
+			require.True(t, c.IsAborted())
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+			require.Equal(t, "1", rec.Header().Get("Retry-After"))
+			require.Contains(t, rec.Body.String(), "Request body buffering capacity is exhausted")
+			require.NotContains(t, rec.Body.String(), pkghttputil.RequestBodyTooLargeClientMessage)
 		})
 	}
 }

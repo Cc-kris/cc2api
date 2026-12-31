@@ -473,13 +473,18 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
 		stampOpenAIUsageAudit(c, result)
 		usageSessionID := service.ExtractClientSessionID(c)
+		requestModel := parsed.Model
+		upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+		channelUsageFields := channelMapping.ToUsageFields(requestModel, upstreamModel)
+		requestedPublicModel := compositeRequestedPublicModel(apiKey, requestModel)
+		clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
 		h.submitMandatoryUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
 				Result:                 result,
 				APIKey:                 apiKey,
 				User:                   apiKey.User,
 				Account:                account,
-				UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
+				UpstreamCostMultiplier: upstreamCostMultiplier,
 				Subscription:           subscription,
 				InboundEndpoint:        inboundEndpoint,
 				UpstreamEndpoint:       upstreamEndpoint,
@@ -488,16 +493,16 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				SessionID:              usageSessionID,
 				RequestPayloadHash:     requestPayloadHash,
 				APIKeyService:          h.apiKeyService,
-				ChannelUsageFields:     channelMapping.ToUsageFields(parsed.Model, upstreamModel),
-				RequestedPublicModel:   compositeRequestedPublicModel(apiKey, parsed.Model),
-				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+				ChannelUsageFields:     channelUsageFields,
+				RequestedPublicModel:   requestedPublicModel,
+				UpstreamAttempts:       clonedAttempts,
 			}); err != nil {
 				logger.L().With(
 					zap.String("component", "handler.openai_gateway.images"),
 					zap.Int64("user_id", subject.UserID),
 					zap.Int64("api_key_id", apiKey.ID),
 					zap.Any("group_id", apiKey.GroupID),
-					zap.String("model", parsed.Model),
+					zap.String("model", requestModel),
 					zap.Int64("account_id", account.ID),
 				).Error("openai.images.record_usage_failed", zap.Error(err))
 			}

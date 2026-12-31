@@ -606,24 +606,28 @@ func recordGrokMediaUsage(
 	// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
 	stampOpenAIUsageAudit(c, result)
 	usageSessionID := service.ExtractClientSessionID(c)
+	requestPayloadHash := service.HashUsageRequestPayload(payloadForHash)
+	upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+	requestedPublicModel := compositeRequestedPublicModel(apiKey, requestModel)
+	clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
 	recordTask := func(ctx context.Context) {
 		input := service.OpenAIRecordUsageInput{
 			Result:                 result,
 			APIKey:                 apiKey,
 			User:                   apiKey.User,
 			Account:                account,
-			UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
+			UpstreamCostMultiplier: upstreamCostMultiplier,
 			Subscription:           subscription,
 			InboundEndpoint:        inboundEndpoint,
 			UpstreamEndpoint:       upstreamEndpoint,
 			UserAgent:              userAgent,
 			IPAddress:              clientIP,
 			SessionID:              usageSessionID,
-			RequestPayloadHash:     service.HashUsageRequestPayload(payloadForHash),
+			RequestPayloadHash:     requestPayloadHash,
 			APIKeyService:          h.apiKeyService,
 			ChannelUsageFields:     channelUsageFields,
-			RequestedPublicModel:   compositeRequestedPublicModel(apiKey, requestModel),
-			UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+			RequestedPublicModel:   requestedPublicModel,
+			UpstreamAttempts:       clonedAttempts,
 		}
 		var err error
 		if videoBinding != nil {

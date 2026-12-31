@@ -16,6 +16,7 @@ import (
 
 // Stable, payload-free labels for request body read failures.
 const (
+	RequestBodyReadErrorMemoryBudget               = "memory_budget"
 	RequestBodyReadErrorMaxBytes                   = "max_bytes"
 	RequestBodyReadErrorTimeout                    = "read_timeout"
 	RequestBodyReadErrorClientDisconnect           = "client_disconnect"
@@ -70,6 +71,9 @@ func DescribeRequestBodyReadFailure(req *http.Request, err error) RequestBodyRea
 	}
 
 	switch failure.Kind {
+	case RequestBodyReadErrorMemoryBudget:
+		failure.Status = http.StatusServiceUnavailable
+		failure.Message = "Request body buffering capacity is exhausted; retry later"
 	case RequestBodyReadErrorMaxBytes:
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -114,6 +118,9 @@ func classifyRequestBodyReadError(req *http.Request, err error) string {
 	if err == nil {
 		return RequestBodyReadErrorIO
 	}
+	if errors.Is(err, ErrRequestBodyMemoryBudget) {
+		return RequestBodyReadErrorMemoryBudget
+	}
 	var maxErr *http.MaxBytesError
 	if errors.As(err, &maxErr) {
 		return RequestBodyReadErrorMaxBytes
@@ -153,12 +160,15 @@ func IsRequestBodyReadTimeout(err error) bool {
 }
 
 // IsDeterministicRequestBodyReadError reports whether err already identifies a
-// concrete request failure (size limit, read timeout, or Content-Encoding
-// decode/unsupported error) that must take precedence over a concurrently
-// canceled request context (499).
+// concrete request failure (memory budget overload, size limit, read timeout,
+// or Content-Encoding decode/unsupported error) that must take precedence over
+// a concurrently canceled request context (499).
 func IsDeterministicRequestBodyReadError(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, ErrRequestBodyMemoryBudget) {
+		return true
 	}
 	var maxErr *http.MaxBytesError
 	if errors.As(err, &maxErr) {

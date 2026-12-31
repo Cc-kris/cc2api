@@ -22,7 +22,7 @@ func RejectRequestBodyReadError(c *gin.Context, component string, err error) boo
 		c.Abort()
 		return true
 	}
-	return false
+	return RejectRequestBodyMemoryOverload(c, err)
 }
 
 // AbortWithRequestBodyReadFailure writes the shared response for a failed body

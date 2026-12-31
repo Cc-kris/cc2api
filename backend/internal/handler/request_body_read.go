@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"mime"
 	"net/http"
 	"strings"
@@ -25,24 +26,26 @@ type requestBodyDiagnostics struct {
 
 func readRequestBodyWithDiagnostics(c *gin.Context) ([]byte, error) {
 	startedAt := time.Now()
-	body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
-	if err != nil {
-		setOpsRequestBodyDiagnostics(c, err, time.Since(startedAt))
-		return body, err
-	}
+	var (
+		body []byte
+		err  error
+	)
 	// 仅对 JSON 请求体做宽容规范化；multipart/form-data 等二进制请求体必须原样保留。
 	// 否则文件数据里的引号会打开 JSON 字符串状态，把结尾 boundary 前的 CRLF
 	// 转义成 \u000d\u000a，multipart 解析报 "read multipart field image: unexpected EOF"。
+	// JSON 规范化走 ReadLenientJSONRequestBodyWithPrealloc，确保共享实例级内存预算并及时退还中间缓冲。
 	if requestHasJSONContentType(c.Request) {
-		body, err = httputil.NormalizeLenientJSONRequestBody(body, middleware.GatewayRequestBodyLimit(c))
-		if err != nil {
-			setOpsRequestBodyDiagnostics(c, err, time.Since(startedAt))
-			return nil, err
-		}
+		body, err = httputil.ReadLenientJSONRequestBodyWithPrealloc(c.Request, middleware.GatewayRequestBodyLimit(c))
+	} else {
+		body, err = httputil.ReadRequestBodyWithPrealloc(c.Request)
+	}
+	if err != nil {
+		setOpsRequestBodyDiagnostics(c, err, time.Since(startedAt))
+		return nil, err
 	}
 	// V03-R11 审计：在任何改写之前记下客户端请求的推理强度（只读）。
 	service.CaptureRequestedReasoningEffort(c, body)
-	return body, err
+	return body, nil
 }
 
 func requestHasJSONContentType(req *http.Request) bool {
@@ -102,7 +105,9 @@ func setOpsRequestBodyDiagnostics(c *gin.Context, err error, readDuration time.D
 	}
 	// These diagnostics are persisted to Ops. Store error and encoding
 	// categories instead of raw decoder errors or header values.
-	if _, ok := extractMaxBytesError(err); ok {
+	if errors.Is(err, httputil.ErrRequestBodyMemoryBudget) {
+		diagnostics.Kind = httputil.RequestBodyReadErrorMemoryBudget
+	} else if _, ok := extractMaxBytesError(err); ok {
 		diagnostics.Kind = "too_large"
 	} else if info, ok := httputil.RequestBodyReadErrorInfo(err); ok {
 		diagnostics.Kind = string(info.Kind)

@@ -19,8 +19,14 @@ func TestLoadHTTPIngressSafetyDefaults(t *testing.T) {
 	// Local production default must stay 30s (not upstream 10s).
 	require.Equal(t, 30, cfg.Server.ReadHeaderTimeout)
 	require.Equal(t, 64*1024, cfg.Server.MaxHeaderBytes)
+	require.Equal(t, int64(1<<30), cfg.Gateway.RequestBodyMemoryBudgetBytes)
 	require.Equal(t, 120, cfg.Gateway.RequestBodyReadTimeoutSeconds)
+	require.Equal(t, 120, cfg.Gateway.DownstreamWriteTimeoutSeconds)
 	require.Equal(t, int64(32*1024*1024), cfg.Gateway.TextMaxBodySize)
+	require.Equal(t, 500<<20, cfg.Gateway.MaxLineSize)
+	require.Equal(t, int64(8<<20), cfg.Gateway.SSEQueueMaxBytes)
+	require.Equal(t, int64(0), cfg.Gateway.SSEEventMaxBytes)
+	require.Equal(t, 4096, cfg.Gateway.SSEEventMaxLines)
 	require.True(t, cfg.APIKeyAuth.InvalidAbuse.Enabled)
 	require.Equal(t, 120, cfg.APIKeyAuth.InvalidAbuse.Threshold)
 	require.Equal(t, 60, cfg.APIKeyAuth.InvalidAbuse.WindowSeconds)
@@ -95,6 +101,11 @@ func TestValidateHTTPIngressSafetyErrors(t *testing.T) {
 			wantErr: "gateway.text_max_body_size",
 		},
 		{
+			name:    "gateway request body memory budget negative",
+			mutate:  func(c *Config) { c.Gateway.RequestBodyMemoryBudgetBytes = -1 },
+			wantErr: "gateway.request_body_memory_budget_bytes",
+		},
+		{
 			name:    "gateway request body read timeout negative",
 			mutate:  func(c *Config) { c.Gateway.RequestBodyReadTimeoutSeconds = -1 },
 			wantErr: "gateway.request_body_read_timeout_seconds",
@@ -103,6 +114,31 @@ func TestValidateHTTPIngressSafetyErrors(t *testing.T) {
 			name:    "gateway request body read timeout too large",
 			mutate:  func(c *Config) { c.Gateway.RequestBodyReadTimeoutSeconds = 3601 },
 			wantErr: "gateway.request_body_read_timeout_seconds",
+		},
+		{
+			name:    "gateway downstream write timeout negative",
+			mutate:  func(c *Config) { c.Gateway.DownstreamWriteTimeoutSeconds = -1 },
+			wantErr: "gateway.downstream_write_timeout_seconds",
+		},
+		{
+			name:    "gateway downstream write timeout too large",
+			mutate:  func(c *Config) { c.Gateway.DownstreamWriteTimeoutSeconds = 3601 },
+			wantErr: "gateway.downstream_write_timeout_seconds",
+		},
+		{
+			name:    "gateway sse queue max bytes negative",
+			mutate:  func(c *Config) { c.Gateway.SSEQueueMaxBytes = -1 },
+			wantErr: "gateway.sse_queue_max_bytes",
+		},
+		{
+			name:    "gateway sse event max bytes negative",
+			mutate:  func(c *Config) { c.Gateway.SSEEventMaxBytes = -1 },
+			wantErr: "sse_event_max_bytes",
+		},
+		{
+			name:    "gateway sse event max lines negative",
+			mutate:  func(c *Config) { c.Gateway.SSEEventMaxLines = -1 },
+			wantErr: "sse_event_max_lines",
 		},
 	}
 
@@ -129,6 +165,11 @@ func TestValidateGatewayRequestBodyReadTimeoutBoundaries(t *testing.T) {
 		cfg, err := Load()
 		require.NoError(t, err)
 		cfg.Gateway.RequestBodyReadTimeoutSeconds = secs
+		cfg.Gateway.DownstreamWriteTimeoutSeconds = secs
+		cfg.Gateway.RequestBodyMemoryBudgetBytes = 0
+		cfg.Gateway.SSEQueueMaxBytes = 0
+		cfg.Gateway.SSEEventMaxBytes = 0
+		cfg.Gateway.SSEEventMaxLines = 0
 		require.NoError(t, cfg.Validate(), "seconds=%d", secs)
 	}
 }

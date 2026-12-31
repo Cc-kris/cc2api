@@ -249,6 +249,8 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 		clientIP := middleware2.SecurityClientIP(c)
 		inboundEndpoint := GetInboundEndpoint(c)
 		upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
+		channelUsageFields := channelMapping.ToUsageFields(reqModel, result.UpstreamModel)
+		requestedPublicModel := compositeRequestedPublicModel(apiKey, reqModel)
 
 		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
@@ -262,8 +264,8 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 				UserAgent:            userAgent,
 				IPAddress:            clientIP,
 				APIKeyService:        h.apiKeyService,
-				ChannelUsageFields:   channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
-				RequestedPublicModel: compositeRequestedPublicModel(apiKey, reqModel),
+				ChannelUsageFields:   channelUsageFields,
+				RequestedPublicModel: requestedPublicModel,
 			}); err != nil {
 				logger.L().With(
 					zap.String("component", "handler.openai_gateway.embeddings"),

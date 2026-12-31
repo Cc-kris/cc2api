@@ -142,6 +142,7 @@ vite.config.js
 /frontend/vite.manual-chunks.js
 /frontend/vite.manual-chunks.d.ts
 docs/*
+!docs/agent-resource-safety.md
 !docs/PAYMENT.md
 !docs/PAYMENT_CN.md
 !docs/ADMIN_PAYMENT_INTEGRATION_API.md

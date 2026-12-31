@@ -581,3 +581,44 @@ func TestGrokVoiceBodyReadUnifiedClassificationAndTimeoutConfig(t *testing.T) {
 		require.Equal(t, time.Duration(0), wrappedTimeout, "server-wrapped request must not apply a competing inner deadline")
 	})
 }
+
+func TestGrokVoiceRequestBodyMemoryOverload(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, readTimeoutSec := range []int{0, 120} {
+		cfg := &config.Config{
+			RunMode: config.RunModeSimple,
+			Gateway: config.GatewayConfig{RequestBodyReadTimeoutSeconds: readTimeoutSec},
+		}
+		billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+		t.Cleanup(billing.Stop)
+		h := &OpenAIGatewayHandler{
+			gatewayService:      &service.OpenAIGatewayService{},
+			billingCacheService: billing,
+			apiKeyService:       &service.APIKeyService{},
+			concurrencyHelper:   &ConcurrencyHelper{concurrencyService: service.NewConcurrencyService(nil)},
+			cfg:                 cfg,
+		}
+		for _, endpoint := range []string{"tts", "stt", "custom-voices"} {
+			t.Run(fmt.Sprintf("timeout=%d/%s", readTimeoutSec, endpoint), func(t *testing.T) {
+				router := gin.New()
+				router.Use(middleware.RequestBodyLimit(1024, pkghttputil.NewBodyMemoryBudget(1)))
+				router.Use(func(c *gin.Context) {
+					c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+						Group: &service.Group{Platform: service.PlatformGrok},
+						User:  &service.User{ID: 1},
+					})
+					c.Next()
+				})
+				router.POST("/v1/"+endpoint, func(c *gin.Context) { h.GrokVoice(c, endpoint) })
+				req := httptest.NewRequest(http.MethodPost, "/v1/"+endpoint, strings.NewReader(`{"input":"hello"}`))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+
+				require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+				require.Equal(t, "1", rec.Header().Get("Retry-After"))
+				require.Contains(t, rec.Body.String(), "Request body buffering capacity is exhausted")
+			})
+		}
+	}
+}

@@ -263,13 +263,21 @@ func (h *GatewayHandler) recordSystemOneUsage(c *gin.Context, apiKey *service.AP
 	requestPayloadHash := service.HashUsageRequestPayload(body)
 	upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
 
+	// An interior pointer into SystemOneForwardResult would also retain its
+	// response body while usage waits in the queue. Copy only billing metadata.
+	forwardResult := result.ForwardResult
+	upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+	channelUsageFields := mapping.ToUsageFields(model, forwardResult.UpstreamModel)
+	requestedPublicModel := compositeRequestedPublicModel(apiKey, model)
+	clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
+
 	h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 		if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
-			Result:                 &result.ForwardResult,
+			Result:                 &forwardResult,
 			APIKey:                 apiKey,
 			User:                   apiKey.User,
 			Account:                account,
-			UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
+			UpstreamCostMultiplier: upstreamCostMultiplier,
 			Subscription:           subscription,
 			InboundEndpoint:        inboundEndpoint,
 			UpstreamEndpoint:       upstreamEndpoint,
@@ -279,9 +287,9 @@ func (h *GatewayHandler) recordSystemOneUsage(c *gin.Context, apiKey *service.AP
 			RequestPayloadHash:     requestPayloadHash,
 			APIKeyService:          h.apiKeyService,
 			QuotaPlatform:          quotaPlatform,
-			ChannelUsageFields:     mapping.ToUsageFields(model, result.UpstreamModel),
-			RequestedPublicModel:   compositeRequestedPublicModel(apiKey, model),
-			UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+			ChannelUsageFields:     channelUsageFields,
+			RequestedPublicModel:   requestedPublicModel,
+			UpstreamAttempts:       clonedAttempts,
 		}); err != nil {
 			logger.L().With(
 				zap.String("component", "handler.gateway.systemone"),
