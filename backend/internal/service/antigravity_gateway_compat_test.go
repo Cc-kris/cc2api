@@ -586,7 +586,7 @@ func TestAntigravityCompatClientDisconnectDrainsUsage(t *testing.T) {
 		"",
 		`data: {"response":{"responseId":"resp_3757","candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":15}}}`,
 		"",
-	}, "\n")
+	}, "\n") + "\n"
 	resp := &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -806,6 +806,67 @@ func TestAntigravityCompatTerminalFrameRequiresBlankLineDelimiter(t *testing.T) 
 				if route.chat {
 					require.NotContains(t, wire, `"finish_reason":"stop"`)
 				}
+			})
+		}
+	}
+}
+
+func TestAntigravityCompatClientDisconnectDiscardsUnclosedTrailingFrame(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	closedFrames := "" +
+		`data: {"response":{"responseId":"resp_disc","candidates":[{"content":{"parts":[{"text":"partial"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":1}}}` + "\n\n" +
+		`data: {"response":{"responseId":"resp_disc","candidates":[{"content":{"parts":[{"text":"more"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":9}}}` + "\n\n"
+	unclosedTerminal := `data: {"response":{"responseId":"resp_disc","candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":99}}}`
+
+	routes := []struct {
+		name string
+		path string
+		run  func(*AntigravityGatewayService, *gin.Context, *http.Response) (*antigravityStreamResult, error)
+	}{
+		{
+			name: "chat_completions",
+			path: "/v1/chat/completions",
+			run: func(svc *AntigravityGatewayService, c *gin.Context, resp *http.Response) (*antigravityStreamResult, error) {
+				return svc.handleChatCompletionsStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high", false)
+			},
+		},
+		{
+			name: "responses",
+			path: "/v1/responses",
+			run: func(svc *AntigravityGatewayService, c *gin.Context, resp *http.Response) (*antigravityStreamResult, error) {
+				return svc.handleResponsesStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high")
+			},
+		},
+	}
+
+	tails := []struct {
+		name string
+		tail string
+	}{
+		{name: "single_newline_no_blank_line", tail: unclosedTerminal + "\n"},
+		{name: "no_newline_eof", tail: unclosedTerminal},
+	}
+
+	for _, route := range routes {
+		for _, tc := range tails {
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, nil)
+				c, _ := newAntigravityGatewayCompatContext(http.MethodPost, route.path, nil)
+				c.Writer = &antigravityFailingWriter{ResponseWriter: c.Writer, failAfter: 0}
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(closedFrames + tc.tail)),
+				}
+
+				result, err := route.run(svc, c, resp)
+
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.True(t, result.clientDisconnect)
+				require.Equal(t, 8, result.usage.InputTokens)
+				require.Equal(t, 9, result.usage.OutputTokens, "unclosed trailing frame usage must be discarded on client disconnect EOF")
 			})
 		}
 	}

@@ -370,7 +370,7 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	if failure := streamStatus.failure(); failure != nil {
 		_ = resp.Body.Close()
 		wasWritten := c.Writer.Written()
-		writeGatewayCCError(c, http.StatusBadGateway, "server_error", failure.message)
+		writeGatewayCCError(c, http.StatusBadGateway, firstNonEmpty(failure.errType, "server_error"), failure.message)
 		if !wasWritten {
 			MarkResponseCommitted(c)
 		}

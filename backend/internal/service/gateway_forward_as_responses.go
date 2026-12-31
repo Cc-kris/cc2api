@@ -490,7 +490,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	if failure := streamStatus.failure(); failure != nil {
 		_ = resp.Body.Close()
 		wasWritten := c.Writer.Written()
-		writeResponsesError(c, http.StatusBadGateway, "server_error", failure.message)
+		writeResponsesError(c, http.StatusBadGateway, firstNonEmpty(failure.errType, "server_error"), failure.message)
 		if !wasWritten {
 			MarkResponseCommitted(c)
 		}

@@ -328,15 +328,12 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStream(
 				queueBudget.release(len(event.line))
 			}
 			if !open {
+				// Any data without a closing blank-line SSE frame delimiter at EOF is an
+				// incomplete/truncated frame and must never be flushed into billing or terminals.
+				session.discardPendingFrame()
 				if writer.Disconnected() {
-					// Client is already gone: flush pending lines only for billing usage
-					// (emitOrBuffer is a no-op once disconnected) and never synthesize terminals.
-					session.flushFrame()
 					return session.collectResult(true), nil
 				}
-				// Any data without a closing blank-line SSE frame delimiter at EOF is an
-				// incomplete/truncated frame and must never trigger sawTerminal or finish().
-				session.discardPendingFrame()
 				if !session.hasMeaningfulData() {
 					return nil, antigravityCompatEmptyStreamError()
 				}

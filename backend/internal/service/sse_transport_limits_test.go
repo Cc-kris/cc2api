@@ -442,6 +442,9 @@ func TestAnthropicCompatTerminalResetAndExplicitErrorPriority(t *testing.T) {
 			{"cc_stream", true, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
 				return gateway.handleCCStreamingFromAnthropic(resp, c, "m", "m", nil, time.Now(), true)
 			}},
+			{"responses_stream", true, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+				return gateway.handleResponsesStreamingResponse(resp, c, "m", "m", nil, time.Now(), mapping)
+			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				rec := httptest.NewRecorder()
@@ -456,7 +459,58 @@ func TestAnthropicCompatTerminalResetAndExplicitErrorPriority(t *testing.T) {
 				require.ErrorAs(t, err, &sseErr)
 				if !tc.stream {
 					require.Equal(t, http.StatusBadGateway, rec.Code)
+				} else if tc.name == "responses_stream" {
+					require.Contains(t, rec.Body.String(), "response.failed")
 				}
+				require.NotContains(t, rec.Body.String(), "response.completed")
+				require.NotContains(t, rec.Body.String(), "data: [DONE]")
+			})
+		}
+	})
+
+	t.Run("transport_limit_after_closed_stop_reason_takes_precedence", func(t *testing.T) {
+		wire := "" +
+			"event: message_start\n" +
+			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_lim_after_term\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"usage\":{\"input_tokens\":3}}}\n\n" +
+			"event: content_block_start\n" +
+			"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+			"event: content_block_delta\n" +
+			"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n" +
+			"event: message_delta\n" +
+			"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+			": x1\n: x2\n: x3\n: x4\n: x5\n\n"
+
+		for _, tc := range []struct {
+			name   string
+			stream bool
+			call   func(*http.Response, *gin.Context) (*ForwardResult, error)
+		}{
+			{"cc_buffered", false, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+				return gateway.handleCCBufferedFromAnthropic(resp, c, "m", "m", nil, time.Now())
+			}},
+			{"responses_buffered", false, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+				return gateway.handleResponsesBufferedStreamingResponse(resp, c, "m", "m", nil, time.Now(), mapping)
+			}},
+			{"cc_stream", true, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+				return gateway.handleCCStreamingFromAnthropic(resp, c, "m", "m", nil, time.Now(), true)
+			}},
+			{"responses_stream", true, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+				return gateway.handleResponsesStreamingResponse(resp, c, "m", "m", nil, time.Now(), mapping)
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+				resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(wire))}
+				defer func() { _ = resp.Body.Close() }()
+
+				_, err := tc.call(resp, c)
+				require.ErrorIs(t, err, errSSETransportLimit)
+				if !tc.stream {
+					require.Equal(t, http.StatusBadGateway, rec.Code)
+				}
+				require.Contains(t, rec.Body.String(), "response_too_large")
 				require.NotContains(t, rec.Body.String(), "response.completed")
 				require.NotContains(t, rec.Body.String(), "data: [DONE]")
 			})
