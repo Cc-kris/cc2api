@@ -589,8 +589,20 @@ func TestOpenAIImageOutputCounter_NonStringFieldsRejected(t *testing.T) {
 				data: `{"type":"response.output_item.done","item":{"type":123,"id":"ig_7","result":"ZmFrZQ=="}}`,
 			},
 			{
+				name: "response.output_item.done explicit null type rejected even with string result",
+				data: `{"type":"response.output_item.done","item":{"type":null,"id":"ig_null_type","result":"ZmFrZQ=="}}`,
+			},
+			{
+				name: "response.output_item.done explicit empty type rejected even with string result",
+				data: `{"type":"response.output_item.done","item":{"type":"","id":"ig_empty_type","result":"ZmFrZQ=="}}`,
+			},
+			{
+				name: "response.output_item.done explicit whitespace type rejected even with string result",
+				data: `{"type":"response.output_item.done","item":{"type":"   ","id":"ig_ws_type","result":"ZmFrZQ=="}}`,
+			},
+			{
 				name: "response.completed output non-string payloads",
-				data: `{"type":"response.completed","response":{"output":[{"type":"image_generation_call","id":"ig_8","result":123},{"type":"image_generation.completed","id":"ig_9","b64_json":{},"url":true},{"type":{},"id":"ig_10","url":"https://example.com/a.png"}]}}`,
+				data: `{"type":"response.completed","response":{"output":[{"type":"image_generation_call","id":"ig_8","result":123},{"type":"image_generation.completed","id":"ig_9","b64_json":{},"url":true},{"type":{},"id":"ig_10","url":"https://example.com/a.png"},{"type":null,"id":"ig_11","result":"ZmFrZQ=="},{"type":"","id":"ig_12","url":"https://example.com/b.png"}]}}`,
 			},
 		}
 
@@ -612,7 +624,9 @@ func TestOpenAIImageOutputCounter_NonStringFieldsRejected(t *testing.T) {
 			"output": [
 				{"type": "image_generation_call", "id": "ig_1", "result": {}, "size": "1024x1024"},
 				{"type": "image_generation.completed", "id": "ig_2", "result": [], "b64_json": true, "url": 123},
-				{"type": 999, "id": "ig_3", "result": "real-b64"}
+				{"type": 999, "id": "ig_3", "result": "real-b64"},
+				{"type": null, "id": "ig_4", "result": "real-b64"},
+				{"type": "", "id": "ig_5", "result": "real-b64"}
 			]
 		}`)
 		if got := countOpenAIResponseImageOutputsFromJSONBytes(jsonPayload); got != 0 {

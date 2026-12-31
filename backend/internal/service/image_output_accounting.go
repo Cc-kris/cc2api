@@ -138,12 +138,11 @@ func (c *openAIImageOutputCounter) addImageOutputItem(item gjson.Result) {
 		return
 	}
 	typeField := item.Get("type")
-	if typeField.Exists() && typeField.Type != gjson.Null && typeField.Type != gjson.String {
-		return
-	}
-	itemType := trimmedGJSONString(typeField)
-	if itemType != "" && itemType != "image_generation_call" && itemType != "image_generation.completed" && itemType != "image_edit.completed" {
-		return
+	if typeField.Exists() {
+		itemType := trimmedGJSONString(typeField)
+		if itemType != "image_generation_call" && itemType != "image_generation.completed" && itemType != "image_edit.completed" {
+			return
+		}
 	}
 	if strings.Contains(strings.ToLower(item.Raw), "partial_image") {
 		return
