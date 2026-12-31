@@ -104,12 +104,13 @@ func ApplyLegacyRequestFields(requestType RequestType, fallbackStream bool, fall
 }
 
 type UsageLog struct {
-	ID        int64
-	UserID    int64
-	APIKeyID  int64
-	AccountID int64
-	RequestID string
-	Model     string
+	OpsRequestID string `json:"-"` // Write-only logical correlation; never used for billing or deduplication of charges.
+	ID           int64
+	UserID       int64
+	APIKeyID     int64
+	AccountID    int64
+	RequestID    string
+	Model        string
 	// RequestedModel is the client-requested model name recorded for stable user/admin display.
 	// Empty should be treated as Model for backward compatibility with historical rows.
 	RequestedModel string
@@ -152,10 +153,10 @@ type UsageLog struct {
 	ImageOutputTokens int
 	ImageOutputCost   float64
 
-	InputCost         float64
-	OutputCost        float64
-	CacheCreationCost float64
-	CacheReadCost     float64
+	InputCost                 float64
+	OutputCost                float64
+	CacheCreationCost         float64
+	CacheReadCost             float64
 	TotalCost                 float64
 	ActualCost                float64
 	RateMultiplier            float64

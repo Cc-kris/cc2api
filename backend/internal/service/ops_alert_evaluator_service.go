@@ -659,7 +659,7 @@ func (s *OpsAlertEvaluatorService) computeRuleMetric(
 		}
 		return float64(result.Score), true
 	case "final_failure_rate":
-		if overview.RequestCountSLA <= 0 && overview.RequestCountTotal <= 0 {
+		if overview.RequestCountTotal <= 0 {
 			return 0, false
 		}
 		return finalFailureRate(overview) * 100, true

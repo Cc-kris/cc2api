@@ -131,13 +131,28 @@ func (s *PaymentService) cancelCore(ctx context.Context, o *dbent.PaymentOrder, 
 	if err != nil {
 		return "", fmt.Errorf("update order status: %w", err)
 	}
-	if c > 0 {
-		auditAction := "ORDER_CANCELLED"
-		if fs == OrderStatusExpired {
-			auditAction = "ORDER_EXPIRED"
+	if c == 0 {
+		// A webhook can settle the order between QueryOrder and the UPDATE.
+		current, err := s.entClient.PaymentOrder.Get(ctx, o.ID)
+		if err != nil {
+			return "", fmt.Errorf("reload order after cancellation conflict: %w", err)
 		}
-		s.writeAuditLog(ctx, o.ID, auditAction, op, map[string]any{"detail": ad})
+		if current.PaidAt != nil || current.Status == OrderStatusPaid || current.Status == OrderStatusRecharging || current.Status == OrderStatusCompleted {
+			return checkPaidResultAlreadyPaid, nil
+		}
+		if fs == OrderStatusExpired {
+			return "", nil // Another worker transitioned it; don't count it again.
+		}
+		if current.Status == OrderStatusCancelled {
+			return checkPaidResultCancelled, nil
+		}
+		return "", infraerrors.BadRequest("INVALID_STATUS", "order cannot be cancelled in current status")
 	}
+	auditAction := "ORDER_CANCELLED"
+	if fs == OrderStatusExpired {
+		auditAction = "ORDER_EXPIRED"
+	}
+	s.writeAuditLog(ctx, o.ID, auditAction, op, map[string]any{"detail": ad})
 	return checkPaidResultCancelled, nil
 }
 
@@ -180,19 +195,7 @@ func (s *PaymentService) checkPaidWithOptions(ctx context.Context, o *dbent.Paym
 			}
 			resp = retriedResp
 		}
-		notificationTradeNo := o.PaymentTradeNo
-		if upstreamTradeNo := strings.TrimSpace(resp.TradeNo); paymentOrderShouldPersistUpstreamTradeNo(queryRef, upstreamTradeNo, notificationTradeNo) {
-			if _, updateErr := s.entClient.PaymentOrder.Update().
-				Where(paymentorder.IDEQ(o.ID)).
-				SetPaymentTradeNo(upstreamTradeNo).
-				Save(ctx); updateErr != nil {
-				slog.Error("persist upstream trade no during checkPaid failed", "orderID", o.ID, "tradeNo", upstreamTradeNo, "error", updateErr)
-			} else {
-				o.PaymentTradeNo = upstreamTradeNo
-			}
-			notificationTradeNo = upstreamTradeNo
-		}
-		if err := s.HandlePaymentNotification(ctx, &payment.PaymentNotification{TradeNo: notificationTradeNo, OrderID: o.OutTradeNo, Amount: resp.Amount, Status: payment.ProviderStatusSuccess, Metadata: resp.Metadata}, prov.ProviderKey()); err != nil {
+		if err := s.confirmQueriedPayment(ctx, o, queryRef, prov, resp); err != nil {
 			slog.Error("fulfillment failed during checkPaid", "orderID", o.ID, "error", err)
 			// Still return already_paid — order was paid, fulfillment can be retried
 		}
@@ -207,6 +210,16 @@ func (s *PaymentService) checkPaidWithOptions(ctx context.Context, o *dbent.Paym
 		finishProviderCall()
 	}
 	return ""
+}
+
+// Never pre-write a query result: confirmPayment validates identity and amount,
+// then toPaid persists the trade number in the same conditional status update.
+func (s *PaymentService) confirmQueriedPayment(ctx context.Context, order *dbent.PaymentOrder, queryRef string, prov payment.Provider, resp *payment.QueryOrderResponse) error {
+	tradeNo := order.PaymentTradeNo
+	if paymentOrderShouldPersistUpstreamTradeNo(queryRef, resp.TradeNo, tradeNo) {
+		tradeNo = strings.TrimSpace(resp.TradeNo)
+	}
+	return s.confirmPayment(ctx, order.ID, tradeNo, resp.Amount, prov.ProviderKey(), resp.Metadata)
 }
 
 func requeryPaidOrderOnce(ctx context.Context, prov payment.Provider, queryRef string) (*payment.QueryOrderResponse, bool) {

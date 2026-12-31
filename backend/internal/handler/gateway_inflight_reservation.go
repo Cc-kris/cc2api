@@ -175,6 +175,7 @@ func wrapUsageRecordTaskInflight(parent context.Context, task service.UsageRecor
 	if task == nil {
 		return nil, inflightNoop
 	}
+	task = service.WithUsageCorrelation(parent, task)
 	var releases []func()
 	if parent != nil {
 		for _, res := range service.InflightReservationsFromContext(parent) {

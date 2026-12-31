@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/stretchr/testify/require"
 )
 
 func TestBuildOpsErrorLogsWhere_QueryUsesQualifiedColumns(t *testing.T) {
@@ -61,10 +62,10 @@ func TestBuildOpsErrorLogsWhere_SemanticFiltersDoNotAddGenericClientStatus(t *te
 
 	impact := true
 	where, _ = buildOpsErrorLogsWhere(&service.OpsErrorLogFilter{ImpactPlatformSLA: &impact, View: "all"})
-	if strings.Count(where, "COALESCE(e.upstream_status_code, e.status_code, 0) >= 400") > 1 {
+	if strings.Count(where, "COALESCE(NULLIF(e.upstream_status_code, 0), e.status_code, 0) >= 400") > 1 {
 		t.Fatalf("SLA drill-down should not duplicate generic client status filter: %s", where)
 	}
-	if !strings.Contains(where, "COALESCE(e.upstream_status_code, e.status_code, 0) >= 400") {
+	if !strings.Contains(where, "COALESCE(NULLIF(e.upstream_status_code, 0), e.status_code, 0) >= 400") {
 		t.Fatalf("SLA condition should still enforce effective status: %s", where)
 	}
 }
@@ -107,4 +108,37 @@ func TestBuildOpsAlertEventsWhereIncludesModelDimension(t *testing.T) {
 	if !strings.Contains(where, "(dimensions->>'model') = $") {
 		t.Fatalf("where should include model dimension: %s", where)
 	}
+}
+
+func TestBuildOpsErrorLogsWhere_ClientFailedIndependentOfEffectiveResult(t *testing.T) {
+	const client = "COALESCE(e.status_code, 0)"
+	const effective = "COALESCE(NULLIF(e.upstream_status_code, 0), e.status_code, 0)"
+	for _, result := range []string{"final_failed", "recovered", "unknown", "client_aborted"} {
+		where, args := buildOpsErrorLogsWhere(&service.OpsErrorLogFilter{ErrorResult: result, View: "all"})
+		require.Equal(t, []any{result}, args)
+		require.Contains(t, where, "COALESCE(e.is_count_tokens, false) = false")
+		require.Contains(t, where, effective+" AS effective_status_code")
+		require.Contains(t, where, unifiedVisibleResultSQL()+" = $1")
+		require.NotContains(t, where, client+" >= 400")
+	}
+	for _, f := range []*service.OpsErrorLogFilter{nil, {ErrorResult: "invalid"}} {
+		where, _ := buildOpsErrorLogsWhere(f)
+		require.Contains(t, where, client+" >= 400")
+	}
+	for failed, predicate := range map[bool]string{true: ">= 400", false: "< 400"} {
+		filter := &service.OpsErrorLogFilter{ClientFailed: &failed, View: "all"}
+		where, _ := buildOpsErrorLogsWhere(filter)
+		require.Contains(t, where, client+" "+predicate)
+		require.NotContains(t, where, "upstream_status_code")
+		filter.ErrorResult = "final_failed"
+		where, _ = buildOpsErrorLogsWhere(filter)
+		require.Contains(t, where, client+" "+predicate)
+		require.Contains(t, where, "WHEN effective_status_code >= 400 THEN 'final_failed'")
+	}
+	f := &service.OpsErrorLogFilter{StatusCodes: []int{503}, SortBy: "status_code", View: "all"}
+	where, _ := buildOpsErrorLogsWhere(f)
+	require.Contains(t, where, effective+" = ANY($1)")
+	require.Contains(t, opsErrorLogsOrderBy(f), effective)
+	f.UserScoped = true
+	require.NotContains(t, opsErrorLogsOrderBy(f), "upstream_status_code")
 }

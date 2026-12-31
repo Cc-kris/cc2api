@@ -21,6 +21,7 @@ const VISIBLE_METHOD_ALIASES = {
 export type VisiblePaymentMethod = 'alipay' | 'wxpay' | 'stripe' | 'airwallex'
 export type StripeVisibleMethod = 'alipay' | 'wechat_pay'
 export type PaymentLaunchKind =
+  | 'confirming'
   | 'qr_waiting'
   | 'redirect_waiting'
   | 'stripe_popup'
@@ -31,6 +32,7 @@ export type PaymentLaunchKind =
   | 'unhandled'
 
 export interface PaymentRecoverySnapshot {
+  confirming?: boolean
   orderId: number
   amount: number
   qrCode: string
@@ -171,6 +173,11 @@ export function decidePaymentLaunch(
     resumeToken: result.resume_token || '',
   }, context.now)
 
+  if (result.result_type === 'confirming' && baseState.orderId && baseState.outTradeNo) {
+    const state = { ...baseState, confirming: true, qrCode: '', payUrl: '' }
+    return { kind: 'confirming', paymentState: state, recovery: state }
+  }
+
   if (visibleMethod === 'airwallex' && baseState.clientSecret && baseState.intentId) {
     if (!context.airwallexRouteUrl) {
       return { kind: 'unhandled', paymentState: baseState, recovery: baseState }
@@ -308,6 +315,7 @@ export function readPaymentRecoverySnapshot(
     }
 
     return {
+      ...(parsed.confirming === true ? { confirming: true } : {}),
       orderId: parsed.orderId,
       amount: parsed.amount,
       qrCode: parsed.qrCode,

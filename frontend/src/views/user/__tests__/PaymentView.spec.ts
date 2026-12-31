@@ -371,6 +371,43 @@ describe('PaymentView WeChat JSAPI flow', () => {
     })
   })
 
+  it('retains an ambiguous mobile QR fallback for confirmation without another create', async () => {
+    routeState.query = {
+      wechat_resume: '1',
+      wechat_resume_token: 'resume-token-h5',
+      payment_type: 'wxpay_direct',
+    }
+    createOrder
+      .mockRejectedValueOnce({ reason: 'WECHAT_H5_NOT_AUTHORIZED' })
+      .mockResolvedValueOnce({
+        order_id: 779,
+        amount: 88,
+        pay_amount: 88,
+        fee_rate: 0,
+        expires_at: '2099-01-01T00:10:00.000Z',
+        payment_type: 'wxpay',
+        result_type: 'confirming',
+        out_trade_no: 'sub2_pending_779',
+      })
+
+    const wrapper = shallowMount(PaymentView, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Teleport: true, Transition: false } },
+    })
+    await flushPromises()
+    await flushPromises()
+
+    expect(createOrder).toHaveBeenCalledTimes(2)
+    expect(showError).not.toHaveBeenCalled()
+    expect(showWarning).not.toHaveBeenCalledWith('payment.errors.mobilePaymentFallbackToQr')
+    expect(wrapper.findComponent({ name: 'PaymentStatusPanel' }).props()).toMatchObject({
+      orderId: 779, confirming: true, qrCode: '',
+    })
+    expect(JSON.parse(window.localStorage.getItem(PAYMENT_RECOVERY_STORAGE_KEY) || '{}')).toMatchObject({
+      confirming: true, outTradeNo: 'sub2_pending_779', orderId: 779,
+    })
+    wrapper.unmount()
+  })
+
   it('falls back to QR flow when mobile WeChat payment is unavailable', async () => {
     routeState.query = {
       wechat_resume: '1',

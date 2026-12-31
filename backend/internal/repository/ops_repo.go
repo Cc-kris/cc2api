@@ -193,7 +193,7 @@ func opsErrorLogsOrderBy(filter *service.OpsErrorLogFilter) string {
 		if userScoped {
 			column = "COALESCE(e.status_code, 0)"
 		} else {
-			column = "COALESCE(e.upstream_status_code, e.status_code, 0)"
+			column = opsEffectiveStatusExprFor("e")
 		}
 	default:
 		column = "e.created_at"
@@ -263,7 +263,7 @@ SELECT
   COALESCE(e.error_owner, ''),
   COALESCE(e.error_source, ''),
   e.severity,
-  COALESCE(e.upstream_status_code, e.status_code, 0),
+  ` + opsEffectiveStatusExprFor("e") + `,
   COALESCE(e.status_code, 0),
   COALESCE(e.platform, ''),
   COALESCE(e.model, ''),
@@ -620,7 +620,7 @@ SELECT
   COALESCE(e.error_owner, ''),
   COALESCE(e.error_source, ''),
   e.severity,
-  COALESCE(e.upstream_status_code, e.status_code, 0),
+  ` + opsEffectiveStatusExprFor("e") + `,
   COALESCE(e.status_code, 0),
   COALESCE(e.platform, ''),
   COALESCE(e.model, ''),
@@ -1107,42 +1107,42 @@ INSERT INTO ops_system_log_cleanup_audits (
 }
 
 func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
-	if filter != nil && filter.UserScoped {
+	if filter == nil {
+		filter = &service.OpsErrorLogFilter{}
+	}
+	if filter.UserScoped {
 		return buildUserScopedOpsErrorLogsWhere(filter)
 	}
 	clauses := make([]string, 0, 12)
 	args := make([]any, 0, 12)
 	clauses = append(clauses, "1=1")
 
-	phaseFilter := ""
-	if filter != nil {
-		phaseFilter = strings.TrimSpace(strings.ToLower(filter.Phase))
-	}
-	// ops_error_logs stores client-visible error requests (status>=400),
-	// but we also persist "recovered" upstream errors (status<400) for upstream health visibility.
-	// If Resolved is not specified, do not filter by resolved state (backward-compatible).
-	resolvedFilter := (*bool)(nil)
-	if filter != nil {
-		resolvedFilter = filter.Resolved
-	}
-	categoryFilter := ""
-	hasImpactPlatformSLAFilter := false
-	hasClientFailedFilter := false
-	if filter != nil {
-		categoryFilter = strings.TrimSpace(strings.ToLower(filter.Category))
-		hasImpactPlatformSLAFilter = filter.ImpactPlatformSLA != nil
-		hasClientFailedFilter = filter.ClientFailed != nil
-	}
+	phaseFilter := strings.ToLower(strings.TrimSpace(filter.Phase))
+	categoryFilter := strings.ToLower(strings.TrimSpace(filter.Category))
+	resolvedFilter := filter.Resolved
 
 	// Keep generic request-error lists scoped to client-visible errors.
-	// Semantic detail filters (SLA/category/client_failed) define their own status scope,
+	// Semantic detail filters (SLA/category/client_failed/error_result) define their own status scope,
 	// so applying the generic status filter here can make drill-down lists disagree
 	// with the cards that opened them.
-	if filter != nil && filter.ProviderHealth {
+	if filter.ProviderHealth {
 		clauses = append(clauses, "e.error_phase IN ('upstream', 'account_auth')")
 	}
-	if (filter == nil || !filter.ProviderHealth) && phaseFilter != "upstream" && categoryFilter == "" && !hasImpactPlatformSLAFilter && !hasClientFailedFilter {
-		clauses = append(clauses, "COALESCE(e.status_code, 0) >= 400")
+	// Only recognized results may bypass the generic client-visible scope.
+	effectiveStatus := opsEffectiveStatusExprFor("e")
+	switch result := strings.ToLower(strings.TrimSpace(filter.ErrorResult)); result {
+	case service.OpsUnifiedErrorResultFinalFailed, service.OpsUnifiedErrorResultRecovered,
+		service.OpsUnifiedErrorResultUnknown, service.OpsUnifiedErrorResultClientAborted:
+		// Status metrics can include aborted requests; an explicit error_result
+		// instead selects exactly one of the unified list's visible outcomes.
+		args = append(args, result)
+		clauses = append(clauses, "COALESCE(e.is_count_tokens, false) = false",
+			`EXISTS (SELECT 1 FROM (SELECT `+unifiedErrorClassificationColumnsSQL()+` OFFSET 0) AS signals
+			 WHERE `+unifiedVisibleResultSQL()+` = $`+itoa(len(args))+`)`)
+	default:
+		if !filter.ProviderHealth && phaseFilter != "upstream" && categoryFilter == "" && filter.ImpactPlatformSLA == nil && filter.ClientFailed == nil {
+			clauses = append(clauses, "COALESCE(e.status_code, 0) >= 400")
+		}
 	}
 
 	if filter.StartTime != nil && !filter.StartTime.IsZero() {
@@ -1208,9 +1208,9 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 	if filter != nil {
 		if filter.ClientFailed != nil {
 			if *filter.ClientFailed {
-				clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) >= 400")
+				clauses = append(clauses, "COALESCE(e.status_code, 0) >= 400")
 			} else {
-				clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) < 400")
+				clauses = append(clauses, "COALESCE(e.status_code, 0) < 400")
 			}
 		}
 		if filter.ImpactPlatformSLA != nil {
@@ -1233,16 +1233,6 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 		case "business_limited":
 			clauses = append(clauses, "COALESCE(e.is_business_limited,false) = true")
 		}
-		switch strings.TrimSpace(strings.ToLower(filter.ErrorResult)) {
-		case service.OpsUnifiedErrorResultFinalFailed:
-			clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) >= 400")
-		case service.OpsUnifiedErrorResultRecovered:
-			clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) > 0 AND COALESCE(e.upstream_status_code, e.status_code, 0) < 400")
-		case service.OpsUnifiedErrorResultUnknown:
-			clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) = 0")
-		case service.OpsUnifiedErrorResultClientAborted:
-			clauses = append(clauses, opsClientDisconnectConditionFor("e"))
-		}
 	}
 
 	// View filter: errors vs excluded vs all.
@@ -1264,12 +1254,12 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 	}
 	if len(filter.StatusCodes) > 0 {
 		args = append(args, pq.Array(filter.StatusCodes))
-		clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) = ANY($"+itoa(len(args))+")")
+		clauses = append(clauses, effectiveStatus+" = ANY($"+itoa(len(args))+")")
 	} else if filter.StatusCodesOther {
 		// "Other" means: status codes not in the common list.
 		known := []int{400, 401, 403, 404, 409, 422, 429, 500, 502, 503, 504, 529}
 		args = append(args, pq.Array(known))
-		clauses = append(clauses, "NOT (COALESCE(e.upstream_status_code, e.status_code, 0) = ANY($"+itoa(len(args))+"))")
+		clauses = append(clauses, "NOT ("+effectiveStatus+" = ANY($"+itoa(len(args))+"))")
 	}
 	// Exact correlation keys (preferred for request↔upstream linkage).
 	if rid := strings.TrimSpace(filter.RequestID); rid != "" {

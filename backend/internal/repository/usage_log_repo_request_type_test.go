@@ -122,6 +122,7 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
 			sqlmock.AnyArg(), // upstream_request_id
 			log.NativeCompactionV2,
 			log.LongContextBillingApplied,
+			nil, // ops_request_id
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(99), createdAt))
 
@@ -233,6 +234,7 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
 			sqlmock.AnyArg(), // upstream_request_id
 			log.NativeCompactionV2,
 			log.LongContextBillingApplied,
+			nil, // ops_request_id
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(100), createdAt))
 
@@ -1184,11 +1186,11 @@ func TestUsageLogLongContextBillingApplied_EndToEndRoundTrip(t *testing.T) {
 			// Verify single insert preparation & batch insert query wiring.
 			prepared := prepareUsageLogInsert(usageLog)
 			require.Len(t, prepared.args, len(usageLogInsertArgTypes))
-			require.Equal(t, tc.wantApplied, prepared.args[len(prepared.args)-1])
+			require.Equal(t, tc.wantApplied, prepared.args[len(prepared.args)-2])
 
 			batchQuery, batchArgs := buildUsageLogBatchInsertQuery([]string{"k"}, map[string]usageLogInsertPrepared{"k": prepared})
 			require.Contains(t, batchQuery, "long_context_billing_applied")
-			require.Equal(t, tc.wantApplied, batchArgs[len(batchArgs)-1])
+			require.Equal(t, tc.wantApplied, batchArgs[len(batchArgs)-2])
 
 			// Verify scanUsageLog decodes long_context_billing_applied accurately.
 			scanned, err := scanUsageLog(usageLogScannerStub{values: []any{

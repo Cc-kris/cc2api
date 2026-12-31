@@ -12,38 +12,45 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 )
 
+// ErrEasyPayCreateUnknown means mapi.php may have accepted this order. Never
+// replay it or mark it failed; reconcile by the original out_trade_no.
+var ErrEasyPayCreateUnknown = errors.New("easypay create outcome unknown")
+
 // EasyPay constants.
 const (
-	easypayCodeSuccess     = 1
-	easypayStatusPaid      = 1
-	easypayHTTPTimeout     = 10 * time.Second
+	easypayCodeSuccess = 1
+	easypayStatusPaid  = 1
+	easypayHTTPTimeout = 10 * time.Second
 	// easypayCreateHTTPTimeout bounds one create-order (mapi.php) attempt.
 	// The gateway can take well over 10s under load; a 10s cut-off was the
 	// cause of online "充值不了" failures (issue #92).
 	easypayCreateHTTPTimeout = 60 * time.Second
 	// easypayCreateAttempts is the total number of create-order attempts
-	// (first try + retries). Retries only happen on network-level errors.
+	// (first try + retries). Only retry proven pre-send failures.
 	easypayCreateAttempts = 3
 	// easypayCreateRetryDelay is the base backoff between create attempts.
 	easypayCreateRetryDelay = 1 * time.Second
 	maxEasypayResponseSize  = 1 << 20 // 1MB
-	maxEasypayErrorSummary = 512
-	easypayAmountTolerance = 0.005
-	tradeStatusSuccess     = "TRADE_SUCCESS"
-	signTypeMD5            = "MD5"
-	paymentModePopup       = "popup"
-	deviceMobile           = "mobile"
+	maxEasypayErrorSummary  = 512
+	easypayAmountTolerance  = 0.005
+	tradeStatusSuccess      = "TRADE_SUCCESS"
+	signTypeMD5             = "MD5"
+	paymentModePopup        = "popup"
+	deviceMobile            = "mobile"
 )
 
 // EasyPay implements payment.Provider for the EasyPay aggregation platform.
@@ -206,7 +213,7 @@ func (e *EasyPay) createAPIPayment(ctx context.Context, req payment.CreatePaymen
 		return nil, fmt.Errorf("easypay create: %w", err)
 	}
 	var resp struct {
-		Code    int    `json:"code"`
+		Code    *int   `json:"code"`
 		Msg     string `json:"msg"`
 		TradeNo string `json:"trade_no"`
 		PayURL  string `json:"payurl"`
@@ -214,14 +221,25 @@ func (e *EasyPay) createAPIPayment(ctx context.Context, req payment.CreatePaymen
 		QRCode  string `json:"qrcode"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, fmt.Errorf("easypay parse: %w", err)
+		return nil, fmt.Errorf("%w: parse: %w", ErrEasyPayCreateUnknown, err)
 	}
-	if resp.Code != easypayCodeSuccess {
+	if resp.Code == nil {
+		return nil, fmt.Errorf("%w: missing code", ErrEasyPayCreateUnknown)
+	}
+	if *resp.Code != easypayCodeSuccess {
+		msg := strings.ToLower(strings.TrimSpace(resp.Msg))
+		if msg == "" || strings.Contains(msg, "已存在") || strings.Contains(msg, "重复") ||
+			strings.Contains(msg, "duplicate") || strings.Contains(msg, "already exist") {
+			return nil, fmt.Errorf("%w: code %d", ErrEasyPayCreateUnknown, *resp.Code)
+		}
 		return nil, fmt.Errorf("easypay error: %s", resp.Msg)
 	}
 	payURL := resp.PayURL
 	if req.IsMobile && resp.PayURL2 != "" {
 		payURL = resp.PayURL2
+	}
+	if strings.TrimSpace(payURL) == "" && strings.TrimSpace(resp.QRCode) == "" {
+		return nil, fmt.Errorf("%w: missing payment details", ErrEasyPayCreateUnknown)
 	}
 	base := e.apiBase()
 	return &payment.CreatePaymentResponse{
@@ -683,7 +701,7 @@ func (e *EasyPay) get(ctx context.Context, endpoint string, params map[string]st
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := withHTTPTimeout(ctx, easypayHTTPTimeout)
+	ctx, cancel := context.WithTimeout(ctx, easypayHTTPTimeout)
 	defer cancel()
 	req = req.WithContext(ctx)
 	client := e.httpClient
@@ -707,52 +725,57 @@ func (e *EasyPay) post(ctx context.Context, endpoint string, params map[string]s
 	return body, err
 }
 
-// withHTTPTimeout bounds a single request unless the caller already set a
-// tighter or explicit deadline on ctx.
-func withHTTPTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-	if _, ok := ctx.Deadline(); ok {
-		return ctx, func() {}
+// A timeout, EOF or missing trace event alone is not evidence that nothing
+// reached the gateway. Only retry dial/DNS errors before acquiring a connection.
+func easyPayDialFailure(err error) bool {
+	var op *net.OpError
+	if errors.As(err, &op) {
+		return op.Op == "dial"
 	}
-	return context.WithTimeout(ctx, d)
+	var dns *net.DNSError
+	return errors.As(err, &dns)
 }
 
-// postCreateOrder submits mapi.php with a per-attempt timeout and retries
-// transient network failures. Only transport-level errors are retried;
-// gateway business errors (code != 1) are returned to the caller untouched.
 func (e *EasyPay) postCreateOrder(ctx context.Context, endpoint string, params map[string]string) ([]byte, error) {
 	delay := easypayCreateRetryDelay
-	var lastErr error
-	for attempt := 1; attempt <= easypayCreateAttempts; attempt++ {
-		attemptCtx, cancel := context.WithTimeout(ctx, easypayCreateHTTPTimeout)
-		body, err := e.post(attemptCtx, endpoint, params)
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var connected atomic.Bool
+		trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
+		attemptCtx, cancel := context.WithTimeout(httptrace.WithClientTrace(ctx, trace), easypayCreateHTTPTimeout)
+		body, status, err := e.doPost(attemptCtx, endpoint, params, true)
 		cancel()
 		if err == nil {
+			if status < 200 || status >= 300 {
+				return nil, fmt.Errorf("%w: HTTP %d", ErrEasyPayCreateUnknown, status)
+			}
 			return body, nil
 		}
-		lastErr = err
-		if ctx.Err() != nil {
+		if status != 0 || connected.Load() || !easyPayDialFailure(err) {
+			return nil, fmt.Errorf("%w: %w", ErrEasyPayCreateUnknown, err)
+		}
+		if ctx.Err() != nil || attempt == easypayCreateAttempts {
 			return nil, err
 		}
-		if attempt == easypayCreateAttempts {
-			break
-		}
-		slog.Warn("[EasyPay] create order attempt failed, retrying",
-			"attempt", attempt, "max_attempts", easypayCreateAttempts, "error", err)
-		timer := time.NewTimer(delay)
+		slog.Warn("[EasyPay] create dial failed, retrying", "attempt", attempt, "error", err)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-			return nil, err
-		case <-timer.C:
+			return nil, ctx.Err()
+		case <-time.After(delay):
 		}
 		delay *= 2
 	}
-	return nil, lastErr
 }
 
 func (e *EasyPay) postRaw(ctx context.Context, endpoint string, params map[string]string) ([]byte, int, error) {
-	ctx, cancel := withHTTPTimeout(ctx, easypayHTTPTimeout)
+	ctx, cancel := context.WithTimeout(ctx, easypayHTTPTimeout)
 	defer cancel()
+	return e.doPost(ctx, endpoint, params, false)
+}
+
+func (e *EasyPay) doPost(ctx context.Context, endpoint string, params map[string]string, create bool) ([]byte, int, error) {
 	form := url.Values{}
 	for k, v := range params {
 		form.Set(k, v)
@@ -765,6 +788,12 @@ func (e *EasyPay) postRaw(ctx context.Context, endpoint string, params map[strin
 	client := e.httpClient
 	if client == nil {
 		client = &http.Client{}
+	}
+	if create {
+		// In particular, do not let http.Client replay the POST on 307/308.
+		c := *client
+		c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &c
 	}
 	resp, err := client.Do(req)
 	if err != nil {

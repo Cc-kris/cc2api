@@ -526,9 +526,9 @@ func TestBuildOpsHealthScoreReasons_CoversRequiredDisplayInputs(t *testing.T) {
 
 	reasons := buildOpsHealthScoreReasons(now, overview)
 	require.Len(t, reasons, 5)
-	requireHealthReasonValue(t, reasons, OpsHealthReasonFinalFailures, "5")
-	requireHealthReasonValue(t, reasons, OpsHealthReasonFailureRate, "5.00%")
-	requireHealthReasonValue(t, reasons, OpsHealthReasonEffectiveRequests, "100")
+	requireHealthReasonValue(t, reasons, OpsHealthReasonFinalFailures, "8")
+	requireHealthReasonValue(t, reasons, OpsHealthReasonFailureRate, "6.67%")
+	requireHealthReasonValue(t, reasons, OpsHealthReasonEffectiveRequests, "120")
 	requireHealthReasonValue(t, reasons, OpsHealthReasonImpactScope, "platform:2,upstream:4,client:4")
 	requireHealthReasonValue(t, reasons, OpsHealthReasonDependencyStatus, "redis:down,jobs_failed:1")
 }
@@ -561,3 +561,15 @@ func requireHealthReasonValue(t *testing.T, reasons []*OpsHealthScoreReason, cod
 func timePtr(v time.Time) *time.Time { return &v }
 
 func stringPtr(v string) *string { return &v }
+
+func TestFinalFailureCountDoesNotSwitchToSLASubset(t *testing.T) {
+	o := &OpsDashboardOverview{RequestCountTotal: 20, RequestCountSLA: 10, ErrorCountTotal: 10, UpstreamLimitedCount: 10}
+	require.EqualValues(t, 10, finalFailureCount(o))
+	require.Equal(t, 0.5, finalFailureRate(o))
+	o.RequestCountTotal++
+	o.RequestCountSLA++
+	o.ErrorCountTotal++
+	o.ErrorCountSLA++
+	require.EqualValues(t, 11, finalFailureCount(o))
+	require.InDelta(t, 11.0/21, finalFailureRate(o), 0.00001)
+}

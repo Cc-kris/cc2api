@@ -114,10 +114,10 @@ func injectCacheControlOnLastContentBlock(body []byte, idx int, msg *gjson.Resul
 	content := msg.Get("content")
 
 	if content.Type == gjson.String {
-		text := content.String()
+		// 复用带引号的 JSON token；Go 的 %q 会把 ESC、NUL 等写成非法 JSON 转义。
 		blockRaw := fmt.Sprintf(
 			`[{"type":"text","text":%s,"cache_control":{"type":"ephemeral","ttl":%q}}]`,
-			mustJSONString(text), claude.DefaultCacheControlTTL,
+			content.Raw, claude.DefaultCacheControlTTL,
 		)
 		if next, err := sjson.SetRawBytes(body, fmt.Sprintf("messages.%d.content", idx), []byte(blockRaw)); err == nil {
 			body = next
@@ -152,10 +152,4 @@ func injectCacheControlOnLastContentBlock(body []byte, idx int, msg *gjson.Resul
 		body = next
 	}
 	return body
-}
-
-// mustJSONString 把一个 Go string 序列化为合法 JSON string（含引号），
-// 用于 sjson.SetRawBytes 场景下手工拼 JSON。
-func mustJSONString(s string) string {
-	return fmt.Sprintf("%q", s)
 }

@@ -152,3 +152,25 @@ func TestOpsServiceGetIncidentOverview_LoadsLatestAIAnalysisReport(t *testing.T)
 	require.Equal(t, "最近一次手动 AI 分析报告", got.LatestAIAnalysis.Summary)
 	require.Equal(t, reportCreatedAt, got.LatestAIAnalysis.CreatedAt)
 }
+
+type incidentCategoryRepo struct {
+	*opsRepoMock
+	filter *OpsDashboardFilter
+}
+
+func (r *incidentCategoryRepo) CountIncidentErrorCategories(_ context.Context, filter *OpsDashboardFilter) (map[string]int64, error) {
+	r.filter = filter
+	return map[string]int64{OpsErrorCategoryUpstream: 501}, nil
+}
+
+func TestOpsServiceGetIncidentOverviewUsesGroupedCategories(t *testing.T) {
+	repo := &incidentCategoryRepo{opsRepoMock: &opsRepoMock{}}
+	svc := NewOpsService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	start := time.Date(2026, 6, 7, 12, 0, 0, 0, time.UTC)
+	groupID := int64(8)
+	filter := &OpsDashboardFilter{StartTime: start, EndTime: start.Add(time.Hour), Platform: "openai", Model: "model-a", GroupID: &groupID}
+	got, err := svc.GetIncidentOverview(context.Background(), filter)
+	require.NoError(t, err)
+	require.Equal(t, filter, repo.filter)
+	require.Equal(t, map[string]int64{OpsErrorCategoryUpstream: 501}, got.ErrorCategoryCounts)
+}

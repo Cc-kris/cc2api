@@ -1,6 +1,8 @@
 package repository
 
 import (
+	"github.com/Wei-Shaw/sub2api/internal/pkg/opsmetric"
+
 	"context"
 	"database/sql"
 	"fmt"
@@ -31,13 +33,15 @@ func (r *opsRepository) UpsertHourlyMetrics(ctx context.Context, startTime, endT
 WITH usage_base AS (
   SELECT
     date_trunc('hour', ul.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS bucket_start,
-    g.platform AS platform,
+    COALESCE(NULLIF(g.platform, ''), NULLIF(a.platform, '')) AS platform,
     ul.group_id AS group_id,
+    ` + opsmetric.UsageSuccess() + ` AS succeeded,
     ul.duration_ms AS duration_ms,
     ul.first_token_ms AS first_token_ms,
     (ul.input_tokens::bigint + ul.output_tokens + ul.cache_creation_tokens + ul.cache_read_tokens) AS tokens
   FROM usage_logs ul
-  JOIN groups g ON g.id = ul.group_id
+  LEFT JOIN groups g ON g.id = ul.group_id
+  LEFT JOIN accounts a ON a.id = ul.account_id
   WHERE ul.created_at >= $1 AND ul.created_at < $2
 ),
 usage_agg AS (
@@ -45,7 +49,7 @@ usage_agg AS (
     bucket_start,
     CASE WHEN GROUPING(platform) = 1 THEN NULL ELSE platform END AS platform,
     CASE WHEN GROUPING(group_id) = 1 THEN NULL ELSE group_id END AS group_id,
-    COUNT(*) AS success_count,
+    COUNT(*) FILTER (WHERE succeeded) AS success_count,
     COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_sample_count,
     COALESCE(SUM(tokens), 0) AS token_consumed,
 
@@ -68,6 +72,8 @@ usage_agg AS (
     (bucket_start, platform),
     (bucket_start, platform, group_id)
   )
+  HAVING (GROUPING(platform) = 1 OR platform IS NOT NULL)
+     AND (GROUPING(group_id) = 1 OR group_id IS NOT NULL)
 ),
 error_base AS (
   SELECT
@@ -78,8 +84,8 @@ error_base AS (
     group_id AS group_id,
     is_business_limited AS is_business_limited,
     error_owner AS error_owner,
-    status_code AS client_status_code,
-    COALESCE(upstream_status_code, status_code, 0) AS effective_status_code
+    ` + opsmetric.SLAError("") + ` AS sla_error,
+    ` + opsmetric.EffectiveStatus("") + ` AS effective_status_code
   FROM ops_error_logs
   -- Exclude count_tokens requests from error metrics as they are informational probes
   WHERE created_at >= $1 AND created_at < $2
@@ -92,8 +98,8 @@ error_agg AS (
     CASE WHEN GROUPING(group_id) = 1 THEN NULL ELSE group_id END AS group_id,
     COUNT(*) FILTER (WHERE COALESCE(effective_status_code, 0) >= 400) AS error_count_total,
     COUNT(*) FILTER (WHERE COALESCE(effective_status_code, 0) >= 400 AND is_business_limited) AS business_limited_count,
-    COUNT(*) FILTER (WHERE COALESCE(effective_status_code, 0) >= 400 AND NOT is_business_limited) AS error_count_sla,
-    COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(effective_status_code, 0) NOT IN (429, 529)) AS upstream_error_count_excl_429_529,
+    COUNT(*) FILTER (WHERE sla_error) AS error_count_sla,
+    COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND effective_status_code >= 400 AND effective_status_code NOT IN (429, 529)) AS upstream_error_count_excl_429_529,
     COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(effective_status_code, 0) = 429) AS upstream_429_count,
     COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(effective_status_code, 0) = 529) AS upstream_529_count
   FROM error_base
@@ -165,6 +171,8 @@ INSERT INTO ops_metrics_hourly (
   ttft_p99_ms,
   ttft_avg_ms,
   ttft_max_ms,
+  metric_version,
+  metric_written_at,
   computed_at
 )
 SELECT
@@ -192,11 +200,15 @@ SELECT
   ttft_p99_ms::int,
   ttft_avg_ms,
   ttft_max_ms::int,
+  2,
+  NOW(),
   NOW()
 FROM combined
 WHERE bucket_start IS NOT NULL
   AND (platform IS NULL OR platform <> '')
 ON CONFLICT (bucket_start, COALESCE(platform, ''), COALESCE(group_id, 0)) DO UPDATE SET
+  metric_version = EXCLUDED.metric_version,
+  metric_written_at = EXCLUDED.metric_written_at,
   success_count = EXCLUDED.success_count,
   ttft_sample_count = EXCLUDED.ttft_sample_count,
   error_count_total = EXCLUDED.error_count_total,
@@ -265,6 +277,8 @@ INSERT INTO ops_metrics_daily (
   ttft_p99_ms,
   ttft_avg_ms,
   ttft_max_ms,
+  metric_version,
+  metric_written_at,
   computed_at
 )
 SELECT
@@ -305,11 +319,15 @@ SELECT
     / NULLIF(SUM(ttft_sample_count) FILTER (WHERE ttft_avg_ms IS NOT NULL), 0) AS ttft_avg_ms,
   MAX(ttft_max_ms) AS ttft_max_ms,
 
+  MIN(CASE WHEN metric_written_at = computed_at THEN metric_version ELSE 1 END),
+  NOW(),
   NOW()
 FROM ops_metrics_hourly
 WHERE bucket_start >= $1 AND bucket_start < $2
 GROUP BY 1, 2, 3
 ON CONFLICT (bucket_date, COALESCE(platform, ''), COALESCE(group_id, 0)) DO UPDATE SET
+  metric_version = EXCLUDED.metric_version,
+  metric_written_at = EXCLUDED.metric_written_at,
   success_count = EXCLUDED.success_count,
   ttft_sample_count = EXCLUDED.ttft_sample_count,
   error_count_total = EXCLUDED.error_count_total,

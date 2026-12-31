@@ -25,7 +25,7 @@ func TestBuildIncidentImpactWhereIncludesModelAndSLA(t *testing.T) {
 	require.Contains(t, where, "e.created_at >= $1")
 	require.Contains(t, where, "e.created_at < $2")
 	require.Contains(t, where, "COALESCE(e.is_count_tokens,false) = false")
-	require.Contains(t, where, "COALESCE(e.upstream_status_code, e.status_code, 0) >= 400")
+	require.Contains(t, where, "COALESCE(NULLIF(e.upstream_status_code, 0), e.status_code, 0) >= 400")
 	require.Contains(t, where, "e.group_id = $3")
 	require.Contains(t, where, "e.platform = $4")
 	require.Contains(t, where, "COALESCE(e.model,'') = $5")

@@ -1,11 +1,18 @@
 package service
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -66,6 +73,72 @@ func TestOpenAICompatPromptCacheBreakpoints_NoSystemNoTools(t *testing.T) {
 	out := applyOpenAICompatPromptCacheBreakpoints(body)
 	require.True(t, gjson.GetBytes(out, "messages.0.content.0.cache_control").Exists())
 	require.False(t, gjson.GetBytes(out, "system").Exists())
+}
+
+func TestOpenAICompatPromptCacheForward(t *testing.T) {
+	resetGatewayForwardingSettingsCacheForTest(t)
+	const terminal = "A\x1b[31mB\x00\x07\v\"quoted\"\\path\r\n第二行🙂"
+	const system, user = "sys:" + terminal, "user:" + terminal
+	for _, path := range []string{"/v1/chat/completions", "/v1/responses"} {
+		for _, tc := range []struct {
+			name    string
+			raw     string
+			enabled bool
+			readErr error
+		}{
+			{name: "enabled", raw: `{"upstream_prompt_cache_enabled":true}`, enabled: true},
+			{name: "disabled", raw: `{"upstream_prompt_cache_enabled":false,"redis_capacity_mb":1}`},
+			{name: "disabled_refresh_timeout", readErr: context.DeadlineExceeded},
+		} {
+			t.Run(strings.TrimPrefix(path, "/")+"/"+tc.name, func(t *testing.T) {
+				repo := &promptCacheSettingRepo{readErr: tc.readErr}
+				repo.values = map[string]string{SettingKeyAdvancedCacheConfig: tc.raw}
+				cfg := &config.Config{}
+				settings := NewSettingService(repo, cfg)
+				if tc.readErr != nil {
+					// 模拟已关闭且过期的快照；转发时必须尝试刷新，但不能恢复注入。
+					settings.upstreamPromptCache.Store(&upstreamPromptCacheSnapshot{enabled: false})
+				}
+				upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+					StatusCode: http.StatusOK, Header: http.Header{},
+					Body: io.NopCloser(strings.NewReader(responsesContinuationAnthropicEvents("msg_cache", "ok", true))),
+				}}
+				svc := &GatewayService{cfg: cfg, httpUpstream: upstream, settingService: settings}
+				payload := map[string]any{"model": "claude-sonnet-4-5"}
+				forward := svc.ForwardAsResponses
+				if path == "/v1/chat/completions" {
+					forward = svc.ForwardAsChatCompletions
+					payload["messages"] = []map[string]string{{"role": "system", "content": system}, {"role": "user", "content": user}}
+				} else {
+					payload["instructions"], payload["input"] = system, user
+				}
+				body, err := json.Marshal(payload)
+				require.NoError(t, err)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+				_, err = forward(context.Background(), c, newAnthropicAPIKeyAccountForTest(), body, nil)
+				require.NoError(t, err)
+				require.Equal(t, 1, upstream.calls)
+				require.Contains(t, repo.reads, SettingKeyAdvancedCacheConfig)
+				require.NotContains(t, repo.reads, SettingKeyCacheManagementConfig)
+				out := upstream.lastBody
+				require.True(t, json.Valid(out), "invalid outbound JSON: %s", out)
+				for key, want := range map[string]string{"system": system, "messages.0.content": user} {
+					value := gjson.GetBytes(out, key)
+					if tc.enabled {
+						require.Equal(t, "ephemeral", value.Get("0.cache_control.type").String(), key)
+					}
+					if value.IsArray() {
+						value = value.Get("0.text")
+					}
+					require.Equal(t, want, value.String(), key)
+				}
+				if !tc.enabled {
+					require.Zero(t, countCacheControlSubstrings(out))
+				}
+			})
+		}
+	}
 }
 
 func countCacheControlSubstrings(b []byte) int {

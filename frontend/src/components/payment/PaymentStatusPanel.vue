@@ -112,7 +112,7 @@
       <div class="card p-6">
         <div class="flex flex-col items-center space-y-4 py-4">
           <div class="h-10 w-10 animate-spin rounded-full border-4 border-primary-500 border-t-transparent"></div>
-          <p class="text-sm text-gray-500 dark:text-gray-400">{{ t('payment.qr.payInNewWindowHint') }}</p>
+          <p class="text-sm text-gray-500 dark:text-gray-400">{{ confirming ? t('payment.result.processingHint') : t('payment.qr.payInNewWindowHint') }}</p>
           <button v-if="payUrl" class="btn btn-secondary text-sm" @click="reopenPopup">
             {{ t('payment.qr.openPayWindow') }}
           </button>
@@ -120,7 +120,7 @@
       </div>
       <div class="card p-4 text-center">
         <p class="mt-1 text-2xl font-bold tabular-nums text-gray-900 dark:text-white">{{ countdownDisplay }}</p>
-        <p class="mt-1 text-xs text-gray-400 dark:text-gray-500">{{ t('payment.qr.waitingPayment') }}</p>
+        <p class="mt-1 text-xs text-gray-400 dark:text-gray-500">{{ confirming ? t('payment.result.processing') : t('payment.qr.waitingPayment') }}</p>
       </div>
       <button class="btn btn-secondary w-full" :disabled="cancelling" @click="handleCancel">
         {{ cancelling ? t('common.processing') : t('payment.qr.cancelOrder') }}
@@ -154,6 +154,7 @@ const props = defineProps<{
   orderType?: string
   currency?: string
   alipayDeepLink?: boolean
+  confirming?: boolean
 }>()
 
 type PaymentOutcome = 'success' | 'cancelled' | 'expired'
@@ -268,7 +269,7 @@ async function renderQR() {
 }
 
 async function tryRecoverPendingOrder(order: PaymentOrder): Promise<PaymentOrder> {
-  if (!isWxpay.value) return order
+  if (!isWxpay.value && !props.confirming) return order
   const outTradeNo = String(order.out_trade_no || '').trim()
   if (!outTradeNo) return order
   const normalizedStatus = String(order.status || '').trim().toUpperCase()
@@ -343,10 +344,17 @@ async function handleCancel() {
   if (!props.orderId || cancelling.value) return
   cancelling.value = true
   try {
-    await paymentAPI.cancelOrder(props.orderId)
-    if (disposed) return
-    cleanup()
-    setOutcome('cancelled')
+    const orderId = props.orderId
+    const { data } = await paymentAPI.cancelOrder(orderId)
+    if (disposed || outcome.value || orderId !== props.orderId) return
+    if (data.message === 'cancelled') {
+      cleanup()
+      setOutcome('cancelled')
+      return
+    }
+    // already_paid can still be fulfilling. Refresh the original order and
+    // keep polling if the refresh fails or a previous poll is still in flight.
+    await pollStatus()
   } catch (err: unknown) {
     if (!disposed) {
       appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error')))

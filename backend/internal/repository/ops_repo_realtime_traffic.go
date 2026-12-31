@@ -1,6 +1,8 @@
 package repository
 
 import (
+	"github.com/Wei-Shaw/sub2api/internal/pkg/opsmetric"
+
 	"context"
 	"fmt"
 	"strings"
@@ -41,7 +43,7 @@ func (r *opsRepository) GetRealtimeTrafficSummary(ctx context.Context, filter *s
 WITH usage_buckets AS (
   SELECT
     date_trunc('minute', ul.created_at) AS bucket,
-    COALESCE(COUNT(*), 0) AS success_count,
+    COALESCE(COUNT(*) FILTER (WHERE ` + opsmetric.UsageSuccess() + `), 0) AS success_count,
     COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens), 0) AS token_sum
   FROM usage_logs ul
   ` + usageJoin + `

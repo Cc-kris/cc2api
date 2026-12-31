@@ -21,7 +21,10 @@ func TestListRequestDetails_ReturnsAccountName(t *testing.T) {
 	end := start.Add(time.Hour)
 	createdAt := start.Add(5 * time.Minute)
 
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT COUNT(1) FROM combined")).
+	const status = "COALESCE(NULLIF(o.upstream_status_code, 0), o.status_code, 0)"
+	mock.ExpectQuery(`(?s)FROM usage_logs ul.*NOT EXISTS .*FROM ops_error_logs oe.*`+
+		regexp.QuoteMeta(status+" AS status_code")+`.*FROM ops_error_logs o.*o\.is_count_tokens = FALSE.*`+
+		regexp.QuoteMeta(status+" >= 400")+`.*SELECT COUNT\(1\) FROM combined`).
 		WithArgs(start, end).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(1)))
 

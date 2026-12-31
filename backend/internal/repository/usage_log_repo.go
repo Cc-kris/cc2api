@@ -120,6 +120,7 @@ var usageLogInsertArgTypes = [...]string{
 	"text",    // upstream_request_id
 	"boolean", // native_compaction_v2
 	"boolean", // long_context_billing_applied
+	"text",    // ops_request_id
 
 }
 
@@ -599,7 +600,8 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 			requested_reasoning_effort,
 			upstream_request_id,
 			native_compaction_v2,
-			long_context_billing_applied
+			long_context_billing_applied,
+			ops_request_id
 
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7,
@@ -609,7 +611,7 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 			$18, $19, $20, $21, $22, $23,
 			$24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54,
 			$55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69,
-			$70, $71, $72, $73, $74, $75, $76, $77, $78
+			$70, $71, $72, $73, $74, $75, $76, $77, $78, $79
 		)
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
 		RETURNING id, created_at
@@ -1078,7 +1080,8 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 			requested_reasoning_effort,
 			upstream_request_id,
 			native_compaction_v2,
-			long_context_billing_applied
+			long_context_billing_applied,
+			ops_request_id
 
 		) AS (VALUES `)
 
@@ -1188,7 +1191,8 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				requested_reasoning_effort,
 				upstream_request_id,
 				native_compaction_v2,
-				long_context_billing_applied
+				long_context_billing_applied,
+				ops_request_id
 
 			)
 			SELECT
@@ -1269,7 +1273,8 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				requested_reasoning_effort,
 				upstream_request_id,
 				native_compaction_v2,
-				long_context_billing_applied
+				long_context_billing_applied,
+				ops_request_id
 
 			FROM input
 			ON CONFLICT (request_id, api_key_id) DO NOTHING
@@ -1390,7 +1395,8 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			requested_reasoning_effort,
 			upstream_request_id,
 			native_compaction_v2,
-			long_context_billing_applied
+			long_context_billing_applied,
+			ops_request_id
 
 		) AS (VALUES `)
 
@@ -1497,7 +1503,8 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			requested_reasoning_effort,
 			upstream_request_id,
 			native_compaction_v2,
-			long_context_billing_applied
+			long_context_billing_applied,
+			ops_request_id
 
 		)
 		SELECT
@@ -1578,7 +1585,8 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			requested_reasoning_effort,
 			upstream_request_id,
 			native_compaction_v2,
-			long_context_billing_applied
+			long_context_billing_applied,
+			ops_request_id
 
 		FROM input
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
@@ -1667,7 +1675,8 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 			requested_reasoning_effort,
 			upstream_request_id,
 			native_compaction_v2,
-			long_context_billing_applied
+			long_context_billing_applied,
+			ops_request_id
 
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7,
@@ -1677,7 +1686,7 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 			$18, $19, $20, $21, $22, $23,
 			$24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54,
 			$55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69,
-			$70, $71, $72, $73, $74, $75, $76, $77, $78
+			$70, $71, $72, $73, $74, $75, $76, $77, $78, $79
 		)
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
 	`, prepared.args...)
@@ -1815,6 +1824,7 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 			nullString(log.UpstreamRequestID),
 			log.NativeCompactionV2,
 			log.LongContextBillingApplied,
+			nullableString(log.OpsRequestID),
 		},
 	}
 }

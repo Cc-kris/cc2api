@@ -74,6 +74,82 @@ describe('PaymentStatusPanel', () => {
     vi.useRealTimers()
   })
 
+  function mountConfirming() {
+    return mount(PaymentStatusPanel, {
+      props: {
+        orderId: 42,
+        confirming: true,
+        qrCode: '',
+        expiresAt: '2099-01-01T12:30:00Z',
+        paymentType: 'alipay',
+        orderType: 'balance',
+      },
+      global: { stubs: { Icon: true } },
+    })
+  }
+
+  it('verifies a confirming order without prompting another payment', async () => {
+    pollOrderStatus.mockResolvedValue(orderFactory('PENDING'))
+    verifyOrder.mockResolvedValue({ data: orderFactory('COMPLETED') })
+    const wrapper = mountConfirming()
+    expect(wrapper.text()).toContain('payment.result.processingHint')
+    expect(wrapper.text()).not.toContain('payment.qr.openPayWindow')
+    expect(wrapper.text()).not.toContain('payment.qr.payInNewWindowHint')
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(verifyOrder).toHaveBeenCalledWith('sub2_20260420abcd1234')
+    expect(wrapper.emitted('success')).toHaveLength(1)
+    expect(wrapper.emitted('settled')).toEqual([['success']])
+    wrapper.unmount()
+  })
+
+  it('refreshes already_paid on cancel instead of reporting cancellation', async () => {
+    cancelOrder.mockResolvedValue({ data: { message: 'already_paid' } })
+    pollOrderStatus.mockResolvedValue(orderFactory('COMPLETED'))
+    const wrapper = mountConfirming()
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(cancelOrder).toHaveBeenCalledWith(42)
+    expect(pollOrderStatus).toHaveBeenCalledWith(42)
+    expect(wrapper.text()).toContain('payment.result.success')
+    expect(wrapper.emitted('settled')).toEqual([['success']])
+    wrapper.unmount()
+  })
+
+  it('keeps polling if already_paid cannot be refreshed immediately', async () => {
+    cancelOrder.mockResolvedValue({ data: { message: 'already_paid' } })
+    pollOrderStatus.mockResolvedValueOnce(null).mockResolvedValue(orderFactory('COMPLETED'))
+    const wrapper = mountConfirming()
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.emitted('settled')).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(wrapper.emitted('settled')).toEqual([['success']])
+    wrapper.unmount()
+  })
+
+  it('does not let a late cancellation response overwrite a successful poll', async () => {
+    let finishCancel!: (value: unknown) => void
+    cancelOrder.mockReturnValueOnce(new Promise(resolve => { finishCancel = resolve }))
+    pollOrderStatus.mockResolvedValue(orderFactory('PAID'))
+    const wrapper = mountConfirming()
+    await wrapper.get('button').trigger('click')
+    await vi.advanceTimersByTimeAsync(3000)
+    finishCancel({ data: { message: 'cancelled' } })
+    await flushPromises()
+    expect(wrapper.emitted('settled')).toEqual([['success']])
+    wrapper.unmount()
+  })
+
+  it('only reports cancellation after the server confirms it', async () => {
+    cancelOrder.mockResolvedValue({ data: { message: 'cancelled' } })
+    const wrapper = mountConfirming()
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.emitted('settled')).toEqual([['cancelled']])
+    expect(wrapper.emitted('success')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('treats RECHARGING as a successful terminal state', async () => {
     pollOrderStatus.mockResolvedValue(orderFactory('RECHARGING'))
 

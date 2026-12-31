@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/opsmetric"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -242,7 +243,7 @@ func opsColumn(alias, name string) string {
 }
 
 func opsEffectiveStatusExprFor(alias string) string {
-	return "COALESCE(" + opsColumn(alias, "upstream_status_code") + ", " + opsColumn(alias, "status_code") + ", 0)"
+	return opsmetric.EffectiveStatus(alias)
 }
 
 func opsFailedStatusCondition() string {
@@ -256,7 +257,7 @@ func opsFailedStatusCondition() string {
 // HTTP 200 responses that carried an in-stream SSE error or a recovered
 // upstream attempt.
 func opsFailedStatusConditionFor(alias string) string {
-	return opsEffectiveStatusExprFor(alias) + " >= 400"
+	return opsmetric.Failed(alias)
 }
 
 func opsUpstreamLimitedCondition() string {
@@ -264,9 +265,7 @@ func opsUpstreamLimitedCondition() string {
 }
 
 func opsUpstreamLimitedConditionFor(alias string) string {
-	effectiveStatus := opsEffectiveStatusExprFor(alias)
-	textExpr := "LOWER(COALESCE(" + opsColumn(alias, "error_message") + ",'') || ' ' || COALESCE(" + opsColumn(alias, "upstream_error_message") + ",'') || ' ' || COALESCE(" + opsColumn(alias, "upstream_error_detail") + ",''))"
-	return opsColumn(alias, "error_owner") + " = 'provider' AND NOT COALESCE(" + opsColumn(alias, "is_business_limited") + ",false) AND (" + effectiveStatus + " = 429 OR (" + effectiveStatus + " < 500 AND (" + textExpr + " LIKE '%insufficient balance%' OR " + textExpr + " LIKE '%quota%' OR " + textExpr + " LIKE '%usage limit%' OR " + textExpr + " LIKE '%subscription%' OR " + textExpr + " LIKE '%额度%' OR " + textExpr + " LIKE '%余额%')))"
+	return opsmetric.UpstreamLimited(alias)
 }
 
 func opsUpstreamErrorCondition() string {
@@ -274,7 +273,7 @@ func opsUpstreamErrorCondition() string {
 }
 
 func opsUpstreamErrorConditionFor(alias string) string {
-	return opsColumn(alias, "error_owner") + " = 'provider' AND NOT COALESCE(" + opsColumn(alias, "is_business_limited") + ",false) AND NOT (" + opsUpstreamLimitedConditionFor(alias) + ")"
+	return opsmetric.UpstreamError(alias)
 }
 
 func opsPlatformErrorCondition() string {
@@ -282,7 +281,7 @@ func opsPlatformErrorCondition() string {
 }
 
 func opsPlatformErrorConditionFor(alias string) string {
-	return opsColumn(alias, "error_owner") + " = 'platform' AND NOT COALESCE(" + opsColumn(alias, "is_business_limited") + ",false)"
+	return opsmetric.PlatformError(alias)
 }
 
 func opsClientErrorCondition() string {
@@ -293,17 +292,12 @@ func opsClientErrorConditionFor(alias string) string {
 	return opsColumn(alias, "error_owner") + " = 'client' AND NOT COALESCE(" + opsColumn(alias, "is_business_limited") + ",false)"
 }
 
-func opsClientDisconnectConditionFor(alias string) string {
-	textBlob := "LOWER(COALESCE(" + opsColumn(alias, "error_message") + ",'') || ' ' || COALESCE(" + opsColumn(alias, "error_body") + ",'') || ' ' || COALESCE(" + opsColumn(alias, "upstream_error_message") + ",'') || ' ' || COALESCE(" + opsColumn(alias, "upstream_error_detail") + ",''))"
-	return "(" + textBlob + " LIKE '%context canceled%' OR " + textBlob + " LIKE '%client canceled%' OR " + textBlob + " LIKE '%request canceled%' OR " + textBlob + " LIKE '%cancelled%' OR " + textBlob + " LIKE '%broken pipe%' OR " + textBlob + " LIKE '%connection reset%' OR " + textBlob + " LIKE '%client disconnected%')"
-}
-
 func opsPlatformSLAErrorCondition() string {
 	return opsPlatformSLAErrorConditionFor("")
 }
 
 func opsPlatformSLAErrorConditionFor(alias string) string {
-	return opsFailedStatusConditionFor(alias) + " AND (" + opsPlatformErrorConditionFor(alias) + " OR " + opsUpstreamErrorConditionFor(alias) + ")"
+	return opsmetric.SLAError(alias)
 }
 
 func opsErrorCategoryCaseExpr() string {
@@ -379,6 +373,13 @@ func (r *opsRepository) getDashboardOverviewPreaggregated(ctx context.Context, f
 		// Distinguish "no data" vs "preagg not populated yet".
 		if exists, err := r.rawOpsDataExists(ctx, filter, aggFullStart, aggFullEnd); err == nil && exists {
 			return nil, service.ErrOpsPreaggregatedNotPopulated
+		}
+	}
+	// V1 counted only wire failures. Do not blend legacy buckets with new
+	// ones or with v2 raw edges, even in explicit preaggregated mode.
+	for _, row := range preaggRows {
+		if row.metricVersion != 2 {
+			return r.getDashboardOverviewRaw(ctx, filter)
 		}
 	}
 	preagg := aggregateHourlyRows(preaggRows)
@@ -537,7 +538,8 @@ func (r *opsRepository) getDashboardOverviewPreaggregated(ctx context.Context, f
 }
 
 type opsHourlyMetricsRow struct {
-	bucketStart time.Time
+	metricVersion int
+	bucketStart   time.Time
 
 	successCount         int64
 	ttftSampleCount      int64
@@ -626,7 +628,8 @@ SELECT
   ttft_p99_ms,
   ttft_avg_ms,
   ttft_max_ms,
-  ttft_sample_count
+  ttft_sample_count,
+  CASE WHEN metric_written_at = computed_at THEN metric_version ELSE 1 END AS metric_version
 FROM ops_metrics_hourly
 WHERE ` + where + `
 ORDER BY bucket_start ASC`
@@ -663,6 +666,7 @@ ORDER BY bucket_start ASC`
 			&row.ttftAvg,
 			&row.ttftMax,
 			&row.ttftSampleCount,
+			&row.metricVersion,
 		); err != nil {
 			return nil, err
 		}
@@ -985,7 +989,7 @@ func (r *opsRepository) queryUsageCounts(ctx context.Context, filter *service.Op
 
 	q := `
 SELECT
-  COALESCE(COUNT(*), 0) AS success_count,
+  COALESCE(COUNT(*) FILTER (WHERE ` + opsmetric.UsageSuccess() + `), 0) AS success_count,
   COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens), 0) AS token_consumed
 FROM usage_logs ul
 ` + join + `
@@ -1072,12 +1076,7 @@ func (r *opsRepository) queryErrorCounts(ctx context.Context, filter *service.Op
 
 	q := `
 SELECT
-  COALESCE(COUNT(*) FILTER (WHERE ` + opsFailedStatusCondition() + `), 0) AS error_total,
-  COALESCE(COUNT(*) FILTER (WHERE ` + opsFailedStatusCondition() + ` AND is_business_limited), 0) AS business_limited,
-  COALESCE(COUNT(*) FILTER (WHERE ` + opsPlatformSLAErrorCondition() + `), 0) AS error_sla,
-  COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) NOT IN (429, 529)), 0) AS upstream_excl,
-  COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) = 429), 0) AS upstream_429,
-  COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) = 529), 0) AS upstream_529
+` + opsmetric.ErrorCounts() + `
 FROM ops_error_logs
 ` + where
 
@@ -1143,7 +1142,7 @@ func (r *opsRepository) queryPeakRates(ctx context.Context, filter *service.OpsD
 WITH usage_buckets AS (
   SELECT
     date_trunc('minute', ul.created_at) AS bucket,
-    COUNT(*) AS req_cnt,
+    COUNT(*) FILTER (WHERE ` + opsmetric.UsageSuccess() + `) AS req_cnt,
     COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens), 0) AS token_cnt
   FROM usage_logs ul
   ` + usageJoin + `

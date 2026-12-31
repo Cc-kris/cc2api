@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/opsmetric"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -114,6 +115,7 @@ WITH combined AS (
   LEFT JOIN accounts a ON a.id = ul.account_id
   LEFT JOIN users u ON u.id = ul.user_id
   WHERE ul.created_at >= $1 AND ul.created_at < $2
+    AND ` + opsmetric.UsageSuccess() + `
 
   UNION ALL
 
@@ -127,7 +129,7 @@ WITH combined AS (
     COALESCE(NULLIF(o.upstream_model, ''), NULLIF(o.requested_model, ''), NULLIF(o.model, ''), '') AS upstream_model,
     o.duration_ms AS duration_ms,
     o.time_to_first_token_ms AS first_token_ms,
-    o.status_code AS status_code,
+    ` + opsEffectiveStatusExprFor("o") + ` AS status_code,
     o.id AS error_id,
     o.error_phase AS phase,
     o.severity AS severity,
@@ -145,7 +147,8 @@ WITH combined AS (
   LEFT JOIN accounts a ON a.id = o.account_id
   LEFT JOIN users u ON u.id = o.user_id
   WHERE o.created_at >= $1 AND o.created_at < $2
-    AND COALESCE(o.status_code, 0) >= 400
+    AND o.is_count_tokens = FALSE
+    AND ` + opsFailedStatusConditionFor("o") + `
 )
 `
 

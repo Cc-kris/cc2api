@@ -41,11 +41,11 @@ func injectCacheControlOnLastSystemBlock(body []byte) []byte {
 	rawCC := fmt.Sprintf(`{"type":"ephemeral","ttl":%q}`, claude.DefaultCacheControlTTL)
 
 	if system.Type == gjson.String {
-		text := system.String()
-		if text == "" {
+		if system.String() == "" {
 			return body
 		}
-		blockRaw := fmt.Sprintf(`[{"type":"text","text":%s,"cache_control":%s}]`, mustJSONString(text), rawCC)
+		// Raw 已是带引号的 JSON 字符串，直接保留控制字符的 JSON 转义。
+		blockRaw := fmt.Sprintf(`[{"type":"text","text":%s,"cache_control":%s}]`, system.Raw, rawCC)
 		if next, err := sjson.SetRawBytes(body, "system", []byte(blockRaw)); err == nil {
 			body = next
 		}
@@ -87,9 +87,5 @@ func (s *GatewayService) openAICompatPromptCacheEnabled(ctx context.Context) boo
 	if s == nil || s.settingService == nil {
 		return true
 	}
-	cfg, err := s.settingService.GetAdvancedCacheConfig(ctx)
-	if err != nil {
-		return true
-	}
-	return cfg.UpstreamPromptCacheEnabled
+	return s.settingService.IsUpstreamPromptCacheEnabled(ctx)
 }

@@ -33,21 +33,7 @@ type opsUnifiedErrorCandidate struct {
 	requestedModel       string
 	upstreamModel        string
 	rawSeverity          string
-	clientStatusCode     int
 	message              string
-}
-
-// effectiveStatusCode mirrors the SQL expression COALESCE(e.upstream_status_code, e.status_code, 0):
-// when the upstream answered (even with a 2xx that was later discarded), the upstream status is
-// the outcome the client would observe; otherwise fall back to the client-visible status code.
-func (c opsUnifiedErrorCandidate) effectiveStatusCode() int {
-	if c.upstreamStatusCode != nil && *c.upstreamStatusCode > 0 {
-		return *c.upstreamStatusCode
-	}
-	if c.clientStatusCode > 0 {
-		return c.clientStatusCode
-	}
-	return c.item.StatusCode
 }
 
 func (r *opsRepository) ListUnifiedErrors(ctx context.Context, filter *service.OpsUnifiedErrorListFilter) (*service.OpsUnifiedErrorList, error) {
@@ -78,28 +64,18 @@ func (r *opsRepository) listUnifiedErrorsWithPagination(ctx context.Context, fil
 	limitArg := itoa(len(args) - 1)
 	offsetArg := itoa(len(args))
 
+	// OFFSET 0 keeps PostgreSQL from inlining the large text_blob and CASE
+	// expressions into every downstream result filter and window function.
 	q := `
 WITH base AS (
   SELECT
     e.id,
     e.created_at,
-    e.error_phase,
-    e.error_type,
-    COALESCE(e.error_owner, '') AS error_owner,
-    COALESCE(e.error_source, '') AS error_source,
+    ` + unifiedErrorClassificationColumnsSQL() + `,
     e.severity,
-    COALESCE(e.status_code, 0) AS client_status_code,
-    COALESCE(e.upstream_status_code, e.status_code, 0) AS effective_status_code,
     COALESCE(e.platform, '') AS platform,
-    COALESCE(e.model, '') AS model,
     COALESCE(e.client_request_id, '') AS client_request_id,
     COALESCE(e.request_id, '') AS request_id,
-    COALESCE(e.error_message, '') AS error_message,
-    COALESCE(e.error_body, '') AS error_body,
-    e.upstream_status_code,
-    COALESCE(e.upstream_error_message, '') AS upstream_error_message,
-    COALESCE(e.upstream_error_detail, '') AS upstream_error_detail,
-    COALESCE(e.upstream_errors::text, '') AS upstream_errors,
     COALESCE(e.is_business_limited, false) AS is_business_limited,
     COALESCE(e.user_id, ak.user_id) AS user_id,
     COALESCE(u.email, '') AS user_email,
@@ -110,16 +86,6 @@ WITH base AS (
     COALESCE(a.name, '') AS account_name,
     e.group_id,
     COALESCE(g.name, '') AS group_name,
-    COALESCE(e.request_path, '') AS request_path,
-    COALESCE(e.inbound_endpoint, '') AS inbound_endpoint,
-    COALESCE(e.upstream_endpoint, '') AS upstream_endpoint,
-    COALESCE(e.requested_model, '') AS requested_model,
-    COALESCE(e.upstream_model, '') AS upstream_model,
-    e.auth_latency_ms,
-    e.routing_latency_ms,
-    e.upstream_latency_ms,
-    e.response_latency_ms,
-    e.time_to_first_token_ms,
     COALESCE((
       SELECT t.status
       FROM ops_ai_analysis_tasks t
@@ -127,33 +93,30 @@ WITH base AS (
         AND (t.filters @> jsonb_build_object('error_id', e.id) OR t.filters @> jsonb_build_object('error_ids', jsonb_build_array(e.id)))
       ORDER BY t.created_at DESC
       LIMIT 1
-    ), 'not_analyzed') AS ai_analysis_status,
-    LOWER(COALESCE(e.error_type,'') || ' ' || COALESCE(e.error_phase,'') || ' ' || COALESCE(e.error_source,'') || ' ' || COALESCE(e.error_owner,'') || ' ' || COALESCE(e.error_message,'') || ' ' || COALESCE(e.error_body,'') || ' ' || COALESCE(e.upstream_error_message,'') || ' ' || COALESCE(e.upstream_error_detail,'') || ' ' || COALESCE(e.upstream_errors::text,'') || ' ' || COALESCE(e.request_path,'') || ' ' || COALESCE(e.inbound_endpoint,'') || ' ' || COALESCE(e.upstream_endpoint,'') || ' ' || COALESCE(e.requested_model,'') || ' ' || COALESCE(e.upstream_model,'') || ' ' || COALESCE(e.model,'')) AS text_blob
+    ), 'not_analyzed') AS ai_analysis_status
   FROM ops_error_logs e
   LEFT JOIN api_keys ak ON e.api_key_id = ak.id
   LEFT JOIN users u ON COALESCE(e.user_id, ak.user_id) = u.id
   LEFT JOIN accounts a ON e.account_id = a.id
   LEFT JOIN groups g ON e.group_id = g.id
   ` + baseWhere + `
+  OFFSET 0
 ), classified AS (
   SELECT
     base.*,
     ` + unifiedErrorCategorySQL() + ` AS error_category,
     ` + unifiedErrorSubcategorySQL() + ` AS error_subcategory
   FROM base
+  OFFSET 0
 ), visible AS (
   SELECT *
   FROM classified
-  WHERE NOT (
-    effective_status_code = 426
-    AND text_blob LIKE '%codex image channels require https responses transport%'
-    AND (text_blob LIKE '%websocket_transport_unsupported%' OR LOWER(request_path) LIKE '%/openai/v1/responses%')
-  )
+  WHERE NOT ` + unifiedSQLImageWebSocketHTTPFallbackExpr() + `
 ), enriched AS (
   SELECT
     visible.*,
     CASE WHEN error_category = 'client' THEN error_subcategory ELSE NULL END AS client_error_subcategory,
-    ` + unifiedErrorResultSQL() + ` AS error_result,
+    ` + unifiedErrorResultSQL("error_subcategory = 'client_disconnect_error'") + ` AS error_result,
     ` + unifiedSeveritySQL() + ` AS unified_severity
   FROM visible
 ), filtered AS (
@@ -172,7 +135,7 @@ SELECT
   error_owner,
   error_source,
   severity,
-  client_status_code,
+  error_result,
   effective_status_code,
   platform,
   model,
@@ -208,7 +171,7 @@ SELECT
   same_kind_count,
   total_count
 FROM filtered
-ORDER BY ` + sortExpr + ` ` + sortOrder + `, created_at DESC
+ORDER BY ` + sortExpr + ` ` + sortOrder + `, created_at DESC, id DESC
 LIMIT $` + limitArg + ` OFFSET $` + offsetArg
 
 	rows, err := r.db.QueryContext(ctx, q, args...)
@@ -248,8 +211,46 @@ LIMIT $` + limitArg + ` OFFSET $` + offsetArg
 	return &service.OpsUnifiedErrorList{Items: items, Total: total, Page: page, PageSize: pageSize}, nil
 }
 
+// CountIncidentErrorCategories uses the dashboard's exact dimensions, not the
+// list's fuzzy model search, and never materializes a page of individual logs.
+func (r *opsRepository) CountIncidentErrorCategories(ctx context.Context, filter *service.OpsDashboardFilter) (map[string]int64, error) {
+	if r == nil || r.db == nil || filter == nil {
+		return nil, fmt.Errorf("missing ops repository or dashboard filter")
+	}
+	where, args, _ := buildErrorWhere(filter, filter.StartTime, filter.EndTime, 1)
+	// Discard non-failures before building text_blob. A status failure by
+	// itself is not sufficient: a client disconnect takes precedence.
+	q := `
+SELECT ` + unifiedErrorCategorySQL() + ` AS error_category, COUNT(*)
+FROM (
+  SELECT ` + unifiedErrorClassificationColumnsSQL() + `
+  FROM ops_error_logs e ` + where + ` AND ` + opsEffectiveStatusExprFor("e") + ` >= 400
+  OFFSET 0
+) AS signals
+WHERE ` + unifiedVisibleResultSQL() + ` = 'final_failed'
+GROUP BY error_category`
+	rows, err := r.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	counts := make(map[string]int64)
+	for rows.Next() {
+		var category string
+		var count int64
+		if err := rows.Scan(&category, &count); err != nil {
+			return nil, err
+		}
+		counts[category] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return counts, nil
+}
+
 func buildUnifiedErrorCandidateWhere(filter *service.OpsUnifiedErrorListFilter) (string, []any) {
-	clauses := []string{"1=1"}
+	clauses := []string{"COALESCE(e.is_count_tokens, false) = false"}
 	args := []any{}
 	if filter == nil {
 		return "WHERE " + strings.Join(clauses, " AND "), args
@@ -289,7 +290,7 @@ func buildUnifiedErrorCandidateWhere(filter *service.OpsUnifiedErrorListFilter) 
 	}
 	if len(filter.StatusCodes) > 0 {
 		args = append(args, pq.Array(filter.StatusCodes))
-		clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) = ANY($"+itoa(len(args))+")")
+		clauses = append(clauses, opsEffectiveStatusExprFor("e")+" = ANY($"+itoa(len(args))+")")
 	}
 	if requestID := strings.TrimSpace(filter.RequestID); requestID != "" {
 		args = append(args, requestID)
@@ -341,20 +342,49 @@ func buildUnifiedErrorClassifiedWhere(filter *service.OpsUnifiedErrorListFilter,
 	return "WHERE " + strings.Join(clauses, " AND "), args
 }
 
+// Keep SQL filters, grouped counts and ClassifyOpsError on the same evidence.
+// The source table must be aliased as e. No dimension joins are required.
+func unifiedErrorClassificationColumnsSQL() string {
+	return `e.error_phase,
+    e.error_type,
+    COALESCE(e.error_owner, '') AS error_owner,
+    COALESCE(e.error_source, '') AS error_source,
+    ` + opsEffectiveStatusExprFor("e") + ` AS effective_status_code,
+    COALESCE(e.model, '') AS model,
+    COALESCE(e.error_message, '') AS error_message,
+    COALESCE(e.error_body, '') AS error_body,
+    e.upstream_status_code,
+    COALESCE(e.upstream_error_message, '') AS upstream_error_message,
+    COALESCE(e.upstream_error_detail, '') AS upstream_error_detail,
+    COALESCE(e.upstream_errors::text, '') AS upstream_errors,
+    COALESCE(e.request_path, '') AS request_path,
+    COALESCE(e.inbound_endpoint, '') AS inbound_endpoint,
+    COALESCE(e.upstream_endpoint, '') AS upstream_endpoint,
+    COALESCE(e.requested_model, '') AS requested_model,
+    COALESCE(e.upstream_model, '') AS upstream_model,
+    e.auth_latency_ms,
+    e.routing_latency_ms,
+    e.upstream_latency_ms,
+    e.response_latency_ms,
+    e.time_to_first_token_ms,
+    LOWER(COALESCE(e.error_type,'') || ' ' || COALESCE(e.error_phase,'') || ' ' || COALESCE(e.error_source,'') || ' ' || COALESCE(e.error_owner,'') || ' ' || COALESCE(e.error_message,'') || ' ' || COALESCE(e.error_body,'') || ' ' || COALESCE(e.upstream_error_message,'') || ' ' || COALESCE(e.upstream_error_detail,'') || ' ' || COALESCE(NULLIF(e.upstream_errors::text,'null'),'') || ' ' || COALESCE(e.request_path,'') || ' ' || COALESCE(e.inbound_endpoint,'') || ' ' || COALESCE(e.upstream_endpoint,'') || ' ' || COALESCE(e.requested_model,'') || ' ' || COALESCE(NULLIF(BTRIM(e.upstream_model),''),NULLIF(BTRIM(e.requested_model),''),BTRIM(e.model),'') || ' ' || COALESCE(e.model,'')) AS text_blob`
+}
+
 func unifiedErrorCategorySQL() string {
 	return `CASE
       WHEN LOWER(BTRIM(error_phase)) = 'account_auth' THEN 'upstream'
       WHEN ` + unifiedSQLImageWebSocketHTTPFallbackExpr() + ` THEN 'platform'
-	      WHEN text_blob LIKE '%request body is incomplete%' OR text_blob LIKE '%incomplete_body%' OR (LOWER(error_phase) = 'request' AND text_blob LIKE '%unexpected eof%') OR ((NOT ` + unifiedSQLHasUpstreamEvidenceExpr() + `) AND (LOWER(error_phase) = 'request' AND (LOWER(error_owner) = 'client' OR LOWER(error_source) = 'client_request')) AND (text_blob LIKE '%context canceled%' OR text_blob LIKE '%client canceled%' OR text_blob LIKE '%request canceled%' OR text_blob LIKE '%cancelled%' OR text_blob LIKE '%broken pipe%' OR text_blob LIKE '%connection reset%' OR text_blob LIKE '%client disconnected%')) THEN 'client'
-	      WHEN ` + unifiedSQLHasUpstreamEvidenceExpr() + ` AND (text_blob LIKE '%context canceled%' OR text_blob LIKE '%client canceled%' OR text_blob LIKE '%request canceled%' OR text_blob LIKE '%cancelled%' OR text_blob LIKE '%broken pipe%' OR text_blob LIKE '%connection reset%' OR text_blob LIKE '%client disconnected%') THEN 'upstream'
+      WHEN ` + unifiedSQLLocalImagePermissionExpr() + ` THEN 'client'
+      WHEN ` + unifiedSQLClientDisconnectExpr() + ` THEN 'client'
+      WHEN ` + unifiedSQLHasUpstreamEvidenceExpr() + ` AND ` + unifiedSQLCancellationExpr() + ` THEN 'upstream'
       WHEN ` + unifiedSQLClientDefaultModelRoutingFailureExpr() + ` THEN 'client'
       WHEN (text_blob LIKE '%no available accounts%' OR text_blob LIKE '%no available account%' OR text_blob LIKE '%no available compatible accounts%' OR text_blob LIKE '%account pool%' OR text_blob LIKE '%账号池%' OR text_blob LIKE '%账号不可用%' OR text_blob LIKE '%无可用账号%' OR text_blob LIKE '%account scheduler%' OR text_blob LIKE '%scheduling account%') AND ((NOT ` + unifiedSQLHasUpstreamEvidenceExpr() + `) OR (LOWER(error_phase) = 'routing' AND LOWER(error_owner) = 'platform' AND LOWER(error_source) = 'gateway')) THEN 'account_pool'
-      WHEN ((NOT ` + unifiedSQLHasUpstreamEvidenceExpr() + `) OR (effective_status_code = 403 AND text_blob LIKE '%image generation is not enabled for this group%' AND COALESCE(upstream_error_detail,'') = '' AND (COALESCE(upstream_error_message,'') = '' OR LOWER(upstream_error_message) LIKE '%image generation is not enabled for this group%'))) AND (text_blob LIKE '%this group does not allow /v1/messages dispatch%' OR text_blob LIKE '%image generation is not enabled for this group%' OR text_blob LIKE '%group_deleted%' OR text_blob LIKE '%group deleted%' OR text_blob LIKE '%分组已删除%' OR text_blob LIKE '%group_disabled%' OR text_blob LIKE '%group disabled%' OR text_blob LIKE '%group inactive%' OR text_blob LIKE '%group unavailable%' OR text_blob LIKE '%group not available%' OR text_blob LIKE '%所属分组%' OR text_blob LIKE '%分组已停用%' OR text_blob LIKE '%分组不可用%' OR text_blob LIKE '%分组未启用%' OR text_blob LIKE '%分组已禁用%' OR text_blob LIKE '%subscription_not_found%' OR text_blob LIKE '%subscription_invalid%' OR text_blob LIKE '%subscription expired%' OR text_blob LIKE '%no active subscription%' OR text_blob LIKE '%订阅不存在%' OR text_blob LIKE '%订阅无效%' OR text_blob LIKE '%订阅已过期%') THEN 'client'
+      WHEN (NOT ` + unifiedSQLHasUpstreamEvidenceExpr() + `) AND (text_blob LIKE '%this group does not allow /v1/messages dispatch%' OR text_blob LIKE '%image generation is not enabled for this group%' OR text_blob LIKE '%group_deleted%' OR text_blob LIKE '%group deleted%' OR text_blob LIKE '%分组已删除%' OR text_blob LIKE '%group_disabled%' OR text_blob LIKE '%group disabled%' OR text_blob LIKE '%group inactive%' OR text_blob LIKE '%group unavailable%' OR text_blob LIKE '%group not available%' OR text_blob LIKE '%所属分组%' OR text_blob LIKE '%分组已停用%' OR text_blob LIKE '%分组不可用%' OR text_blob LIKE '%分组未启用%' OR text_blob LIKE '%分组已禁用%' OR text_blob LIKE '%subscription_not_found%' OR text_blob LIKE '%subscription_invalid%' OR text_blob LIKE '%subscription expired%' OR text_blob LIKE '%no active subscription%' OR text_blob LIKE '%订阅不存在%' OR text_blob LIKE '%订阅无效%' OR text_blob LIKE '%订阅已过期%') THEN 'client'
       WHEN (NOT ` + unifiedSQLHasUpstreamEvidenceExpr() + `) AND LOWER(error_phase) = 'routing' AND LOWER(error_owner) = 'platform' AND LOWER(error_source) = 'gateway' AND text_blob LIKE '%service temporarily unavailable%' THEN 'account_pool'
       WHEN ` + unifiedSQLClientSideExpr() + ` THEN 'client'
       WHEN effective_status_code = 429 OR text_blob LIKE '%rate limit%' OR text_blob LIKE '%rate_limit%' OR text_blob LIKE '%too many requests%' OR text_blob LIKE '%rpm%' OR text_blob LIKE '%tpm%' OR text_blob LIKE '%concurrency%' OR text_blob LIKE '%限流%' OR text_blob LIKE '%频率限制%' THEN 'rate_limit'
       WHEN text_blob LIKE '%insufficient balance%' OR text_blob LIKE '%insufficient_balance%' OR text_blob LIKE '%balance%' OR text_blob LIKE '%quota%' OR text_blob LIKE '%credit%' OR text_blob LIKE '%usage limit%' OR text_blob LIKE '%subscription%' OR text_blob LIKE '%余额%' OR text_blob LIKE '%额度%' THEN 'balance'
-      WHEN effective_status_code = 401 OR LOWER(error_phase) = 'auth' OR text_blob LIKE '%permission%' OR text_blob LIKE '%unauthorized%' OR text_blob LIKE '%forbidden%' OR text_blob LIKE '%access denied%' OR text_blob LIKE '%invalid api key%' OR text_blob LIKE '%invalid_api_key%' OR text_blob LIKE '%权限%' OR text_blob LIKE '%鉴权%' THEN 'permission'
+      WHEN effective_status_code IN (401,403) OR text_blob LIKE '%permission%' OR text_blob LIKE '%unauthorized%' OR text_blob LIKE '%forbidden%' OR text_blob LIKE '%access denied%' OR text_blob LIKE '%invalid api key%' OR text_blob LIKE '%invalid_api_key%' OR text_blob LIKE '%权限%' OR text_blob LIKE '%鉴权%' THEN 'permission'
       WHEN text_blob LIKE '%model mapping%' OR text_blob LIKE '%no mapping%' OR text_blob LIKE '%mapped model%' OR text_blob LIKE '%channel config%' OR text_blob LIKE '%config%' OR text_blob LIKE '%cache config%' OR text_blob LIKE '%ai config%' OR text_blob LIKE '%配置%' OR text_blob LIKE '%映射%' THEN 'config'
       WHEN text_blob LIKE '%slow%' OR text_blob LIKE '%p99%' OR text_blob LIKE '%ttft%' OR text_blob LIKE '%time to first token%' OR text_blob LIKE '%latency%' OR text_blob LIKE '%耗时%' OR text_blob LIKE '%慢请求%' OR COALESCE(time_to_first_token_ms,0) >= 30000 OR COALESCE(response_latency_ms,0) >= 120000 OR COALESCE(upstream_latency_ms,0) >= 120000 THEN 'slow_request'
       WHEN ` + unifiedSQLHasUpstreamEvidenceExpr() + ` OR (LOWER(error_owner) <> 'platform' AND effective_status_code >= 500) OR ((LOWER(error_owner) <> 'platform') AND (text_blob LIKE '%timeout%' OR text_blob LIKE '%overloaded%' OR text_blob LIKE '%unavailable%' OR text_blob LIKE '%bad gateway%' OR text_blob LIKE '%service unavailable%' OR text_blob LIKE '%gateway timeout%')) THEN 'upstream'
@@ -367,17 +397,18 @@ func unifiedErrorSubcategorySQL() string {
 	return `CASE
       WHEN LOWER(BTRIM(error_phase)) = 'account_auth' THEN 'account_auth'
       WHEN ` + unifiedSQLImageWebSocketHTTPFallbackExpr() + ` THEN 'platform_internal_error'
-	      WHEN text_blob LIKE '%request body is incomplete%' OR text_blob LIKE '%incomplete_body%' OR (LOWER(error_phase) = 'request' AND text_blob LIKE '%unexpected eof%') OR ((NOT ` + unifiedSQLHasUpstreamEvidenceExpr() + `) AND LOWER(error_phase) = 'request' AND (LOWER(error_owner) = 'client' OR LOWER(error_source) = 'client_request') AND (text_blob LIKE '%context canceled%' OR text_blob LIKE '%client canceled%' OR text_blob LIKE '%request canceled%' OR text_blob LIKE '%cancelled%' OR text_blob LIKE '%broken pipe%' OR text_blob LIKE '%connection reset%' OR text_blob LIKE '%client disconnected%')) THEN 'client_disconnect_error'
-	      WHEN ` + unifiedSQLHasUpstreamEvidenceExpr() + ` AND (text_blob LIKE '%context canceled%' OR text_blob LIKE '%client canceled%' OR text_blob LIKE '%request canceled%' OR text_blob LIKE '%cancelled%' OR text_blob LIKE '%broken pipe%' OR text_blob LIKE '%connection reset%' OR text_blob LIKE '%client disconnected%') THEN 'upstream_context_canceled'
+      WHEN ` + unifiedSQLLocalImagePermissionExpr() + ` THEN 'client_group_error'
+      WHEN ` + unifiedSQLClientDisconnectExpr() + ` THEN 'client_disconnect_error'
+      WHEN ` + unifiedSQLHasUpstreamEvidenceExpr() + ` AND ` + unifiedSQLCancellationExpr() + ` THEN 'upstream_context_canceled'
       WHEN ` + unifiedSQLClientDefaultModelRoutingFailureExpr() + ` THEN 'client_model_error'
       WHEN (text_blob LIKE '%no available accounts%' OR text_blob LIKE '%no available account%' OR text_blob LIKE '%no available compatible accounts%' OR text_blob LIKE '%account pool%' OR text_blob LIKE '%账号池%' OR text_blob LIKE '%账号不可用%' OR text_blob LIKE '%无可用账号%' OR text_blob LIKE '%account scheduler%' OR text_blob LIKE '%scheduling account%') AND ((NOT ` + unifiedSQLHasUpstreamEvidenceExpr() + `) OR (LOWER(error_phase) = 'routing' AND LOWER(error_owner) = 'platform' AND LOWER(error_source) = 'gateway')) THEN 'account_pool_empty'
-      WHEN ((NOT ` + unifiedSQLHasUpstreamEvidenceExpr() + `) OR (effective_status_code = 403 AND text_blob LIKE '%image generation is not enabled for this group%' AND COALESCE(upstream_error_detail,'') = '' AND (COALESCE(upstream_error_message,'') = '' OR LOWER(upstream_error_message) LIKE '%image generation is not enabled for this group%'))) AND (text_blob LIKE '%this group does not allow /v1/messages dispatch%' OR text_blob LIKE '%image generation is not enabled for this group%' OR text_blob LIKE '%group_deleted%' OR text_blob LIKE '%group deleted%' OR text_blob LIKE '%分组已删除%' OR text_blob LIKE '%group_disabled%' OR text_blob LIKE '%group disabled%' OR text_blob LIKE '%group inactive%' OR text_blob LIKE '%group unavailable%' OR text_blob LIKE '%group not available%' OR text_blob LIKE '%所属分组%' OR text_blob LIKE '%分组已停用%' OR text_blob LIKE '%分组不可用%' OR text_blob LIKE '%分组未启用%' OR text_blob LIKE '%分组已禁用%') THEN 'client_group_error'
+      WHEN (NOT ` + unifiedSQLHasUpstreamEvidenceExpr() + `) AND (text_blob LIKE '%this group does not allow /v1/messages dispatch%' OR text_blob LIKE '%image generation is not enabled for this group%' OR text_blob LIKE '%group_deleted%' OR text_blob LIKE '%group deleted%' OR text_blob LIKE '%分组已删除%' OR text_blob LIKE '%group_disabled%' OR text_blob LIKE '%group disabled%' OR text_blob LIKE '%group inactive%' OR text_blob LIKE '%group unavailable%' OR text_blob LIKE '%group not available%' OR text_blob LIKE '%所属分组%' OR text_blob LIKE '%分组已停用%' OR text_blob LIKE '%分组不可用%' OR text_blob LIKE '%分组未启用%' OR text_blob LIKE '%分组已禁用%') THEN 'client_group_error'
       WHEN (NOT ` + unifiedSQLHasUpstreamEvidenceExpr() + `) AND (text_blob LIKE '%subscription_not_found%' OR text_blob LIKE '%subscription_invalid%' OR text_blob LIKE '%subscription expired%' OR text_blob LIKE '%no active subscription%' OR text_blob LIKE '%订阅不存在%' OR text_blob LIKE '%订阅无效%' OR text_blob LIKE '%订阅已过期%') THEN 'client_subscription_error'
       WHEN (NOT ` + unifiedSQLHasUpstreamEvidenceExpr() + `) AND LOWER(error_phase) = 'routing' AND LOWER(error_owner) = 'platform' AND LOWER(error_source) = 'gateway' AND text_blob LIKE '%service temporarily unavailable%' THEN 'account_pool_empty'
       WHEN ` + unifiedSQLClientSideExpr() + ` THEN ` + unifiedClientSubcategorySQL() + `
       WHEN effective_status_code = 429 OR text_blob LIKE '%rate limit%' OR text_blob LIKE '%rate_limit%' OR text_blob LIKE '%too many requests%' OR text_blob LIKE '%rpm%' OR text_blob LIKE '%tpm%' OR text_blob LIKE '%concurrency%' OR text_blob LIKE '%限流%' OR text_blob LIKE '%频率限制%' THEN 'upstream_rate_limit'
       WHEN text_blob LIKE '%insufficient balance%' OR text_blob LIKE '%insufficient_balance%' OR text_blob LIKE '%balance%' OR text_blob LIKE '%quota%' OR text_blob LIKE '%credit%' OR text_blob LIKE '%usage limit%' OR text_blob LIKE '%subscription%' OR text_blob LIKE '%余额%' OR text_blob LIKE '%额度%' THEN 'upstream_balance_error'
-      WHEN effective_status_code = 401 OR LOWER(error_phase) = 'auth' OR text_blob LIKE '%permission%' OR text_blob LIKE '%unauthorized%' OR text_blob LIKE '%forbidden%' OR text_blob LIKE '%access denied%' OR text_blob LIKE '%invalid api key%' OR text_blob LIKE '%invalid_api_key%' OR text_blob LIKE '%权限%' OR text_blob LIKE '%鉴权%' THEN 'upstream_permission_error'
+      WHEN effective_status_code IN (401,403) OR text_blob LIKE '%permission%' OR text_blob LIKE '%unauthorized%' OR text_blob LIKE '%forbidden%' OR text_blob LIKE '%access denied%' OR text_blob LIKE '%invalid api key%' OR text_blob LIKE '%invalid_api_key%' OR text_blob LIKE '%权限%' OR text_blob LIKE '%鉴权%' THEN 'upstream_permission_error'
       WHEN text_blob LIKE '%model mapping%' OR text_blob LIKE '%no mapping%' OR text_blob LIKE '%mapped model%' OR text_blob LIKE '%channel config%' OR text_blob LIKE '%config%' OR text_blob LIKE '%cache config%' OR text_blob LIKE '%ai config%' OR text_blob LIKE '%配置%' OR text_blob LIKE '%映射%' THEN 'config_model_mapping_error'
       WHEN text_blob LIKE '%slow%' OR text_blob LIKE '%p99%' OR text_blob LIKE '%ttft%' OR text_blob LIKE '%time to first token%' OR text_blob LIKE '%latency%' OR text_blob LIKE '%耗时%' OR text_blob LIKE '%慢请求%' OR COALESCE(time_to_first_token_ms,0) >= 30000 OR COALESCE(response_latency_ms,0) >= 120000 OR COALESCE(upstream_latency_ms,0) >= 120000 THEN 'slow_response'
       WHEN ` + unifiedSQLHasUpstreamEvidenceExpr() + ` OR (LOWER(error_owner) <> 'platform' AND effective_status_code >= 500) OR ((LOWER(error_owner) <> 'platform') AND (text_blob LIKE '%timeout%' OR text_blob LIKE '%overloaded%' OR text_blob LIKE '%unavailable%' OR text_blob LIKE '%bad gateway%' OR text_blob LIKE '%service unavailable%' OR text_blob LIKE '%gateway timeout%')) THEN CASE WHEN text_blob LIKE '%timeout%' OR text_blob LIKE '%deadline%' OR text_blob LIKE '%gateway timeout%' OR effective_status_code = 504 THEN 'upstream_timeout' WHEN effective_status_code IN (502,503) OR text_blob LIKE '%overloaded%' OR text_blob LIKE '%unavailable%' OR text_blob LIKE '%bad gateway%' OR text_blob LIKE '%service unavailable%' THEN 'upstream_unavailable' ELSE 'upstream_error' END
@@ -388,7 +419,6 @@ func unifiedErrorSubcategorySQL() string {
 
 func unifiedClientSubcategorySQL() string {
 	return `CASE
-	      WHEN text_blob LIKE '%request body is incomplete%' OR text_blob LIKE '%incomplete_body%' OR (LOWER(error_phase) = 'request' AND text_blob LIKE '%unexpected eof%') OR ((NOT ` + unifiedSQLHasUpstreamEvidenceExpr() + `) AND LOWER(error_phase) = 'request' AND (LOWER(error_owner) = 'client' OR LOWER(error_source) = 'client_request') AND (text_blob LIKE '%context canceled%' OR text_blob LIKE '%client canceled%' OR text_blob LIKE '%request canceled%' OR text_blob LIKE '%cancelled%' OR text_blob LIKE '%broken pipe%' OR text_blob LIKE '%connection reset%' OR text_blob LIKE '%client disconnected%')) THEN 'client_disconnect_error'
         WHEN text_blob LIKE '%api_key_quota_exhausted%' OR text_blob LIKE '%api key 额度已用完%' OR text_blob LIKE '%quota exhausted%' OR text_blob LIKE '%配额耗尽%' OR text_blob LIKE '%user_platform_daily_quota_exhausted%' OR text_blob LIKE '%user_platform_weekly_quota_exhausted%' OR text_blob LIKE '%user_platform_monthly_quota_exhausted%' THEN 'client_balance_error'
         WHEN effective_status_code = 429 OR text_blob LIKE '%rate limit%' OR text_blob LIKE '%rate_limit%' OR text_blob LIKE '%too many requests%' OR text_blob LIKE '%user rate%' OR text_blob LIKE '%key rate%' OR text_blob LIKE '%group rate%' OR text_blob LIKE '%rpm%' OR text_blob LIKE '%tpm%' OR text_blob LIKE '%concurrency%' OR text_blob LIKE '%pending%' OR text_blob LIKE '%queue%' OR text_blob LIKE '%用户限流%' OR text_blob LIKE '%key 限流%' THEN 'client_rate_limit_error'
         WHEN text_blob LIKE '%group_disabled%' OR text_blob LIKE '%group disabled%' OR text_blob LIKE '%group inactive%' OR text_blob LIKE '%group unavailable%' OR text_blob LIKE '%group not available%' OR text_blob LIKE '%所属分组%' OR text_blob LIKE '%分组已停用%' OR text_blob LIKE '%分组不可用%' OR text_blob LIKE '%分组未启用%' OR text_blob LIKE '%分组已禁用%' THEN 'client_group_error'
@@ -403,11 +433,11 @@ func unifiedClientSubcategorySQL() string {
       END`
 }
 
-func unifiedErrorResultSQL() string {
+func unifiedErrorResultSQL(disconnected string) string {
 	return `CASE
-      WHEN error_subcategory = 'client_disconnect_error' THEN 'client_aborted'
-      WHEN client_status_code >= 400 OR effective_status_code >= 400 THEN 'final_failed'
-      WHEN client_status_code > 0 AND client_status_code < 400 THEN 'recovered'
+      WHEN ` + disconnected + ` THEN 'client_aborted'
+      WHEN effective_status_code >= 400 THEN 'final_failed'
+      WHEN effective_status_code > 0 THEN 'recovered'
       ELSE 'unknown'
     END`
 }
@@ -422,12 +452,36 @@ func unifiedSeveritySQL() string {
     END`
 }
 
+func unifiedSQLCancellationExpr() string {
+	return `(text_blob LIKE '%context canceled%' OR text_blob LIKE '%client canceled%' OR text_blob LIKE '%request canceled%' OR text_blob LIKE '%cancelled%' OR text_blob LIKE '%broken pipe%' OR text_blob LIKE '%connection reset%' OR text_blob LIKE '%client disconnected%')`
+}
+
+// Match ClassifyOpsError: an explicit request-side cancellation takes precedence
+// even if an upstream response was observed before the disconnect.
+func unifiedSQLClientDisconnectExpr() string {
+	return `(STRPOS(text_blob, 'request body is incomplete') > 0 OR STRPOS(text_blob, 'incomplete_body') > 0 OR STRPOS(text_blob, 'incomplete body') > 0 OR
+        (LOWER(BTRIM(error_phase)) = 'request' AND (text_blob LIKE '%unexpected eof%' OR
+          ((LOWER(BTRIM(error_owner)) = 'client' OR LOWER(BTRIM(error_source)) = 'client_request') AND ` + unifiedSQLCancellationExpr() + `))))`
+}
+
+func unifiedSQLLocalImagePermissionExpr() string {
+	return `(effective_status_code = 403 AND text_blob LIKE '%image generation is not enabled for this group%'
+        AND BTRIM(upstream_error_detail) = '' AND (BTRIM(upstream_error_message) = '' OR LOWER(upstream_error_message) LIKE '%image generation is not enabled for this group%'))`
+}
+
+// Used where we only need the result, without evaluating every subcategory.
+// Preserve the higher-priority exceptions in unifiedErrorSubcategorySQL.
+func unifiedVisibleResultSQL() string {
+	disconnected := `(LOWER(BTRIM(error_phase)) <> 'account_auth' AND NOT ` + unifiedSQLLocalImagePermissionExpr() + ` AND ` + unifiedSQLClientDisconnectExpr() + `)`
+	return `NOT ` + unifiedSQLImageWebSocketHTTPFallbackExpr() + ` AND ` + unifiedErrorResultSQL(disconnected)
+}
+
 func unifiedSQLHasUpstreamEvidenceExpr() string {
-	return `(upstream_status_code > 0 OR text_blob LIKE '%upstream_http%' OR text_blob LIKE '%provider%' OR text_blob LIKE '%upstream error%' OR text_blob LIKE '%upstream_error%' OR text_blob LIKE '%upstream_status%' OR text_blob LIKE '%upstream status%' OR LOWER(error_owner) = 'provider' OR LOWER(error_source) = 'upstream_http' OR LOWER(error_phase) = 'upstream')`
+	return `(COALESCE(upstream_status_code > 0, false) OR text_blob LIKE '%upstream_http%' OR text_blob LIKE '%provider%' OR text_blob LIKE '%upstream error%' OR text_blob LIKE '%upstream_error%' OR text_blob LIKE '%upstream_status%' OR text_blob LIKE '%upstream status%' OR LOWER(error_owner) = 'provider' OR LOWER(error_source) = 'upstream_http' OR LOWER(error_phase) = 'upstream')`
 }
 
 func unifiedSQLImageWebSocketHTTPFallbackExpr() string {
-	return `(effective_status_code = 426 AND text_blob LIKE '%codex image channels require https responses transport%' AND (text_blob LIKE '%websocket_transport_unsupported%' OR LOWER(request_path) LIKE '%/openai/v1/responses%'))`
+	return `(effective_status_code = 426 AND LOWER(error_message) LIKE '%codex image channels require https responses transport%' AND (STRPOS(text_blob, 'websocket_transport_unsupported') > 0 OR LOWER(request_path) LIKE '%/openai/v1/responses%'))`
 }
 
 func unifiedSQLClientSideExpr() string {
@@ -468,7 +522,7 @@ func scanUnifiedErrorCandidate(rows *sql.Rows) (opsUnifiedErrorCandidate, int, i
 		&c.errorOwner,
 		&c.errorSource,
 		&c.rawSeverity,
-		&c.clientStatusCode,
+		&c.item.ErrorResult,
 		&c.item.StatusCode,
 		&c.item.Platform,
 		&c.item.Model,
@@ -506,7 +560,7 @@ func scanUnifiedErrorCandidate(rows *sql.Rows) (opsUnifiedErrorCandidate, int, i
 	); err != nil {
 		return c, 0, 0, err
 	}
-	if upstreamStatusCode.Valid && upstreamStatusCode.Int64 > 0 {
+	if upstreamStatusCode.Valid {
 		v := int(upstreamStatusCode.Int64)
 		c.upstreamStatusCode = &v
 	}
@@ -572,8 +626,8 @@ func applyUnifiedErrorClassification(c *opsUnifiedErrorCandidate) {
 		subcategory := classification.ClientErrorSubcategory
 		c.item.ClientErrorSubcategory = &subcategory
 	}
-	c.item.ErrorResult = unifiedErrorResultFor(c.effectiveStatusCode(), classification)
-	c.item.Severity = unifiedSeverityFor(c.rawSeverity, c.effectiveStatusCode())
+	// ErrorResult was already used for SQL filtering and counts; never reclassify it after pagination.
+	c.item.Severity = unifiedSeverityFor(c.rawSeverity, c.item.StatusCode)
 	c.item.Summary = service.BuildOpsErrorSummary(classification.ClassificationReason, c.message, c.upstreamErrorMessage, c.upstreamErrorDetail)
 }
 
@@ -605,19 +659,6 @@ func normalizeUnifiedErrorPagination(page, pageSize int) (int, int) {
 		}
 		return page, 20
 	}
-}
-
-func unifiedErrorResultFor(statusCode int, classification service.OpsErrorClassification) string {
-	if classification.ClientErrorSubcategory == service.OpsClientErrorSubcategoryDisconnect {
-		return service.OpsUnifiedErrorResultClientAborted
-	}
-	if statusCode >= 400 {
-		return service.OpsUnifiedErrorResultFinalFailed
-	}
-	if statusCode > 0 && statusCode < 400 {
-		return service.OpsUnifiedErrorResultRecovered
-	}
-	return service.OpsUnifiedErrorResultUnknown
 }
 
 func unifiedSeverityFor(raw string, statusCode int) string {

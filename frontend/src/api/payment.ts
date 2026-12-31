@@ -38,7 +38,8 @@ export const paymentAPI = {
 
   /** Create a new payment order */
   createOrder(data: CreateOrderRequest) {
-    return apiClient.post<CreateOrderResult>('/payment/orders', data)
+    // EasyPay: up to 3 × 60s + 1s/2s backoff + 15s reconciliation, plus overhead.
+    return apiClient.post<CreateOrderResult>('/payment/orders', data, { timeout: 210_000 })
   },
 
   /** Get current user's orders */
@@ -53,7 +54,7 @@ export const paymentAPI = {
 
   /** Cancel a pending order */
   cancelOrder(id: number) {
-    return apiClient.post(`/payment/orders/${id}/cancel`)
+    return apiClient.post<{ message: 'already_paid' | 'cancelled' }>(`/payment/orders/${id}/cancel`)
   },
 
   /** Verify order payment status with upstream provider */
