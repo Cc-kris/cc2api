@@ -136,11 +136,15 @@ func TestUsageLogInsertQueries_ListAuditColumns(t *testing.T) {
 	require.Len(t, batchArgs, len(usageLogInsertArgTypes)+1)
 	require.Len(t, bestEffortArgs, len(usageLogInsertArgTypes))
 
-	for _, col := range []string{"upstream_response_model", "upstream_model_mismatch", "session_id", "requested_reasoning_effort", "upstream_request_id", "native_compaction_v2", "long_context_billing_applied"} {
+	for _, col := range []string{"upstream_response_model", "upstream_model_mismatch", "session_id", "requested_reasoning_effort", "upstream_request_id", "native_compaction_v2", "long_context_billing_applied", "ops_request_id"} {
 		// 批量：input CTE 列、INSERT 列、SELECT 列各一次；best-effort：input CTE 列、INSERT 列、SELECT 列各一次。
 		require.Equal(t, 3, strings.Count(batchQuery, col+"\n")+strings.Count(batchQuery, col+","), "batch query column %s", col)
 		require.Equal(t, 3, strings.Count(bestEffortQuery, col+"\n")+strings.Count(bestEffortQuery, col+","), "best-effort query column %s", col)
-		require.Contains(t, usageLogSelectColumns, col)
+		if col == "ops_request_id" {
+			require.NotContains(t, usageLogSelectColumns, col) // internal correlation only
+		} else {
+			require.Contains(t, usageLogSelectColumns, col)
+		}
 	}
 }
 
@@ -149,9 +153,12 @@ func TestUsageLogInsertQueries_ListAuditColumns(t *testing.T) {
 func TestPrepareUsageLogInsert_AuditArgWiring(t *testing.T) {
 	logWithLongCtx := auditTestUsageLog()
 	logWithLongCtx.LongContextBillingApplied = true
+	logWithLongCtx.OpsRequestID = "test-logical"
 	prepared := prepareUsageLogInsert(logWithLongCtx)
 	require.Len(t, prepared.args, len(usageLogInsertArgTypes))
-	base := len(prepared.args) - 7
+	base := len(prepared.args) - 8
+	require.Equal(t, "test-logical", prepared.args[base+7])
+	require.Equal(t, "text", usageLogInsertArgTypes[base+7])
 
 	wantText := map[int]string{0: "claude-sonnet-4-20250514", 2: "sess-abc", 3: "max", 4: "req_abc"}
 	for offset, want := range wantText {
@@ -285,7 +292,7 @@ func TestUsageLogPrepareAndInsert_BoundsOverlongRequestIDsAcrossPaths(t *testing
 
 		require.NotNil(t, log.UpstreamRequestID)
 		require.Equal(t, wantUpstreamReqID, *log.UpstreamRequestID)
-		upArg, ok := prepared.args[len(prepared.args)-3].(sql.NullString)
+		upArg, ok := usageLogInputArg(t, prepared, "upstream_request_id").(sql.NullString)
 		require.True(t, ok)
 		require.True(t, upArg.Valid)
 		require.Equal(t, wantUpstreamReqID, upArg.String)
@@ -435,7 +442,7 @@ func TestUsageLogAuditFilters_NormalizesOverlongUpstreamRequestID(t *testing.T) 
 		},
 		CreatedAt: time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC),
 	})
-	upArg, ok := prepared.args[len(prepared.args)-3].(sql.NullString)
+	upArg, ok := usageLogInputArg(t, prepared, "upstream_request_id").(sql.NullString)
 	require.True(t, ok)
 	require.True(t, upArg.Valid)
 	require.Equal(t, wantStored, upArg.String)
@@ -511,4 +518,24 @@ func TestUsageLogAuditFilters_NormalizesOverlongUpstreamRequestID(t *testing.T) 
 		}
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
+}
+
+// Resolve by the INSERT input column rather than a tail offset: audit fields
+// can be followed by new internal columns that aren't in usageLogSelectColumns.
+func usageLogInputArg(t *testing.T, prepared usageLogInsertPrepared, name string) any {
+	t.Helper()
+	query, args := buildUsageLogBestEffortInsertQuery([]usageLogInsertPrepared{prepared})
+	_, input, ok := strings.Cut(query, "WITH input (")
+	require.True(t, ok)
+	columns, _, ok := strings.Cut(input, ")")
+	require.True(t, ok)
+	names := strings.Split(columns, ",")
+	require.Len(t, args, len(names))
+	for i, column := range names {
+		if strings.TrimSpace(column) == name {
+			return args[i]
+		}
+	}
+	t.Fatalf("missing usage log input column %q", name)
+	return nil
 }

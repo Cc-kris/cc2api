@@ -681,7 +681,7 @@ const allColumns = [
 ]
 const columnPopoverOpen = ref(false)
 
-const timeRange = ref('30m')
+const timeRange = ref('1h')
 const customStartInput = ref('')
 const customEndInput = ref('')
 const errorCategories = ref<string[]>([])
@@ -738,7 +738,7 @@ const hasActiveFilters = computed(() => {
     platform.value.trim() !== '' ||
     statusCode.value.trim() !== '' ||
     keyword.value.trim() !== '' ||
-    timeRange.value !== '30m' ||
+    timeRange.value !== '1h' ||
     groupId.value.trim() !== ''
   )
 })
@@ -887,7 +887,7 @@ function buildDateTimeQuery(value: string): string | undefined {
 }
 
 function initializeFromRoute() {
-  timeRange.value = firstQueryValue(route.query.time_range) || '30m'
+  timeRange.value = firstQueryValue(route.query.time_range) || '1h'
   customStartInput.value = formatDateTimeInput(firstQueryValue(route.query.start_time))
   customEndInput.value = formatDateTimeInput(firstQueryValue(route.query.end_time))
   errorCategories.value = splitCSV(firstQueryValue(route.query.error_categories))
@@ -925,7 +925,7 @@ function buildQueryObject(): Record<string, string> {
     const endIso = buildDateTimeQuery(customEndInput.value)
     if (startIso) query.start_time = startIso
     if (endIso) query.end_time = endIso
-    if (!startIso || !endIso) query.time_range = '30m'
+    if (!startIso || !endIso) query.time_range = '1h'
   } else {
     query.time_range = timeRange.value
   }
@@ -1148,7 +1148,7 @@ function applyFilters() {
 }
 
 function resetFilters() {
-  timeRange.value = '30m'
+  timeRange.value = '1h'
   customStartInput.value = ''
   customEndInput.value = ''
   errorCategories.value = []

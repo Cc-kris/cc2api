@@ -1,6 +1,8 @@
 package repository
 
 import (
+	"github.com/Wei-Shaw/sub2api/internal/pkg/opsmetric"
+
 	"context"
 	"database/sql"
 	"fmt"
@@ -41,7 +43,7 @@ func (r *opsRepository) GetThroughputTrend(ctx context.Context, filter *service.
 	q := `
 WITH usage_buckets AS (
   SELECT ` + usageBucketExpr + ` AS bucket,
-         COUNT(*) AS success_count,
+         COUNT(*) FILTER (WHERE ` + opsmetric.UsageSuccess() + `) AS success_count,
          COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens), 0) AS token_consumed
   FROM usage_logs ul
   ` + usageJoin + `
@@ -53,7 +55,7 @@ error_buckets AS (
          COUNT(*) AS error_count
   FROM ops_error_logs
   ` + errorWhere + `
-    AND COALESCE(status_code, 0) >= 400
+    AND ` + opsFailedStatusCondition() + `
   GROUP BY 1
 ),
 switch_buckets AS (
@@ -188,7 +190,7 @@ func (r *opsRepository) getThroughputBreakdownByPlatform(ctx context.Context, st
 	q := `
 WITH usage_totals AS (
   SELECT COALESCE(NULLIF(g.platform,''), a.platform) AS platform,
-         COUNT(*) AS success_count,
+         COUNT(*) FILTER (WHERE ` + opsmetric.UsageSuccess() + `) AS success_count,
          COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens), 0) AS token_consumed
   FROM usage_logs ul
   LEFT JOIN groups g ON g.id = ul.group_id
@@ -201,7 +203,7 @@ error_totals AS (
          COUNT(*) AS error_count
   FROM ops_error_logs
   WHERE created_at >= $1 AND created_at < $2
-    AND COALESCE(status_code, 0) >= 400
+    AND ` + opsFailedStatusCondition() + `
     AND is_count_tokens = FALSE  -- 排除 count_tokens 请求的错误
   GROUP BY 1
 ),
@@ -260,7 +262,7 @@ func (r *opsRepository) getThroughputTopGroupsByPlatform(ctx context.Context, st
 WITH usage_totals AS (
   SELECT ul.group_id AS group_id,
          g.name AS group_name,
-         COUNT(*) AS success_count,
+         COUNT(*) FILTER (WHERE ` + opsmetric.UsageSuccess() + `) AS success_count,
          COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens), 0) AS token_consumed
   FROM usage_logs ul
   JOIN groups g ON g.id = ul.group_id
@@ -275,7 +277,7 @@ error_totals AS (
   WHERE created_at >= $1 AND created_at < $2
     AND platform = $3
     AND group_id IS NOT NULL
-    AND COALESCE(status_code, 0) >= 400
+    AND ` + opsFailedStatusCondition() + `
     AND is_count_tokens = FALSE  -- 排除 count_tokens 请求的错误
   GROUP BY 1
 ),
@@ -451,17 +453,17 @@ func (r *opsRepository) GetErrorTrend(ctx context.Context, filter *service.OpsDa
 	q := `
 SELECT
   ` + bucketExpr + ` AS bucket,
-  COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400) AS error_total,
-  COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND is_business_limited) AS business_limited,
+  COUNT(*) FILTER (WHERE ` + opsFailedStatusCondition() + `) AS error_total,
+  COUNT(*) FILTER (WHERE ` + opsFailedStatusCondition() + ` AND is_business_limited) AS business_limited,
   COUNT(*) FILTER (WHERE ` + opsPlatformSLAErrorCondition() + `) AS error_sla,
   COUNT(*) FILTER (WHERE ` + opsPlatformSLAErrorCondition() + `) AS platform_sla_error,
-  COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND ` + opsClientErrorCondition() + `) AS client_error,
-  COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND ` + opsPlatformErrorCondition() + `) AS platform_error,
-  COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND ` + opsUpstreamErrorCondition() + `) AS upstream_error,
-  COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND ` + opsUpstreamLimitedCondition() + `) AS upstream_limited,
-  COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) NOT IN (429, 529)) AS upstream_excl,
-  COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) = 429) AS upstream_429,
-  COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) = 529) AS upstream_529
+  COUNT(*) FILTER (WHERE ` + opsFailedStatusCondition() + ` AND ` + opsClientErrorCondition() + `) AS client_error,
+  COUNT(*) FILTER (WHERE ` + opsFailedStatusCondition() + ` AND ` + opsPlatformErrorCondition() + `) AS platform_error,
+  COUNT(*) FILTER (WHERE ` + opsFailedStatusCondition() + ` AND ` + opsUpstreamErrorCondition() + `) AS upstream_error,
+  COUNT(*) FILTER (WHERE ` + opsFailedStatusCondition() + ` AND ` + opsUpstreamLimitedCondition() + `) AS upstream_limited,
+  COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND ` + opsmetric.Failed("") + ` AND ` + opsmetric.EffectiveStatus("") + ` NOT IN (429, 529)) AS upstream_excl,
+  COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND ` + opsmetric.EffectiveStatus("") + ` = 429) AS upstream_429,
+  COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND ` + opsmetric.EffectiveStatus("") + ` = 529) AS upstream_529
 FROM ops_error_logs
 ` + where + `
 GROUP BY 1
@@ -581,7 +583,7 @@ func (r *opsRepository) GetErrorDistribution(ctx context.Context, filter *servic
 	reasonExpr := opsErrorReasonCaseExpr()
 	q := `
 SELECT
-  COALESCE(upstream_status_code, status_code, 0) AS status_code,
+  ` + opsmetric.EffectiveStatus("") + ` AS status_code,
   ` + categoryExpr + ` AS category,
   ` + reasonExpr + ` AS reason,
   COUNT(*) AS total,
@@ -589,7 +591,7 @@ SELECT
   COUNT(*) FILTER (WHERE is_business_limited) AS business_limited
 FROM ops_error_logs
 ` + where + `
-  AND COALESCE(status_code, 0) >= 400
+  AND ` + opsFailedStatusCondition() + `
 GROUP BY 1, 2, 3
 ORDER BY total DESC
 LIMIT 20`

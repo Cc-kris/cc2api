@@ -62,6 +62,21 @@ describe('getVisibleMethods', () => {
 })
 
 describe('decidePaymentLaunch', () => {
+  it('keeps the original pending order through confirmation and page recovery', () => {
+    const decision = decidePaymentLaunch(createOrderResult({
+      result_type: 'confirming',
+      out_trade_no: 'pending-101',
+      pay_url: 'https://pay.example.com/stale',
+      qr_code: 'stale',
+    }), { visibleMethod: 'alipay', orderType: 'balance', isMobile: true })
+
+    expect(decision.kind).toBe('confirming')
+    expect(decision.paymentState).toMatchObject({
+      confirming: true, orderId: 101, outTradeNo: 'pending-101', qrCode: '', payUrl: '',
+    })
+    expect(readPaymentRecoverySnapshot(JSON.stringify(decision.recovery))).toEqual(decision.paymentState)
+  })
+
   it('uses Stripe popup waiting flow for desktop Alipay client secret', () => {
     const decision = decidePaymentLaunch(createOrderResult({
       client_secret: 'cs_test',

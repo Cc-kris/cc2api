@@ -178,15 +178,19 @@ func ClassifyOpsError(input OpsErrorClassificationInput) OpsErrorClassification 
 		return clientClassification(OpsClientErrorSubcategoryGroup, "当前分组未开启生图权限", OpsClassificationConfidenceHigh)
 	}
 
-	if containsAny(text, "request body is incomplete", "incomplete_body") ||
+	// Match unifiedSQLClientDisconnectExpr: body upload failures are explicit
+	// evidence, but cancellation alone needs request-side attribution.
+	if containsAny(text, "request body is incomplete", "incomplete_body", "incomplete body") ||
 		(containsAny(text, "unexpected eof") && strings.EqualFold(strings.TrimSpace(input.ErrorPhase), "request")) {
 		return clientClassification(OpsClientErrorSubcategoryDisconnect, "请求体上传未完成，客户端连接提前中断", OpsClassificationConfidenceHigh)
 	}
-	if containsAny(text, "context canceled", "client canceled", "request canceled", "cancelled", "broken pipe", "connection reset", "client disconnected") && hasUpstreamEvidence && !isTrueClientCancellation(input) {
-		return opsClassification(OpsErrorCategoryUpstream, OpsUpstreamErrorSubcategoryContextCanceled, "上游请求被取消或连接中断", OpsClassificationConfidenceHigh)
-	}
-	if containsAny(text, "context canceled", "client canceled", "request canceled", "cancelled", "broken pipe", "connection reset", "client disconnected") && isTrueClientCancellation(input) {
-		return clientClassification(OpsClientErrorSubcategoryDisconnect, "客户端连接中断或主动取消请求", OpsClassificationConfidenceHigh)
+	if containsAny(text, "context canceled", "client canceled", "request canceled", "cancelled", "broken pipe", "connection reset", "client disconnected") {
+		if isTrueClientCancellation(input) {
+			return clientClassification(OpsClientErrorSubcategoryDisconnect, "客户端连接中断或主动取消请求", OpsClassificationConfidenceHigh)
+		}
+		if hasUpstreamEvidence {
+			return opsClassification(OpsErrorCategoryUpstream, OpsUpstreamErrorSubcategoryContextCanceled, "上游请求被取消或连接中断", OpsClassificationConfidenceHigh)
+		}
 	}
 	if isOpenAIClientDefaultModelRoutingFailure(input, hasUpstreamEvidence, text) {
 		return clientClassification(OpsClientErrorSubcategoryModel, "客户端未传入有效模型，平台占位模型无法直接调度上游账号", OpsClassificationConfidenceHigh)

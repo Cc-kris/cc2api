@@ -245,6 +245,10 @@ type SettingService struct {
 	registrationEmailBlacklistCache atomic.Value
 	registrationEmailBlacklistSF    singleflight.Group
 
+	// #93：转发只需要一个开关，不应每次探测内存、读取并校验完整缓存配置。
+	upstreamPromptCache   atomic.Pointer[upstreamPromptCacheSnapshot]
+	upstreamPromptCacheMu sync.Mutex
+
 	// panelRateLimitCache 面板 API 限流配置进程内缓存（*cachedPanelRateLimitSettings）。
 	// 面板每个认证请求都会读取，禁止在热路径上直接访问 DB。
 	panelRateLimitCache atomic.Value
@@ -6395,6 +6399,65 @@ func DefaultAdvancedCacheConfig() AdvancedCacheConfig {
 	}
 }
 
+const upstreamPromptCacheTTL = 15 * time.Second
+
+type upstreamPromptCacheSnapshot struct {
+	enabled   bool
+	expiresAt time.Time
+}
+
+// IsUpstreamPromptCacheEnabled 只读取兼容转发开关，独立于缓存容量和运行时内存限制。
+func (s *SettingService) IsUpstreamPromptCacheEnabled(ctx context.Context) bool {
+	if cached := s.upstreamPromptCache.Load(); cached != nil && time.Now().Before(cached.expiresAt) {
+		return cached.enabled
+	}
+
+	s.upstreamPromptCacheMu.Lock()
+	defer s.upstreamPromptCacheMu.Unlock()
+	prev := s.upstreamPromptCache.Load()
+	if prev != nil && time.Now().Before(prev.expiresAt) {
+		return prev.enabled
+	}
+
+	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gatewayForwardingDBTimeout)
+	defer cancel()
+	raw, err := s.settingRepo.GetValue(dbCtx, SettingKeyAdvancedCacheConfig)
+	enabled, ok := parseUpstreamPromptCacheEnabled(raw, err)
+	ttl := upstreamPromptCacheTTL
+	if !ok {
+		// 暂时读不到配置不能撤销管理员的关闭操作；没有可信快照时也不注入。
+		enabled = prev != nil && prev.enabled
+		ttl = gatewayForwardingErrorTTL
+	}
+	// 刷新期间若管理员已保存新值，不能用旧查询的结果覆盖它。
+	next := &upstreamPromptCacheSnapshot{enabled: enabled, expiresAt: time.Now().Add(ttl)}
+	if !s.upstreamPromptCache.CompareAndSwap(prev, next) {
+		return s.upstreamPromptCache.Load().enabled
+	}
+	return enabled
+}
+
+func parseUpstreamPromptCacheEnabled(raw string, err error) (enabled, ok bool) {
+	if errors.Is(err, ErrSettingNotFound) || (err == nil && strings.TrimSpace(raw) == "") {
+		return DefaultAdvancedCacheConfig().UpstreamPromptCacheEnabled, true
+	}
+	// 旧版未保存该字段时沿用默认值；显式 null、错误类型和损坏的 JSON 不是未配置。
+	var cfg *struct {
+		Enabled json.RawMessage `json:"upstream_prompt_cache_enabled"`
+	}
+	if err != nil || json.Unmarshal([]byte(raw), &cfg) != nil || cfg == nil {
+		return false, false
+	}
+	switch string(cfg.Enabled) {
+	case "":
+		return DefaultAdvancedCacheConfig().UpstreamPromptCacheEnabled, true
+	case "true", "false":
+		return string(cfg.Enabled) == "true", true
+	default:
+		return false, false
+	}
+}
+
 func (s *SettingService) GetAdvancedCacheConfig(ctx context.Context) (AdvancedCacheConfig, error) {
 	cfg := DefaultAdvancedCacheConfig()
 	raw, err := s.settingRepo.GetValue(ctx, SettingKeyAdvancedCacheConfig)
@@ -6437,6 +6500,9 @@ func (s *SettingService) UpdateAdvancedCacheConfig(ctx context.Context, cfg Adva
 	if err := s.settingRepo.Set(ctx, SettingKeyAdvancedCacheConfig, string(encoded)); err != nil {
 		return AdvancedCacheConfig{}, err
 	}
+	s.upstreamPromptCache.Store(&upstreamPromptCacheSnapshot{
+		enabled: cfg.UpstreamPromptCacheEnabled, expiresAt: time.Now().Add(upstreamPromptCacheTTL),
+	})
 	return cfg, nil
 }
 

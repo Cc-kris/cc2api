@@ -118,9 +118,19 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	}
 	resp, err := s.invokeProvider(ctx, order, req, cfg, limitAmount, payAmountStr, payAmount, plan, sel)
 	if err != nil {
-		_, _ = s.entClient.PaymentOrder.UpdateOneID(order.ID).
-			SetStatus(OrderStatusFailed).
-			Save(ctx)
+		// The order is already committed. Even a cancelled dial backoff must
+		// release its pending slot. Ambiguous creates return confirming above.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		changed, updateErr := s.failPendingCreation(cleanupCtx, order.ID)
+		if updateErr != nil {
+			slog.Error("[PaymentService] failed to record unsuccessful order creation", "orderID", order.ID, "error", updateErr)
+			return nil, infraerrors.InternalServer("ORDER_STATUS_UPDATE_FAILED", "failed to record payment order status")
+		}
+		if !changed && sel.ProviderKey == payment.TypeEasyPay {
+			// A callback may have completed while creation was in flight.
+			return s.confirmingOrder(cleanupCtx, order, sel, ""), nil
+		}
 		return nil, err
 	}
 	return resp, nil
@@ -480,6 +490,14 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.Paymen
 	finishProviderCall := servertiming.ObserveDependency(ctx, "payment")
 	pr, err := prov.CreatePayment(ctx, providerReq)
 	finishProviderCall()
+	if errors.Is(err, provider.ErrEasyPayCreateUnknown) {
+		// A disconnected browser must not abort reconciliation of a possibly
+		// accepted POST. Query once, with the exact instance and merchant ID.
+		verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		s.reconcileEasyPayCreation(verifyCtx, order, prov)
+		return s.confirmingOrder(verifyCtx, order, sel, resumeToken), nil
+	}
 	if err != nil {
 		slog.Error("[PaymentService] CreatePayment failed", "provider", sel.ProviderKey, "instance", sel.InstanceID, "error", err)
 		if appErr := new(infraerrors.ApplicationError); errors.As(err, &appErr) {
@@ -488,14 +506,22 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.Paymen
 		return nil, classifyCreatePaymentError(req, sel.ProviderKey, err)
 	}
 	sanitizeCreatePaymentResponseDetails(pr)
-	_, err = s.entClient.PaymentOrder.UpdateOneID(order.ID).
-		SetNillablePaymentTradeNo(psNilIfEmpty(pr.TradeNo)).
+	update := s.entClient.PaymentOrder.UpdateOneID(order.ID)
+	if sel.ProviderKey == payment.TypeEasyPay {
+		update.Where(paymentorder.StatusEQ(OrderStatusPending))
+	}
+	_, err = update.SetNillablePaymentTradeNo(psNilIfEmpty(pr.TradeNo)).
 		SetNillablePayURL(psNilIfEmpty(pr.PayURL)).
 		SetNillableQrCode(psNilIfEmpty(pr.QRCode)).
 		SetNillableProviderInstanceID(psNilIfEmpty(sel.InstanceID)).
 		SetNillableProviderKey(psNilIfEmpty(sel.ProviderKey)).
 		Save(ctx)
 	if err != nil {
+		if sel.ProviderKey == payment.TypeEasyPay {
+			// A callback won the race, or the gateway accepted the order but
+			// persistence failed. Do not turn either into a new payment attempt.
+			return s.confirmingOrder(ctx, order, sel, resumeToken), nil
+		}
 		return nil, fmt.Errorf("update order with payment details: %w", err)
 	}
 	auditDetail := map[string]any{
@@ -862,6 +888,41 @@ func classifyCreatePaymentError(req CreateOrderRequest, providerKey string, err 
 		})
 	}
 	return infraerrors.ServiceUnavailable("PAYMENT_GATEWAY_ERROR", fmt.Sprintf("payment gateway error: %s", err.Error()))
+}
+
+func (s *PaymentService) failPendingCreation(ctx context.Context, id int64) (bool, error) {
+	n, err := s.entClient.PaymentOrder.Update().
+		Where(paymentorder.IDEQ(id), paymentorder.StatusEQ(OrderStatusPending)).
+		SetStatus(OrderStatusFailed).Save(ctx)
+	return n > 0, err
+}
+
+func (s *PaymentService) reconcileEasyPayCreation(ctx context.Context, order *dbent.PaymentOrder, prov payment.Provider) {
+	s.writeAuditLog(ctx, order.ID, "ORDER_CREATE_UNKNOWN", prov.ProviderKey(), map[string]any{"outTradeNo": order.OutTradeNo})
+	finish := servertiming.ObserveDependency(ctx, "payment")
+	result, err := prov.QueryOrder(ctx, order.OutTradeNo)
+	finish()
+	if err != nil || result == nil || result.Status != payment.ProviderStatusPaid {
+		// Pending, not found or another transport failure: leave the order
+		// recoverable by callback, user verification or expiry reconciliation.
+		return
+	}
+	// Validate the provider, identity and amount before persisting any trade
+	// number. toPaid performs a conditional transition shared with callbacks.
+	if err := s.confirmQueriedPayment(ctx, order, order.OutTradeNo, prov, result); err != nil {
+		slog.Warn("[PaymentService] EasyPay create reconciliation failed", "orderID", order.ID, "error", err)
+	}
+}
+
+func (s *PaymentService) confirmingOrder(ctx context.Context, order *dbent.PaymentOrder, sel *payment.InstanceSelection, resumeToken string) *CreateOrderResponse {
+	if current, err := s.entClient.PaymentOrder.Get(ctx, order.ID); err == nil {
+		order = current
+	}
+	req := CreateOrderRequest{PaymentType: order.PaymentType}
+	resp := buildCreateOrderResponse(order, req, order.PayAmount, sel, &payment.CreatePaymentResponse{}, payment.CreatePaymentResultConfirming)
+	resp.Status = order.Status
+	resp.ResumeToken = resumeToken
+	return resp
 }
 
 func buildCreateOrderResponse(order *dbent.PaymentOrder, req CreateOrderRequest, payAmount float64, sel *payment.InstanceSelection, pr *payment.CreatePaymentResponse, resultType payment.CreatePaymentResultType) *CreateOrderResponse {

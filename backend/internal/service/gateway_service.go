@@ -9744,15 +9744,15 @@ type usageLogBestEffortWriter interface {
 
 // postUsageBillingParams 统一扣费所需的参数
 type postUsageBillingParams struct {
-	Cost                  *CostBreakdown
-	User                  *User
-	APIKey                *APIKey
-	Account               *Account
-	Subscription          *UserSubscription
-	RequestPayloadHash    string
-	RequestFingerprint    string // optional stable identity for an immutable durable task
-	IsSubscriptionBill    bool
-	AccountRateMultiplier float64
+	Cost                          *CostBreakdown
+	User                          *User
+	APIKey                        *APIKey
+	Account                       *Account
+	Subscription                  *UserSubscription
+	RequestPayloadHash            string
+	RequestFingerprint            string // optional stable identity for an immutable durable task
+	IsSubscriptionBill            bool
+	AccountRateMultiplier         float64
 	APIKeyService                 APIKeyQuotaUpdater
 	Platform                      string // 来自 APIKey 关联 Group 的平台标识
 	BillingLegacyRequestID        string // 65..255 rune 原始旧键（用于升级兼容查重，不落新库）
@@ -10358,9 +10358,30 @@ func (s *GatewayService) billingDeps() *billingDeps {
 	}
 }
 
+// Carry only the monitoring ID into detached workers. Forwarding the original
+// context would change resolveUsageBillingRequestID and retain request objects.
+type usageCorrelationKey struct{}
+
+func WithUsageCorrelation(parent context.Context, task UsageRecordTask) UsageRecordTask {
+	if parent == nil || task == nil {
+		return task
+	}
+	id, _ := parent.Value(ctxkey.ClientRequestID).(string)
+	if id == "" {
+		return task
+	}
+	return func(ctx context.Context) { task(context.WithValue(ctx, usageCorrelationKey{}, id)) }
+}
+
 func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usageLog *UsageLog, logKey string) {
 	if repo == nil || usageLog == nil {
 		return
+	}
+	if ctx != nil && usageLog.OpsRequestID == "" {
+		usageLog.OpsRequestID, _ = ctx.Value(usageCorrelationKey{}).(string)
+		if usageLog.OpsRequestID == "" {
+			usageLog.OpsRequestID, _ = ctx.Value(ctxkey.ClientRequestID).(string)
+		}
 	}
 	EnsureFinalUsageUpstreamAttempt(usageLog)
 	usageCtx, cancel := detachedBillingContext(ctx)
@@ -10423,22 +10444,22 @@ func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInpu
 		ctx = withUsagePricingPlatform(ctx, input.Account.Platform)
 	}
 	return s.recordUsageCore(ctx, &recordUsageCoreInput{
-		Result:                 input.Result,
-		APIKey:                 input.APIKey,
-		User:                   input.User,
-		Account:                input.Account,
-		Subscription:           input.Subscription,
-		PricingAt:              input.PricingAt,
-		InboundEndpoint:        input.InboundEndpoint,
-		UpstreamEndpoint:       input.UpstreamEndpoint,
-		UserAgent:              input.UserAgent,
-		IPAddress:              input.IPAddress,
-		SessionID:              input.SessionID,
-		RequestPayloadHash:     input.RequestPayloadHash,
-		ForceCacheBilling:      input.ForceCacheBilling,
-		APIKeyService:          input.APIKeyService,
-		QuotaPlatform:          input.QuotaPlatform,
-		UpstreamCostMultiplier: input.UpstreamCostMultiplier,
+		Result:                        input.Result,
+		APIKey:                        input.APIKey,
+		User:                          input.User,
+		Account:                       input.Account,
+		Subscription:                  input.Subscription,
+		PricingAt:                     input.PricingAt,
+		InboundEndpoint:               input.InboundEndpoint,
+		UpstreamEndpoint:              input.UpstreamEndpoint,
+		UserAgent:                     input.UserAgent,
+		IPAddress:                     input.IPAddress,
+		SessionID:                     input.SessionID,
+		RequestPayloadHash:            input.RequestPayloadHash,
+		ForceCacheBilling:             input.ForceCacheBilling,
+		APIKeyService:                 input.APIKeyService,
+		QuotaPlatform:                 input.QuotaPlatform,
+		UpstreamCostMultiplier:        input.UpstreamCostMultiplier,
 		UpstreamAttempts:              input.UpstreamAttempts,
 		ChannelUsageFields:            input.ChannelUsageFields,
 		RequestedPublicModel:          input.RequestedPublicModel,
@@ -10453,22 +10474,22 @@ func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInpu
 
 // recordUsageCoreInput 是 recordUsageCore 的公共输入字段。
 type recordUsageCoreInput struct {
-	Result                 *ForwardResult
-	APIKey                 *APIKey
-	User                   *User
-	Account                *Account
-	Subscription           *UserSubscription
-	PricingAt              time.Time
-	InboundEndpoint        string
-	UpstreamEndpoint       string
-	UserAgent              string
-	IPAddress              string
-	SessionID              string
-	RequestPayloadHash     string
-	ForceCacheBilling      bool
-	APIKeyService          APIKeyQuotaUpdater
-	QuotaPlatform          string
-	UpstreamCostMultiplier *decimal.Decimal
+	Result                        *ForwardResult
+	APIKey                        *APIKey
+	User                          *User
+	Account                       *Account
+	Subscription                  *UserSubscription
+	PricingAt                     time.Time
+	InboundEndpoint               string
+	UpstreamEndpoint              string
+	UserAgent                     string
+	IPAddress                     string
+	SessionID                     string
+	RequestPayloadHash            string
+	ForceCacheBilling             bool
+	APIKeyService                 APIKeyQuotaUpdater
+	QuotaPlatform                 string
+	UpstreamCostMultiplier        *decimal.Decimal
 	UpstreamAttempts              []UsageUpstreamAttempt
 	RequestedPublicModel          string
 	BillingMutexKey               string

@@ -20,6 +20,7 @@
         <template v-if="paymentPhase === 'paying'">
           <PaymentStatusPanel
             :order-id="paymentState.orderId"
+            :confirming="paymentState.confirming"
             :qr-code="paymentState.qrCode"
             :expires-at="paymentState.expiresAt"
             :payment-type="paymentState.paymentType"
@@ -1211,7 +1212,7 @@ async function attemptMobileQrFallback(err: unknown, context: MobileQrFallbackCo
       stripeRouteUrl,
     })
 
-    if (decision.kind !== 'qr_waiting' || !decision.paymentState.qrCode) {
+    if (decision.kind !== 'confirming' && (decision.kind !== 'qr_waiting' || !decision.paymentState.qrCode)) {
       return false
     }
 
@@ -1220,7 +1221,7 @@ async function attemptMobileQrFallback(err: unknown, context: MobileQrFallbackCo
     paymentState.value = decision.paymentState
     paymentPhase.value = 'paying'
     persistRecoverySnapshot(decision.recovery)
-    appStore.showWarning(t('payment.errors.mobilePaymentFallbackToQr'))
+    if (decision.kind === 'qr_waiting') appStore.showWarning(t('payment.errors.mobilePaymentFallbackToQr'))
     return true
   } catch {
     return false

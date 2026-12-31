@@ -384,38 +384,16 @@ func roundIncidentFloat(v float64) float64 {
 	return math.Round(v*10000) / 10000
 }
 
+// Keep the optional side panel independent of list pagination. Repositories
+// without this aggregate must not present a partial page as a total.
+type opsIncidentCategoryCounter interface {
+	CountIncidentErrorCategories(context.Context, *OpsDashboardFilter) (map[string]int64, error)
+}
+
 func (s *OpsService) getErrorCategoryCounts(ctx context.Context, filter *OpsDashboardFilter) (map[string]int64, error) {
-	if s.opsRepo == nil || filter == nil {
+	counter, ok := s.opsRepo.(opsIncidentCategoryCounter)
+	if !ok || filter == nil {
 		return nil, nil
 	}
-
-	// Query error logs with error_result = 'final_failed'
-	result, err := s.opsRepo.ListErrorLogs(ctx, &OpsErrorLogFilter{
-		StartTime:   &filter.StartTime,
-		EndTime:     &filter.EndTime,
-		Platform:    filter.Platform,
-		Model:       filter.Model,
-		GroupID:     filter.GroupID,
-		ErrorResult: "final_failed",
-		Page:        1,
-		PageSize:    10000, // Large page size to get all errors
-		View:        "all",
-	})
-	if err != nil || result == nil {
-		return nil, nil
-	}
-
-	counts := make(map[string]int64)
-	for _, item := range result.Errors {
-		if item == nil {
-			continue
-		}
-		category := strings.TrimSpace(strings.ToLower(item.ErrorCategory))
-		if category == "" {
-			category = "unknown"
-		}
-		counts[category]++
-	}
-
-	return counts, nil
+	return counter.CountIncidentErrorCategories(ctx, filter)
 }

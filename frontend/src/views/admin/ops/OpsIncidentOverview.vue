@@ -703,7 +703,7 @@ const feedbackOptions: Array<{ value: Exclude<OpsAIAnalysisFeedbackStatus, 'none
   { value: 'wrong_category', label: '错误归因' }
 ]
 
-const timeRange = ref<OpsIncidentOverviewTimeRange>('1m')
+const timeRange = ref<OpsIncidentOverviewTimeRange>('30m')
 const platform = ref('')
 const model = ref('')
 const groupId = ref<number | null>(null)

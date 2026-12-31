@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -150,6 +152,131 @@ func TestSettingServiceUpdateCacheManagementConfigValidation(t *testing.T) {
 			require.Equal(t, "CACHE_CONFIG_INVALID", infraerrors.Reason(err))
 		})
 	}
+}
+
+type promptCacheSettingRepo struct {
+	cacheManagementSettingRepoStub
+	reads             []string
+	readErr, writeErr error
+	afterRead         func()
+}
+
+func (r *promptCacheSettingRepo) GetValue(ctx context.Context, key string) (string, error) {
+	r.reads = append(r.reads, key)
+	if key == SettingKeyAdvancedCacheConfig && r.readErr != nil {
+		return "", r.readErr
+	}
+	value, err := r.cacheManagementSettingRepoStub.GetValue(ctx, key)
+	if key == SettingKeyAdvancedCacheConfig && r.afterRead != nil {
+		r.afterRead()
+	}
+	return value, err
+}
+
+func (r *promptCacheSettingRepo) Set(ctx context.Context, key, value string) error {
+	if r.writeErr != nil {
+		return r.writeErr
+	}
+	return r.cacheManagementSettingRepoStub.Set(ctx, key, value)
+}
+
+func TestSettingServiceUpstreamPromptCacheLightweight(t *testing.T) {
+	previous := advancedCacheMemorySafeLimitProbe
+	advancedCacheMemorySafeLimitProbe = func(context.Context) (int, error) {
+		t.Fatal("prompt cache flag must not probe system memory")
+		return 0, nil
+	}
+	t.Cleanup(func() { advancedCacheMemorySafeLimitProbe = previous })
+	for _, tc := range []struct {
+		name, raw string
+		err       error
+		want      bool
+	}{
+		{"missing", "", ErrSettingNotFound, true},
+		{"empty", " ", nil, true},
+		{"legacy", `{}`, nil, true},
+		{"enabled", `{"upstream_prompt_cache_enabled":true}`, nil, true},
+		{"disabled despite invalid capacity", `{"upstream_prompt_cache_enabled":false,"redis_capacity_mb":1}`, nil, false},
+		{"cold read failure", "", context.DeadlineExceeded, false},
+		{"corrupt JSON", `{"upstream_prompt_cache_enabled":true`, nil, false},
+		{"wrong type", `{"upstream_prompt_cache_enabled":"true"}`, nil, false},
+		{"null", `{"upstream_prompt_cache_enabled":null}`, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &promptCacheSettingRepo{readErr: tc.err}
+			repo.values = map[string]string{SettingKeyAdvancedCacheConfig: tc.raw}
+			svc := NewSettingService(repo, &config.Config{})
+			for range 10 {
+				require.Equal(t, tc.want, svc.IsUpstreamPromptCacheEnabled(t.Context()))
+			}
+			require.Equal(t, []string{SettingKeyAdvancedCacheConfig}, repo.reads)
+		})
+	}
+}
+
+func TestSettingServiceUpstreamPromptCacheUpdateAndRefresh(t *testing.T) {
+	withAdvancedCacheMemorySafeLimitProbe(t, 4096, nil)
+	synctest.Test(t, func(t *testing.T) {
+		repo := &promptCacheSettingRepo{}
+		svc := NewSettingService(repo, &config.Config{})
+		ctx := t.Context()
+		enabled := func() bool { return svc.IsUpstreamPromptCacheEnabled(ctx) }
+		require.True(t, enabled())
+		cfg := DefaultAdvancedCacheConfig()
+		cfg.UpstreamPromptCacheEnabled = false
+		_, err := svc.UpdateAdvancedCacheConfig(ctx, cfg)
+		require.NoError(t, err)
+		repo.reads = nil
+		repo.readErr = context.DeadlineExceeded
+		require.False(t, enabled(), "successful save must immediately replace the warm snapshot")
+		require.Empty(t, repo.reads)
+		time.Sleep(upstreamPromptCacheTTL)
+		require.False(t, enabled(), "failed refresh must not re-enable injection")
+		require.False(t, enabled())
+		require.Len(t, repo.reads, 1)
+		time.Sleep(gatewayForwardingErrorTTL)
+		repo.readErr = nil
+		repo.values[SettingKeyAdvancedCacheConfig] = `{`
+		require.False(t, enabled())
+		require.Len(t, repo.reads, 2)
+		cfg.UpstreamPromptCacheEnabled = true
+		repo.writeErr = errors.New("write failed")
+		_, err = svc.UpdateAdvancedCacheConfig(ctx, cfg)
+		require.ErrorIs(t, err, repo.writeErr)
+		require.False(t, enabled(), "failed save must not publish a new snapshot")
+		repo.values[SettingKeyAdvancedCacheConfig] = `{"upstream_prompt_cache_enabled":true}`
+		time.Sleep(gatewayForwardingErrorTTL)
+		require.True(t, enabled(), "refresh must observe recovery and external changes")
+		time.Sleep(upstreamPromptCacheTTL)
+		repo.readErr = context.DeadlineExceeded
+		require.True(t, enabled(), "retain the last known enabled state too")
+	})
+}
+
+func TestSettingServiceUpstreamPromptCacheConcurrentSave(t *testing.T) {
+	withAdvancedCacheMemorySafeLimitProbe(t, 4096, nil)
+	started, release := make(chan struct{}), make(chan struct{})
+	repo := &promptCacheSettingRepo{afterRead: func() {
+		close(started)
+		<-release
+	}}
+	svc := NewSettingService(repo, &config.Config{})
+	ctx := t.Context()
+	results := make(chan bool, 8)
+	for range cap(results) {
+		go func() { results <- svc.IsUpstreamPromptCacheEnabled(ctx) }()
+	}
+	<-started
+	require.Equal(t, []string{SettingKeyAdvancedCacheConfig}, repo.reads)
+	cfg := DefaultAdvancedCacheConfig()
+	cfg.UpstreamPromptCacheEnabled = false
+	_, err := svc.UpdateAdvancedCacheConfig(ctx, cfg)
+	close(release)
+	require.NoError(t, err)
+	for range cap(results) {
+		require.False(t, <-results, "an old in-flight read must not override the save")
+	}
+	require.False(t, svc.IsUpstreamPromptCacheEnabled(ctx))
 }
 
 func TestSettingServiceAdvancedCacheConfigDefaults(t *testing.T) {

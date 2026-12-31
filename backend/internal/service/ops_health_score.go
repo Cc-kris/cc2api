@@ -56,12 +56,11 @@ func isOneMinuteWindow(overview *OpsDashboardOverview) bool {
 	return d > 0 && d <= time.Minute
 }
 
+// Final-failure alerts cover all effective failures, not the SLA subset.
+// A zero SLA count is valid and must not switch the numerator or denominator.
 func finalFailureCount(overview *OpsDashboardOverview) int64 {
 	if overview == nil {
 		return 0
-	}
-	if overview.ErrorCountSLA > 0 {
-		return overview.ErrorCountSLA
 	}
 	return overview.ErrorCountTotal
 }
@@ -69,9 +68,6 @@ func finalFailureCount(overview *OpsDashboardOverview) int64 {
 func effectiveRequestCount(overview *OpsDashboardOverview) int64 {
 	if overview == nil {
 		return 0
-	}
-	if overview.RequestCountSLA > 0 {
-		return overview.RequestCountSLA
 	}
 	return overview.RequestCountTotal
 }

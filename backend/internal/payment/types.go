@@ -122,6 +122,7 @@ type CreatePaymentResultType = string
 
 const (
 	CreatePaymentResultOrderCreated  CreatePaymentResultType = "order_created"
+	CreatePaymentResultConfirming    CreatePaymentResultType = "confirming"
 	CreatePaymentResultOAuthRequired CreatePaymentResultType = "oauth_required"
 	CreatePaymentResultJSAPIReady    CreatePaymentResultType = "jsapi_ready"
 )

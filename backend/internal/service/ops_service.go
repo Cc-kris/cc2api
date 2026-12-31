@@ -795,9 +795,7 @@ func (s *OpsService) GetUnifiedErrorDetail(ctx context.Context, id int64) (*OpsU
 	if strings.TrimSpace(detail.UpstreamModel) == "" {
 		detail.UpstreamModel = strings.TrimSpace(detail.Model)
 	}
-	if detail.ClientStatusCode == 0 {
-		detail.ClientStatusCode = detail.StatusCode
-	}
+	detail.StatusCode = opsUnifiedEffectiveStatus(detail)
 	rawDetail := *detail
 	rawDetail.ErrorBody = logredact.RedactRequestBody(detail.ErrorBody, 500)
 	rawDetail.UpstreamErrorMessage = logredact.RedactResponseBody(detail.UpstreamErrorMessage, 500)
@@ -1311,21 +1309,33 @@ func sanitizeErrorBodyForStorage(raw string, maxBytes int) (sanitized string, tr
 	return SanitizeOpsNonJSONPayload(raw, maxBytes)
 }
 
+// StatusCode is the repository's effective status. Keep the raw client status
+// (including zero) separate and honor an explicitly observed upstream zero.
+func opsUnifiedEffectiveStatus(detail *OpsErrorLogDetail) int {
+	if detail.UpstreamStatusCode != nil {
+		if *detail.UpstreamStatusCode != 0 {
+			return *detail.UpstreamStatusCode
+		}
+		return detail.ClientStatusCode
+	}
+	if detail.StatusCode != 0 {
+		return detail.StatusCode
+	}
+	return detail.ClientStatusCode
+}
+
 func opsUnifiedErrorResultFromDetail(detail *OpsErrorLogDetail) string {
 	if detail == nil {
 		return OpsUnifiedErrorResultUnknown
 	}
-	clientStatus := detail.ClientStatusCode
-	if clientStatus == 0 {
-		clientStatus = detail.StatusCode
-	}
 	if detail.ClientErrorSubcategory != nil && *detail.ClientErrorSubcategory == OpsClientErrorSubcategoryDisconnect {
 		return OpsUnifiedErrorResultClientAborted
 	}
-	if clientStatus >= 400 {
+	status := opsUnifiedEffectiveStatus(detail)
+	if status >= 400 {
 		return OpsUnifiedErrorResultFinalFailed
 	}
-	if clientStatus > 0 && clientStatus < 400 {
+	if status > 0 {
 		return OpsUnifiedErrorResultRecovered
 	}
 	return OpsUnifiedErrorResultUnknown
