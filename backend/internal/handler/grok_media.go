@@ -606,13 +606,14 @@ func recordGrokMediaUsage(
 	// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
 	stampOpenAIUsageAudit(c, result)
 	usageSessionID := service.ExtractClientSessionID(c)
+	usageResult := result.CloneForUsageRecord(account)
 	requestPayloadHash := service.HashUsageRequestPayload(payloadForHash)
 	upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
 	requestedPublicModel := compositeRequestedPublicModel(apiKey, requestModel)
 	clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
 	recordTask := func(ctx context.Context) {
 		input := service.OpenAIRecordUsageInput{
-			Result:                 result,
+			Result:                 usageResult,
 			APIKey:                 apiKey,
 			User:                   apiKey.User,
 			Account:                account,
@@ -651,5 +652,5 @@ func recordGrokMediaUsage(
 		h.submitMandatoryUsageRecordTask(c.Request.Context(), recordTask)
 		return
 	}
-	h.submitOpenAIUsageRecordTask(c.Request.Context(), result, recordTask)
+	h.submitOpenAIUsageRecordTask(c.Request.Context(), usageResult, recordTask)
 }

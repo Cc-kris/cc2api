@@ -264,16 +264,17 @@ func (h *GatewayHandler) recordSystemOneUsage(c *gin.Context, apiKey *service.AP
 	upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
 
 	// An interior pointer into SystemOneForwardResult would also retain its
-	// response body while usage waits in the queue. Copy only billing metadata.
-	forwardResult := result.ForwardResult
+	// response body and full upstream headers while usage waits in the queue.
+	// Snapshot only the minimal billing metadata.
+	usageResult := result.ForwardResult.CloneForUsageRecord(account)
 	upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
-	channelUsageFields := mapping.ToUsageFields(model, forwardResult.UpstreamModel)
+	channelUsageFields := mapping.ToUsageFields(model, usageResult.UpstreamModel)
 	requestedPublicModel := compositeRequestedPublicModel(apiKey, model)
 	clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
 
 	h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 		if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
-			Result:                 &forwardResult,
+			Result:                 usageResult,
 			APIKey:                 apiKey,
 			User:                   apiKey.User,
 			Account:                account,

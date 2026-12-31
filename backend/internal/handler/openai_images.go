@@ -473,6 +473,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
 		stampOpenAIUsageAudit(c, result)
 		usageSessionID := service.ExtractClientSessionID(c)
+		usageResult := result.CloneForUsageRecord(account)
 		requestModel := parsed.Model
 		upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
 		channelUsageFields := channelMapping.ToUsageFields(requestModel, upstreamModel)
@@ -480,7 +481,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
 		h.submitMandatoryUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-				Result:                 result,
+				Result:                 usageResult,
 				APIKey:                 apiKey,
 				User:                   apiKey.User,
 				Account:                account,

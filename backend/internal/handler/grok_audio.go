@@ -533,6 +533,7 @@ func (h *OpenAIGatewayHandler) recordGrokVoiceUsage(
 		ChannelMappedModel: model,
 	}
 	upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+	usageResult := result.CloneForUsageRecord(account)
 	var userID int64
 	if apiKey.User != nil {
 		userID = apiKey.User.ID
@@ -540,7 +541,7 @@ func (h *OpenAIGatewayHandler) recordGrokVoiceUsage(
 
 	h.submitMandatoryUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 		if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-			Result:                 result,
+			Result:                 usageResult,
 			APIKey:                 apiKey,
 			User:                   apiKey.User,
 			Account:                account,

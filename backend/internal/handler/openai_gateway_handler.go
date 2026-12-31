@@ -639,13 +639,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		usageSessionID := service.ExtractClientSessionID(c)
 		cyberBlocked := service.GetOpsCyberPolicy(c) != nil
 		nativeCompactionV2 := service.IsOpenAINativeCompactionV2(c)
+		usageResult := result.CloneForUsageRecord(account)
 		upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
-		channelUsageFields := usageChannelMapping.ToUsageFields(reqModel, result.UpstreamModel)
+		channelUsageFields := usageChannelMapping.ToUsageFields(reqModel, usageResult.UpstreamModel)
 		requestedPublicModel := compositeRequestedPublicModel(apiKey, reqModel)
 		clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
-		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(ctx context.Context) {
+		h.submitOpenAIUsageRecordTask(c.Request.Context(), usageResult, func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-				Result:                 result,
+				Result:                 usageResult,
 				APIKey:                 apiKey,
 				User:                   apiKey.User,
 				Account:                account,
@@ -1534,13 +1535,14 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		stampOpenAIUsageAudit(c, result)
 		usageSessionID := service.ExtractClientSessionID(c)
 		cyberBlocked := service.GetOpsCyberPolicy(c) != nil
+		usageResult := result.CloneForUsageRecord(account)
 		upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
-		channelUsageFields := channelMappingMsg.ToUsageFields(reqModel, result.UpstreamModel)
+		channelUsageFields := channelMappingMsg.ToUsageFields(reqModel, usageResult.UpstreamModel)
 		requestedPublicModel := compositeRequestedPublicModel(apiKey, reqModel)
 		clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
 		recordUsage := func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-				Result:                 result,
+				Result:                 usageResult,
 				APIKey:                 apiKey,
 				User:                   apiKey.User,
 				Account:                account,
@@ -1572,7 +1574,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			h.submitMandatoryUsageRecordTask(c.Request.Context(), recordUsage)
 			return
 		}
-		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, recordUsage)
+		h.submitOpenAIUsageRecordTask(c.Request.Context(), usageResult, recordUsage)
 		reqLog.Debug("openai_messages.request_completed",
 			zap.Int64("account_id", account.ID),
 			zap.Int("switch_count", switchCount),
@@ -3477,12 +3479,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 					turnPayloadHashSource = cyberBlockBody
 				}
 				turnPayloadHash := service.HashUsageRequestPayload(turnPayloadHashSource)
+				usageResult := result.CloneForUsageRecord(usageAccount)
 				clonedCostMultiplier := service.CloneDecimalSnapshot(usageCostMultiplier)
 				requestedPublicModel := compositeRequestedPublicModel(apiKey, turnRequestedModel)
 				clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
-				h.submitOpenAIUsageRecordTask(ctx, result, func(taskCtx context.Context) {
+				h.submitOpenAIUsageRecordTask(ctx, usageResult, func(taskCtx context.Context) {
 					if err := h.gatewayService.RecordUsage(taskCtx, &service.OpenAIRecordUsageInput{
-						Result:                 result,
+						Result:                 usageResult,
 						APIKey:                 apiKey,
 						User:                   apiKey.User,
 						Account:                usageAccount,
@@ -3502,7 +3505,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 					}); err != nil {
 						reqLog.Error("openai.websocket_record_usage_failed",
 							zap.Int64("account_id", usageAccount.ID),
-							zap.String("request_id", result.RequestID),
+							zap.String("request_id", usageResult.RequestID),
 							zap.Error(err),
 						)
 					}
@@ -3868,13 +3871,14 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 		usageClientIP := middleware2.SecurityClientIP(c)
 		usageRequestPayloadHash := service.HashUsageRequestPayload(body)
 		cyberBlocked := service.GetOpsCyberPolicy(c) != nil
+		usageResult := result.CloneForUsageRecord(account)
 		upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
-		channelUsageFields := usageChannelMapping.ToUsageFields(requestedModel, result.UpstreamModel)
+		channelUsageFields := usageChannelMapping.ToUsageFields(requestedModel, usageResult.UpstreamModel)
 		requestedPublicModel := compositeRequestedPublicModel(apiKey, requestedModel)
 		clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
-		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(taskCtx context.Context) {
+		h.submitOpenAIUsageRecordTask(c.Request.Context(), usageResult, func(taskCtx context.Context) {
 			if err := h.gatewayService.RecordUsage(taskCtx, &service.OpenAIRecordUsageInput{
-				Result:                 result,
+				Result:                 usageResult,
 				APIKey:                 apiKey,
 				User:                   apiKey.User,
 				Account:                account,

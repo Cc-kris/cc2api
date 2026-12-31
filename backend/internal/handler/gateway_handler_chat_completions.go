@@ -375,13 +375,14 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
 		stampForwardUsageAudit(c, result)
 		usageSessionID := service.ExtractClientSessionID(c)
+		usageResult := result.CloneForUsageRecord(account)
 		upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
-		channelUsageFields := channelMapping.ToUsageFields(reqModel, result.UpstreamModel)
+		channelUsageFields := channelMapping.ToUsageFields(reqModel, usageResult.UpstreamModel)
 		requestedPublicModel := compositeRequestedPublicModel(apiKey, reqModel)
 		clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
 		h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
-				Result:                 result,
+				Result:                 usageResult,
 				QuotaPlatform:          quotaPlatform,
 				APIKey:                 apiKey,
 				User:                   apiKey.User,

@@ -180,13 +180,14 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
 		upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
 		usageSessionID := service.ExtractClientSessionID(c)
+		usageResult := result.CloneForUsageRecord(account)
 		upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
-		channelUsageFields := channelMapping.ToUsageFields(reqModel, result.UpstreamModel)
+		channelUsageFields := channelMapping.ToUsageFields(reqModel, usageResult.UpstreamModel)
 		requestedPublicModel := compositeRequestedPublicModel(apiKey, reqModel)
 		clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
 		h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
-				Result:                 result,
+				Result:                 usageResult,
 				QuotaPlatform:          quotaPlatform,
 				APIKey:                 apiKey,
 				User:                   apiKey.User,

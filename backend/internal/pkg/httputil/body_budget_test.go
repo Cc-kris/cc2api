@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -379,4 +380,118 @@ func TestReadRequestBodyWithIdleTimeoutRespectsMemoryBudget(t *testing.T) {
 	if used := requestBodyBudgetUsed(budget); used != 0 {
 		t.Fatalf("failed idle-timeout read retained %d bytes", used)
 	}
+}
+
+type countingMultiChunkBody struct {
+	reads  atomic.Int32
+	chunks [][]byte
+}
+
+func (b *countingMultiChunkBody) Read(p []byte) (int, error) {
+	idx := int(b.reads.Add(1)) - 1
+	if idx >= len(b.chunks) {
+		return 0, io.EOF
+	}
+	return copy(p, b.chunks[idx]), nil
+}
+
+func (b *countingMultiChunkBody) Close() error { return nil }
+
+func TestReadRequestBodyWithTimerIdleTimeoutSecondChunkOverloadBeforeAlloc(t *testing.T) {
+	// Budget fits the first 512-byte chunk, but not the second 1024-byte chunk
+	// (512 + 1024 > 1024). The producer must fail reserveRequestBodyMemory BEFORE
+	// allocating or calling Read a second time.
+	budget := NewBodyMemoryBudget(1024)
+	ctx, release := WithRequestBodyMemoryBudget(context.Background(), budget)
+	defer release()
+
+	body := &countingMultiChunkBody{
+		chunks: [][]byte{
+			bytes.Repeat([]byte{'a'}, requestBodyReadInitCap),
+			bytes.Repeat([]byte{'b'}, requestBodyReadInitCap*2),
+		},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/stt", nil).WithContext(ctx)
+	req.Body = body
+	req.ContentLength = -1
+
+	// Passing w=nil forces the timer-based fallback path (no SetReadDeadline).
+	got, err := ReadRequestBodyWithIdleTimeout(req, time.Second)
+	if got != nil || !errors.Is(err, ErrRequestBodyMemoryBudget) {
+		t.Fatalf("expected ErrRequestBodyMemoryBudget on second chunk, got len=%d err=%v", len(got), err)
+	}
+	if reads := body.reads.Load(); reads != 1 {
+		t.Fatalf("second chunk allocated/read before budget check: read calls=%d, want 1", reads)
+	}
+	if used := requestBodyBudgetUsed(budget); used != 0 {
+		t.Fatalf("second-chunk overload leaked %d bytes", used)
+	}
+}
+
+type blockedCloseControlledBody struct {
+	readEntered chan struct{}
+	closeCalled chan struct{}
+	unblockRead chan struct{}
+	closeOnce   sync.Once
+}
+
+func (b *blockedCloseControlledBody) Read([]byte) (int, error) {
+	close(b.readEntered)
+	<-b.unblockRead
+	return 0, io.ErrClosedPipe
+}
+
+func (b *blockedCloseControlledBody) Close() error {
+	b.closeOnce.Do(func() { close(b.closeCalled) })
+	return nil
+}
+
+func TestReadRequestBodyWithTimerIdleTimeoutRetainsBudgetUntilBlockedReadExits(t *testing.T) {
+	budget := NewBodyMemoryBudget(4096)
+	ctx, release := WithRequestBodyMemoryBudget(context.Background(), budget)
+	defer release()
+
+	body := &blockedCloseControlledBody{
+		readEntered: make(chan struct{}),
+		closeCalled: make(chan struct{}),
+		unblockRead: make(chan struct{}),
+	}
+	defer func() {
+		select {
+		case <-body.unblockRead:
+		default:
+			close(body.unblockRead)
+		}
+	}()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/stt", nil).WithContext(ctx)
+	req.Body = body
+	req.ContentLength = -1
+
+	got, err := ReadRequestBodyWithIdleTimeout(req, 30*time.Millisecond)
+	if got != nil || !errors.Is(err, ErrRequestBodyReadIdleTimeout) {
+		t.Fatalf("expected idle timeout, got len=%d err=%v", len(got), err)
+	}
+	select {
+	case <-body.closeCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("abortRead did not call body.Close()")
+	}
+
+	// While the background reader goroutine is still blocked in body.Read holding
+	// its allocated buffer, the budget must remain charged (no premature refund).
+	if used := requestBodyBudgetUsed(budget); used != requestBodyReadInitCap {
+		t.Fatalf("budget refunded prematurely while blocked Read still holds buffer: used=%d want=%d", used, requestBodyReadInitCap)
+	}
+
+	// Unblock Read so the producer exits and releases its owned reservation.
+	close(body.unblockRead)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if requestBodyBudgetUsed(budget) == 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("producer goroutine leaked budget after blocked Read exited: used=%d", requestBodyBudgetUsed(budget))
 }

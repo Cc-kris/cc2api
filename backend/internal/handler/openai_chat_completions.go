@@ -417,13 +417,14 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		stampOpenAIUsageAudit(c, result)
 		usageSessionID := service.ExtractClientSessionID(c)
 		cyberBlocked := service.GetOpsCyberPolicy(c) != nil
+		usageResult := result.CloneForUsageRecord(account)
 		upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
-		channelUsageFields := channelMapping.ToUsageFields(reqModel, result.UpstreamModel)
+		channelUsageFields := channelMapping.ToUsageFields(reqModel, usageResult.UpstreamModel)
 		requestedPublicModel := compositeRequestedPublicModel(apiKey, reqModel)
 		clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
-		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(ctx context.Context) {
+		h.submitOpenAIUsageRecordTask(c.Request.Context(), usageResult, func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-				Result:                 result,
+				Result:                 usageResult,
 				APIKey:                 apiKey,
 				User:                   apiKey.User,
 				Account:                account,

@@ -262,8 +262,9 @@ func readRequestBodyWithBudgetAndIdleTimeout(req *http.Request, w http.ResponseW
 }
 
 type idleBodyReadChunk struct {
-	data []byte
-	err  error
+	data    []byte
+	charged int64
+	err     error
 }
 
 func isRequestBodyReadTimeoutError(err error) bool {
@@ -392,36 +393,80 @@ func readRequestBodyChunksWithTimerIdleTimeout(ctx context.Context, body io.Read
 	if contentLength >= 0 && contentLength < int64(initialChunk) {
 		initialChunk = int(contentLength) + 1
 	}
-	if err := reserveRequestBodyMemory(ctx, int64(initialChunk)); err != nil {
+	// Reserve the first chunk before launching the reader goroutine so an
+	// already-exhausted budget fails fast without spawning background work.
+	// Ownership of firstCharged belongs exclusively to the producer goroutine
+	// until atomically handed off across the unbuffered channel.
+	firstCharged := int64(initialChunk)
+	if err := reserveRequestBodyMemory(ctx, firstCharged); err != nil {
 		return requestBodyBuffer{}, 0, err
 	}
-	reserved += int64(initialChunk)
 
-	ch := make(chan idleBodyReadChunk, 1)
+	ch := make(chan idleBodyReadChunk)
 	done := make(chan struct{})
 
 	go func() {
-		defer close(ch)
+		activeCharged := firstCharged
+		defer func() {
+			if activeCharged > 0 {
+				releaseRequestBodyMemory(ctx, activeCharged)
+			}
+			close(ch)
+		}()
 		emptyReads := 0
+		capacity := initialChunk
 		nextSize := initialChunk
+		var readTotal int64
+		var buf []byte
 		for {
-			buf := make([]byte, nextSize)
+			if buf == nil {
+				if activeCharged == 0 {
+					if err := reserveRequestBodyMemory(ctx, int64(nextSize)); err != nil {
+						select {
+						case ch <- idleBodyReadChunk{err: err}:
+						case <-done:
+						}
+						return
+					}
+					activeCharged = int64(nextSize)
+				}
+				buf = make([]byte, nextSize)
+			}
 			n, err := body.Read(buf)
 			if n > 0 {
 				emptyReads = 0
+				readTotal += int64(n)
 			} else if err == nil {
 				emptyReads++
 				if emptyReads >= maxConsecutiveEmptyReads {
 					err = io.ErrNoProgress
+				} else {
+					// Reuse buf and activeCharged on zero-byte non-error reads.
+					select {
+					case <-done:
+						return
+					default:
+						continue
+					}
 				}
 			}
-			if n > 0 || err != nil {
-				var payload []byte
-				if n > 0 {
-					payload = buf[:n]
-				}
+			if n > 0 {
+				chunk := idleBodyReadChunk{data: buf[:n], charged: activeCharged, err: err}
 				select {
-				case ch <- idleBodyReadChunk{data: payload, err: err}:
+				case ch <- chunk:
+					// Ownership of activeCharged transferred atomically to consumer.
+					activeCharged = 0
+					buf = nil
+				case <-done:
+					return
+				}
+			} else if err != nil {
+				// Terminal zero-byte read (e.g. EOF probe or error): refund probe buffer immediately.
+				releaseRequestBodyMemory(ctx, activeCharged)
+				activeCharged = 0
+				buf = nil
+				select {
+				case ch <- idleBodyReadChunk{err: err}:
 				case <-done:
 					return
 				}
@@ -429,7 +474,13 @@ func readRequestBodyChunksWithTimerIdleTimeout(ctx context.Context, body io.Read
 			if err != nil {
 				return
 			}
-			nextSize = chunkReadSize
+			capacity = min(capacity*2, chunkReadSize)
+			nextSize = capacity
+			if contentLength >= 0 {
+				if remaining := contentLength - readTotal; remaining >= 0 && remaining < int64(nextSize) {
+					nextSize = int(remaining) + 1
+				}
+			}
 			select {
 			case <-done:
 				return
@@ -455,7 +506,25 @@ func readRequestBodyChunksWithTimerIdleTimeout(ctx context.Context, body io.Read
 	}
 
 	var chunks [][]byte
-	firstChunk := true
+	assemble := func() (requestBodyBuffer, int64, error) {
+		if len(chunks) == 0 {
+			return requestBodyBuffer{}, total, nil
+		}
+		if len(chunks) == 1 {
+			return requestBodyBuffer{data: chunks[0], charged: int64(cap(chunks[0]))}, total, nil
+		}
+		if err := reserveRequestBodyMemory(ctx, total); err != nil {
+			return requestBodyBuffer{}, total, err
+		}
+		reserved += total
+		out := make([]byte, total)
+		offset := 0
+		for _, part := range chunks {
+			offset += copy(out[offset:], part)
+		}
+		return requestBodyBuffer{data: out, charged: total}, total, nil
+	}
+
 	var ctxDone <-chan struct{}
 	if ctx != nil {
 		ctxDone = ctx.Done()
@@ -479,32 +548,12 @@ func readRequestBodyChunksWithTimerIdleTimeout(ctx context.Context, body io.Read
 			return requestBodyBuffer{}, total, ctx.Err()
 		case chunk, ok := <-ch:
 			if !ok {
-				if len(chunks) == 0 {
-					return requestBodyBuffer{}, total, nil
-				}
-				if len(chunks) == 1 {
-					return requestBodyBuffer{data: chunks[0], charged: int64(cap(chunks[0]))}, total, nil
-				}
-				if err := reserveRequestBodyMemory(ctx, total); err != nil {
-					return requestBodyBuffer{}, total, err
-				}
-				reserved += total
-				out := make([]byte, total)
-				offset := 0
-				for _, part := range chunks {
-					offset += copy(out[offset:], part)
-				}
-				return requestBodyBuffer{data: out, charged: total}, total, nil
+				return assemble()
+			}
+			if chunk.charged > 0 {
+				reserved += chunk.charged
 			}
 			if len(chunk.data) > 0 {
-				if !firstChunk {
-					if err := reserveRequestBodyMemory(ctx, int64(cap(chunk.data))); err != nil {
-						abortRead()
-						return requestBodyBuffer{}, total, err
-					}
-					reserved += int64(cap(chunk.data))
-				}
-				firstChunk = false
 				chunks = append(chunks, chunk.data)
 				total += int64(len(chunk.data))
 				idleDeadline = time.Now().Add(idleTimeout)
@@ -518,22 +567,7 @@ func readRequestBodyChunksWithTimerIdleTimeout(ctx context.Context, body io.Read
 			}
 			if chunk.err != nil {
 				if errors.Is(chunk.err, io.EOF) {
-					if len(chunks) == 0 {
-						return requestBodyBuffer{}, total, nil
-					}
-					if len(chunks) == 1 {
-						return requestBodyBuffer{data: chunks[0], charged: int64(cap(chunks[0]))}, total, nil
-					}
-					if err := reserveRequestBodyMemory(ctx, total); err != nil {
-						return requestBodyBuffer{}, total, err
-					}
-					reserved += total
-					out := make([]byte, total)
-					offset := 0
-					for _, part := range chunks {
-						offset += copy(out[offset:], part)
-					}
-					return requestBodyBuffer{data: out, charged: total}, total, nil
+					return assemble()
 				}
 				if isRequestBodyReadTimeoutError(chunk.err) {
 					return requestBodyBuffer{}, total, ErrRequestBodyReadIdleTimeout

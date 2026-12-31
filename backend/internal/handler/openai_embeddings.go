@@ -249,12 +249,13 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 		clientIP := middleware2.SecurityClientIP(c)
 		inboundEndpoint := GetInboundEndpoint(c)
 		upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
-		channelUsageFields := channelMapping.ToUsageFields(reqModel, result.UpstreamModel)
+		usageResult := result.CloneForUsageRecord(account)
+		channelUsageFields := channelMapping.ToUsageFields(reqModel, usageResult.UpstreamModel)
 		requestedPublicModel := compositeRequestedPublicModel(apiKey, reqModel)
 
-		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(ctx context.Context) {
+		h.submitOpenAIUsageRecordTask(c.Request.Context(), usageResult, func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-				Result:               result,
+				Result:               usageResult,
 				APIKey:               apiKey,
 				User:                 apiKey.User,
 				Account:              account,
