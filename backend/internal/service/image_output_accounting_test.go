@@ -514,3 +514,162 @@ func TestOpenAIImageOutputCounter_ProtocolConsistency_JSON_SSE_WS(t *testing.T) 
 		}
 	})
 }
+
+func TestOpenAIImageOutputCounter_NonStringFieldsRejected(t *testing.T) {
+	t.Run("data array ignores non-string url and b64_json fields", func(t *testing.T) {
+		payload := []byte(`{
+			"id": "resp_non_string_data",
+			"data": [
+				{"url": 123, "size": "1024x1024"},
+				{"url": true, "size": "1024x1024"},
+				{"url": false},
+				{"url": {}},
+				{"url": []},
+				{"url": null},
+				{"b64_json": 456, "size": "512x512"},
+				{"b64_json": true},
+				{"b64_json": false},
+				{"b64_json": {}},
+				{"b64_json": []},
+				{"b64_json": null}
+			]
+		}`)
+
+		if got := countOpenAIResponseImageOutputsFromJSONBytes(payload); got != 0 {
+			t.Errorf("JSON count: expected 0, got %d", got)
+		}
+		if got := collectOpenAIResponseImageOutputSizesFromJSONBytes(payload); len(got) != 0 {
+			t.Errorf("JSON sizes: expected empty, got %v", got)
+		}
+
+		sseBody := "data: " + string(payload) + "\n\ndata: [DONE]\n\n"
+		if got := countOpenAIImageOutputsFromSSEBody(sseBody); got != 0 {
+			t.Errorf("SSE count: expected 0, got %d", got)
+		}
+		if got := collectOpenAIImageOutputSizesFromSSEBody(sseBody); len(got) != 0 {
+			t.Errorf("SSE sizes: expected empty, got %v", got)
+		}
+	})
+
+	t.Run("output and completed events ignore non-string result, b64_json, url, and type", func(t *testing.T) {
+		cases := []struct {
+			name string
+			data string
+		}{
+			{
+				name: "image_generation.completed result empty array",
+				data: `{"type":"image_generation.completed","id":"ig_1","result":[]}`,
+			},
+			{
+				name: "image_generation.completed result empty object",
+				data: `{"type":"image_generation.completed","id":"ig_2","result":{}}`,
+			},
+			{
+				name: "image_generation.completed result boolean true",
+				data: `{"type":"image_generation.completed","id":"ig_3","result":true}`,
+			},
+			{
+				name: "image_generation.completed b64_json number",
+				data: `{"type":"image_generation.completed","id":"ig_4","b64_json":123}`,
+			},
+			{
+				name: "image_generation.completed url boolean false",
+				data: `{"type":"image_generation.completed","id":"ig_5","url":false}`,
+			},
+			{
+				name: "image_edit.completed nested item non-string payloads",
+				data: `{"type":"image_edit.completed","item":{"type":"image_edit.completed","id":"ie_1","result":{},"b64_json":[],"url":123}}`,
+			},
+			{
+				name: "response.output_item.done non-string result",
+				data: `{"type":"response.output_item.done","item":{"type":"image_generation_call","id":"ig_6","result":{},"b64_json":false,"url":[]}}`,
+			},
+			{
+				name: "response.output_item.done non-string type rejected even with string result",
+				data: `{"type":"response.output_item.done","item":{"type":123,"id":"ig_7","result":"ZmFrZQ=="}}`,
+			},
+			{
+				name: "response.completed output non-string payloads",
+				data: `{"type":"response.completed","response":{"output":[{"type":"image_generation_call","id":"ig_8","result":123},{"type":"image_generation.completed","id":"ig_9","b64_json":{},"url":true},{"type":{},"id":"ig_10","url":"https://example.com/a.png"}]}}`,
+			},
+		}
+
+		for _, tt := range cases {
+			t.Run(tt.name, func(t *testing.T) {
+				counter := newOpenAIImageOutputCounter()
+				counter.AddSSEData([]byte(tt.data))
+				if got := counter.Count(); got != 0 {
+					t.Errorf("SSE/WS count: expected 0, got %d", got)
+				}
+				if got := counter.Sizes(); len(got) != 0 {
+					t.Errorf("SSE/WS sizes: expected empty, got %v", got)
+				}
+			})
+		}
+
+		jsonPayload := []byte(`{
+			"id": "resp_non_string_output",
+			"output": [
+				{"type": "image_generation_call", "id": "ig_1", "result": {}, "size": "1024x1024"},
+				{"type": "image_generation.completed", "id": "ig_2", "result": [], "b64_json": true, "url": 123},
+				{"type": 999, "id": "ig_3", "result": "real-b64"}
+			]
+		}`)
+		if got := countOpenAIResponseImageOutputsFromJSONBytes(jsonPayload); got != 0 {
+			t.Errorf("JSON output count: expected 0, got %d", got)
+		}
+		if got := collectOpenAIResponseImageOutputSizesFromJSONBytes(jsonPayload); len(got) != 0 {
+			t.Errorf("JSON output sizes: expected empty, got %v", got)
+		}
+	})
+
+	t.Run("non-string size never pollutes Sizes on real images", func(t *testing.T) {
+		dataPayload := []byte(`{
+			"data": [
+				{"url": "https://example.com/1.png", "size": {}},
+				{"b64_json": "ZmFrZS0y", "size": []},
+				{"url": "https://example.com/3.png", "size": 1024},
+				{"b64_json": "ZmFrZS00", "size": true},
+				{"url": "https://example.com/5.png", "size": "1024x1024"}
+			]
+		}`)
+		if got := countOpenAIResponseImageOutputsFromJSONBytes(dataPayload); got != 5 {
+			t.Errorf("data count: expected 5, got %d", got)
+		}
+		wantDataSizes := []string{"1024x1024"}
+		if got := collectOpenAIResponseImageOutputSizesFromJSONBytes(dataPayload); !slices.Equal(got, wantDataSizes) {
+			t.Errorf("data sizes: expected %v, got %v", wantDataSizes, got)
+		}
+
+		outputPayload := []byte(`{
+			"output": [
+				{"id": "ig_1", "type": "image_generation_call", "result": "img-1", "size": {}},
+				{"id": "ig_2", "type": "image_generation_call", "result": "img-2", "size": 2048},
+				{"id": "ig_3", "type": "image_generation_call", "result": "img-3", "size": false},
+				{"id": "ig_4", "type": "image_generation_call", "result": "img-4", "size": "1536x1024"}
+			]
+		}`)
+		if got := countOpenAIResponseImageOutputsFromJSONBytes(outputPayload); got != 4 {
+			t.Errorf("output count: expected 4, got %d", got)
+		}
+		wantOutputSizes := []string{"1536x1024"}
+		if got := collectOpenAIResponseImageOutputSizesFromJSONBytes(outputPayload); !slices.Equal(got, wantOutputSizes) {
+			t.Errorf("output sizes: expected %v, got %v", wantOutputSizes, got)
+		}
+	})
+
+	t.Run("non-string id and call_id fall back to content hash deduplication", func(t *testing.T) {
+		counter := newOpenAIImageOutputCounter()
+		counter.AddSSEData([]byte(`{"type":"response.output_item.done","item":{"id":false,"call_id":123,"type":"image_generation_call","result":"payload-a","size":"1024x1024"}}`))
+		counter.AddSSEData([]byte(`{"type":"response.output_item.done","item":{"id":false,"call_id":123,"type":"image_generation_call","result":"payload-b","size":"1536x1024"}}`))
+		counter.AddSSEData([]byte(`{"type":"response.completed","response":{"output":[{"id":{},"call_id":[],"type":"image_generation_call","result":"payload-a"}]}}`))
+
+		if got := counter.Count(); got != 2 {
+			t.Errorf("expected 2 distinct images via content hash fallback, got %d", got)
+		}
+		wantSizes := []string{"1024x1024", "1536x1024"}
+		if got := counter.Sizes(); !slices.Equal(got, wantSizes) {
+			t.Errorf("expected sizes %v, got %v", wantSizes, got)
+		}
+	})
+}

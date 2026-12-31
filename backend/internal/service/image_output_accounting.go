@@ -68,7 +68,7 @@ func (c *openAIImageOutputCounter) AddSSEData(data []byte) {
 	}
 	root := gjson.ParseBytes(data)
 	c.addDataArray(root.Get("data"))
-	eventType := strings.TrimSpace(root.Get("type").String())
+	eventType := trimmedGJSONString(root.Get("type"))
 	switch eventType {
 	case "response.output_item.done":
 		c.addImageOutputItem(root.Get("item"))
@@ -105,13 +105,13 @@ func (c *openAIImageOutputCounter) addDataArray(data gjson.Result) {
 		if !item.IsObject() {
 			continue
 		}
-		hasImageOutput := strings.TrimSpace(item.Get("url").String()) != "" ||
-			strings.TrimSpace(item.Get("b64_json").String()) != ""
+		hasImageOutput := trimmedGJSONString(item.Get("url")) != "" ||
+			trimmedGJSONString(item.Get("b64_json")) != ""
 		if !hasImageOutput {
 			continue
 		}
 		imageCount++
-		if size := strings.TrimSpace(item.Get("size").String()); size != "" {
+		if size := trimmedGJSONString(item.Get("size")); size != "" {
 			sizes = append(sizes, size)
 		}
 	}
@@ -137,26 +137,30 @@ func (c *openAIImageOutputCounter) addImageOutputItem(item gjson.Result) {
 	if !item.Exists() || !item.IsObject() {
 		return
 	}
-	itemType := strings.TrimSpace(item.Get("type").String())
+	typeField := item.Get("type")
+	if typeField.Exists() && typeField.Type != gjson.Null && typeField.Type != gjson.String {
+		return
+	}
+	itemType := trimmedGJSONString(typeField)
 	if itemType != "" && itemType != "image_generation_call" && itemType != "image_generation.completed" && itemType != "image_edit.completed" {
 		return
 	}
 	if strings.Contains(strings.ToLower(item.Raw), "partial_image") {
 		return
 	}
-	result := strings.TrimSpace(item.Get("result").String())
+	result := trimmedGJSONString(item.Get("result"))
 	if result == "" {
-		result = strings.TrimSpace(item.Get("b64_json").String())
+		result = trimmedGJSONString(item.Get("b64_json"))
 	}
 	if result == "" {
-		result = strings.TrimSpace(item.Get("url").String())
+		result = trimmedGJSONString(item.Get("url"))
 	}
 	if result == "" {
 		return
 	}
-	key := strings.TrimSpace(item.Get("id").String())
+	key := trimmedGJSONString(item.Get("id"))
 	if key == "" {
-		key = strings.TrimSpace(item.Get("call_id").String())
+		key = trimmedGJSONString(item.Get("call_id"))
 	}
 	if key == "" {
 		key = hashOpenAIImageOutputResult(result)
@@ -164,7 +168,7 @@ func (c *openAIImageOutputCounter) addImageOutputItem(item gjson.Result) {
 	if key == "" {
 		return
 	}
-	size := strings.TrimSpace(item.Get("size").String())
+	size := trimmedGJSONString(item.Get("size"))
 	if _, exists := c.seen[key]; exists {
 		if size != "" && strings.TrimSpace(c.seenSizes[key]) == "" {
 			c.seenSizes[key] = size
@@ -177,6 +181,13 @@ func (c *openAIImageOutputCounter) addImageOutputItem(item gjson.Result) {
 		c.seenSizes[key] = size
 	}
 	c.count++
+}
+
+func trimmedGJSONString(r gjson.Result) string {
+	if r.Type != gjson.String {
+		return ""
+	}
+	return strings.TrimSpace(r.Str)
 }
 
 func hashOpenAIImageOutputResult(result string) string {
