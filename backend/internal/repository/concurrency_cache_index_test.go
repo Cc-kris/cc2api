@@ -416,25 +416,37 @@ type recordRedisZRangeHook struct {
 
 func (h *recordRedisZRangeHook) DialHook(next redis.DialHook) redis.DialHook { return next }
 
+func (h *recordRedisZRangeHook) recordCmd(cmd redis.Cmder) {
+	rawArgs := cmd.Args()
+	args := make([]string, len(rawArgs))
+	for i, a := range rawArgs {
+		args[i] = strings.ToLower(fmt.Sprint(a))
+	}
+	h.mu.Lock()
+	h.cmds = append(h.cmds, args)
+	h.mu.Unlock()
+}
+
 func (h *recordRedisZRangeHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		name := strings.ToLower(cmd.Name())
-		if strings.HasPrefix(name, "zrange") {
-			rawArgs := cmd.Args()
-			args := make([]string, len(rawArgs))
-			for i, a := range rawArgs {
-				args[i] = strings.ToLower(fmt.Sprint(a))
-			}
-			h.mu.Lock()
-			h.cmds = append(h.cmds, args)
-			h.mu.Unlock()
-		}
+		h.recordCmd(cmd)
 		return next(ctx, cmd)
 	}
 }
 
 func (h *recordRedisZRangeHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
-	return next
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		for _, cmd := range cmds {
+			h.recordCmd(cmd)
+		}
+		return next(ctx, cmds)
+	}
+}
+
+func (h *recordRedisZRangeHook) reset() {
+	h.mu.Lock()
+	h.cmds = nil
+	h.mu.Unlock()
 }
 
 func (h *recordRedisZRangeHook) snapshot() [][]string {
@@ -449,26 +461,58 @@ func (h *recordRedisZRangeHook) snapshot() [][]string {
 	return out
 }
 
-func requireZRangeArgsScoreCmd(t *testing.T, cmds [][]string, expectedKey string, expectedCount int64) {
+func requireZRangeArgsScoreCmd(t *testing.T, cmds [][]string, expectedKey string, minStop, maxStop, expectedCount int64) {
 	t.Helper()
-	require.NotEmpty(t, cmds, "expected at least one zrange command")
 	wantKey := strings.ToLower(expectedKey)
 	wantCount := strconv.FormatInt(expectedCount, 10)
+	zrangeCmds := make([][]string, 0)
 	matched := false
 	for _, args := range cmds {
+		if len(args) == 0 || !strings.HasPrefix(args[0], "zrange") {
+			continue
+		}
+		zrangeCmds = append(zrangeCmds, args)
 		require.Equal(t, "zrange", args[0], "expected modern ZRANGE command via ZRangeArgs")
 		if len(args) >= 8 &&
-			args[0] == "zrange" &&
 			args[1] == wantKey &&
 			args[2] == "-inf" &&
 			args[4] == "byscore" &&
 			args[5] == "limit" &&
 			args[6] == "0" &&
 			args[7] == wantCount {
+			require.NotContains(t, args[3], "inf", "Stop upper bound must be finite timestamp, got %q", args[3])
+			stop, err := strconv.ParseInt(args[3], 10, 64)
+			require.NoError(t, err, "Stop upper bound %q must be a valid base-10 integer timestamp", args[3])
+			require.GreaterOrEqual(t, stop, minStop, "Stop upper bound %d must be >= %d", stop, minStop)
+			require.LessOrEqual(t, stop, maxStop, "Stop upper bound %d must be <= %d", stop, maxStop)
 			matched = true
 		}
 	}
-	require.True(t, matched, "expected ZRANGE %s -inf <stop> BYSCORE LIMIT 0 %s, got %v", expectedKey, wantCount, cmds)
+	require.NotEmpty(t, zrangeCmds, "expected at least one zrange command")
+	require.True(t, matched, "expected ZRANGE %s -inf [%d..%d] BYSCORE LIMIT 0 %s, got %v", expectedKey, minStop, maxStop, wantCount, zrangeCmds)
+}
+
+func requireRedisCmdArg(t *testing.T, cmds [][]string, expectedArg string) {
+	t.Helper()
+	want := strings.ToLower(expectedArg)
+	for _, args := range cmds {
+		for _, a := range args {
+			if a == want {
+				return
+			}
+		}
+	}
+	require.Failf(t, "expected Redis command argument not observed", "expected arg %q in recorded commands", expectedArg)
+}
+
+func requireNoRedisCmdArg(t *testing.T, cmds [][]string, forbiddenArg string) {
+	t.Helper()
+	forbidden := strings.ToLower(forbiddenArg)
+	for _, args := range cmds {
+		for _, a := range args {
+			require.NotEqual(t, forbidden, a, "unexpected Redis command touched forbidden arg %q: %v", forbiddenArg, args)
+		}
+	}
 }
 
 func TestConcurrencyCache_ReconcileExpiredIndexCandidates_UsesZRangeArgsAndSkipsFutureMembers(t *testing.T) {
@@ -487,9 +531,18 @@ func TestConcurrencyCache_ReconcileExpiredIndexCandidates_UsesZRangeArgsAndSkips
 		redis.Z{Score: futureScore, Member: "5102"},
 	).Err())
 
+	beforeNow, err := cache.redisUnixSeconds(ctx)
+	require.NoError(t, err)
+	hook.reset()
 	require.NoError(t, cache.reconcileExpiredIndexCandidates(ctx, accountSlotIndex))
+	cmds := hook.snapshot()
+	afterNow, err := cache.redisUnixSeconds(ctx)
+	require.NoError(t, err)
 
-	requireZRangeArgsScoreCmd(t, hook.snapshot(), accountActiveIndexKey, activeIndexCleanupBatchSize)
+	requireZRangeArgsScoreCmd(t, cmds, accountActiveIndexKey, beforeNow, afterNow, activeIndexCleanupBatchSize)
+	requireRedisCmdArg(t, cmds, accountSlotKey(5101))
+	requireNoRedisCmdArg(t, cmds, accountSlotKey(5102))
+	requireNoRedisCmdArg(t, cmds, "5102")
 
 	_, err = rdb.ZScore(ctx, accountActiveIndexKey, "5101").Result()
 	require.ErrorIs(t, err, redis.Nil, "expired empty member must be removed")

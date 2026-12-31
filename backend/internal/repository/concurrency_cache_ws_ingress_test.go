@@ -649,8 +649,18 @@ func TestConcurrencyCache_WSIngressReconcile_ZRangeArgsBatchAndExpiry(t *testing
 	require.NoError(t, rdb.ZAdd(ctx, wsIngressActiveIndexKey, expiredMembers...).Err())
 
 	// Pass 1 processes at most activeIndexCleanupBatchSize expired candidates.
+	beforePass1, err := cache.redisUnixSeconds(ctx)
+	require.NoError(t, err)
+	hook.reset()
 	require.NoError(t, cache.reconcileExpiredWSIngressIndex(ctx))
-	requireZRangeArgsScoreCmd(t, hook.snapshot(), wsIngressActiveIndexKey, activeIndexCleanupBatchSize)
+	pass1Cmds := hook.snapshot()
+	afterPass1, err := cache.redisUnixSeconds(ctx)
+	require.NoError(t, err)
+
+	requireZRangeArgsScoreCmd(t, pass1Cmds, wsIngressActiveIndexKey, beforePass1, afterPass1, activeIndexCleanupBatchSize)
+	requireRedisCmdArg(t, pass1Cmds, wsIngressAPIKeySlotKey(liveStaleKeyID))
+	requireNoRedisCmdArg(t, pass1Cmds, wsIngressAPIKeySlotKey(liveFutureKeyID))
+	requireNoRedisCmdArg(t, pass1Cmds, liveFutureMember)
 
 	// Invalid member removed; liveStaleKeyID restored to future score and still refreshable.
 	_, err = rdb.ZScore(ctx, wsIngressActiveIndexKey, "not-a-ws-key").Result()
@@ -667,8 +677,22 @@ func TestConcurrencyCache_WSIngressReconcile_ZRangeArgsBatchAndExpiry(t *testing
 	require.NoError(t, err)
 	require.EqualValues(t, 5, remaining)
 
-	// Pass 2 clears the remaining 3 expired members while keeping both live leases intact.
+	// Pass 2 clears the remaining 3 expired members while keeping both live leases intact
+	// and never issuing reconcile commands against future-score members.
+	beforePass2, err := cache.redisUnixSeconds(ctx)
+	require.NoError(t, err)
+	hook.reset()
 	require.NoError(t, cache.reconcileExpiredWSIngressIndex(ctx))
+	pass2Cmds := hook.snapshot()
+	afterPass2, err := cache.redisUnixSeconds(ctx)
+	require.NoError(t, err)
+
+	requireZRangeArgsScoreCmd(t, pass2Cmds, wsIngressActiveIndexKey, beforePass2, afterPass2, activeIndexCleanupBatchSize)
+	requireNoRedisCmdArg(t, pass2Cmds, wsIngressAPIKeySlotKey(liveFutureKeyID))
+	requireNoRedisCmdArg(t, pass2Cmds, liveFutureMember)
+	requireNoRedisCmdArg(t, pass2Cmds, wsIngressAPIKeySlotKey(liveStaleKeyID))
+	requireNoRedisCmdArg(t, pass2Cmds, liveStaleMember)
+
 	remaining, err = rdb.ZCard(ctx, wsIngressActiveIndexKey).Result()
 	require.NoError(t, err)
 	require.EqualValues(t, 2, remaining)

@@ -233,10 +233,20 @@ func TestUserMsgQueueCache_ReconcileExpiredLockCandidates_UsesZRangeArgsAndSkips
 		redis.Z{Score: futureScore, Member: "999"},
 	).Err())
 
+	beforePass1Ms, err := cache.GetCurrentTimeMs(ctx)
+	require.NoError(t, err)
+	hook.reset()
 	cleaned, err := cache.ReconcileExpiredLockCandidates(ctx, 2)
 	require.NoError(t, err)
 	require.Equal(t, 0, cleaned)
-	requireZRangeArgsScoreCmd(t, hook.snapshot(), umqLockIndexKey, 2)
+	pass1Cmds := hook.snapshot()
+	afterPass1Ms, err := cache.GetCurrentTimeMs(ctx)
+	require.NoError(t, err)
+
+	requireZRangeArgsScoreCmd(t, pass1Cmds, umqLockIndexKey, beforePass1Ms, afterPass1Ms, 2)
+	requireRedisCmdArg(t, pass1Cmds, umqLockKey(901))
+	requireNoRedisCmdArg(t, pass1Cmds, umqLockKey(999))
+	requireNoRedisCmdArg(t, pass1Cmds, "999")
 
 	remaining, err := rdb.ZCard(ctx, umqLockIndexKey).Result()
 	require.NoError(t, err)
@@ -246,10 +256,22 @@ func TestUserMsgQueueCache_ReconcileExpiredLockCandidates_UsesZRangeArgsAndSkips
 	require.NoError(t, err)
 	require.Equal(t, futureScore, gotFutureScore, "future-score lock member must remain untouched")
 
-	// Second pass clears the last expired candidate and keeps only the future member.
+	// Second pass clears the last expired candidate and keeps only the future member
+	// without issuing any reconcile command for the future-score lock.
+	beforePass2Ms, err := cache.GetCurrentTimeMs(ctx)
+	require.NoError(t, err)
+	hook.reset()
 	cleaned, err = cache.ReconcileExpiredLockCandidates(ctx, 2)
 	require.NoError(t, err)
 	require.Equal(t, 0, cleaned)
+	pass2Cmds := hook.snapshot()
+	afterPass2Ms, err := cache.GetCurrentTimeMs(ctx)
+	require.NoError(t, err)
+
+	requireZRangeArgsScoreCmd(t, pass2Cmds, umqLockIndexKey, beforePass2Ms, afterPass2Ms, 2)
+	requireRedisCmdArg(t, pass2Cmds, umqLockKey(903))
+	requireNoRedisCmdArg(t, pass2Cmds, umqLockKey(999))
+	requireNoRedisCmdArg(t, pass2Cmds, "999")
 
 	remaining, err = rdb.ZCard(ctx, umqLockIndexKey).Result()
 	require.NoError(t, err)
