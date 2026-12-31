@@ -468,18 +468,44 @@ func (m countingOpenAIRequestPatchMarshaler) MarshalJSON() ([]byte, error) {
 	return json.Marshal(map[string]string{"blob": m.payload})
 }
 
+type boundedOpenAIRequestPatchMarshaler struct {
+	payload  string
+	maxBytes int64
+	calls    *atomic.Int32
+}
+
+func (m boundedOpenAIRequestPatchMarshaler) MaxJSONBytes() int64 {
+	return m.maxBytes
+}
+
+func (m boundedOpenAIRequestPatchMarshaler) MarshalJSON() ([]byte, error) {
+	if m.calls != nil {
+		m.calls.Add(1)
+	}
+	return json.Marshal(map[string]string{"blob": m.payload})
+}
+
 func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *testing.T) {
 	body := []byte(`{"model":"old","input":[]}`)
 	bigPayload := strings.Repeat("x", 64<<10)
-	type largeStructPatch struct {
-		Blob string `json:"blob"`
+	type namedString string
+	type embeddedPatchBase struct {
+		Embedded string `json:"embedded"`
 	}
-	// Build a deeply nested map exceeding maxDepth (32) with a 64 KiB leaf.
+	type largeStructPatch struct {
+		embeddedPatchBase
+		Blob   string `json:"blob,string"`
+		Hidden string `json:"-"`
+	}
+	// Build a deeply nested map exceeding 32 levels with a 64 KiB leaf.
 	deepNested := any(bigPayload)
 	for range 40 {
 		deepNested = map[string]any{"next": deepNested}
 	}
-	// Budget is far larger than len(body) (26 B) yet smaller than the expanded output (>64 KiB).
+	// RawMessage of ~12 KiB of "<>&" expands 6x (~72 KiB) after HTML escaping.
+	htmlHeavyRaw := json.RawMessage(`"` + strings.Repeat("<tag>&", 2048) + `"`)
+	// Budget is far larger than len(body) (26 B) and len(htmlHeavyRaw) (~12 KiB)
+	// yet smaller than the expanded output (>64 KiB).
 	const budgetLimit = 32 << 10
 	for _, tt := range []struct {
 		name    string
@@ -506,9 +532,19 @@ func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *tes
 			},
 		},
 		{
-			name: "expanding struct",
+			name: "expanding struct with embedded field and ,string tag",
 			patches: []openAIRequestPatch{
-				{path: "metadata", value: largeStructPatch{Blob: bigPayload}},
+				{path: "metadata", value: largeStructPatch{
+					embeddedPatchBase: embeddedPatchBase{Embedded: bigPayload[:16<<10]},
+					Blob:              bigPayload[:32<<10],
+					Hidden:            bigPayload,
+				}},
+			},
+		},
+		{
+			name: "expanding named string",
+			patches: []openAIRequestPatch{
+				{path: "instructions", value: namedString(bigPayload)},
 			},
 		},
 		{
@@ -524,15 +560,15 @@ func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *tes
 			},
 		},
 		{
-			name: "expanding custom json.Marshaler",
+			name: "expanding deep nested 40 levels",
 			patches: []openAIRequestPatch{
-				{path: "metadata", value: countingOpenAIRequestPatchMarshaler{payload: bigPayload}},
+				{path: "metadata", value: deepNested},
 			},
 		},
 		{
-			name: "expanding deep nested beyond maxDepth",
+			name: "expanding RawMessage via HTML escaping",
 			patches: []openAIRequestPatch{
-				{path: "metadata", value: deepNested},
+				{path: "metadata", value: htmlHeavyRaw},
 			},
 		},
 	} {
@@ -551,7 +587,43 @@ func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *tes
 		})
 	}
 
-	t.Run("custom marshaler encodes once and settles to exact cap(out)", func(t *testing.T) {
+	t.Run("RawMessage HTML escape estimate strictly bounds actual output", func(t *testing.T) {
+		raw := json.RawMessage(`"` + strings.Repeat("<tag>&\u2028\u2029", 1024) + `"`)
+		view := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: raw}})
+		estimate, err := view.estimatePatchReservation()
+		require.NoError(t, err)
+
+		const limit = 1 << 20
+		budget := httputil.NewBodyMemoryBudget(limit)
+		ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+		t.Cleanup(release)
+		got, err := view.ApplyPatches(ctx)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, estimate, int64(len(got)), "HTML-escaped RawMessage upper bound must never underestimate")
+	})
+
+	t.Run("opaque custom marshaler rejected before invocation under active budget", func(t *testing.T) {
+		const limit = 1 << 20
+		budget := httputil.NewBodyMemoryBudget(limit)
+		ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+		t.Cleanup(release)
+
+		var calls atomic.Int32
+		val := countingOpenAIRequestPatchMarshaler{payload: "small", calls: &calls}
+		got, err := requestViewWithPatches(body, []openAIRequestPatch{
+			{path: "model", value: "mapped"},
+			{path: "metadata", value: val},
+		}).ApplyPatches(ctx)
+		require.ErrorIs(t, err, httputil.ErrRequestBodyMemoryBudget)
+		require.Nil(t, got)
+		require.Zero(t, calls.Load(), "opaque unbounded Marshaler must be rejected before MarshalJSON is invoked")
+
+		probe, releaseProbe := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+		t.Cleanup(releaseProbe)
+		require.NoError(t, httputil.ReserveRequestBodyMemory(probe, limit), "rejected opaque marshaler must leave budget at zero")
+	})
+
+	t.Run("bounded custom marshaler encodes once and settles to exact cap(out)", func(t *testing.T) {
 		const limit = 1 << 20
 		budget := httputil.NewBodyMemoryBudget(limit)
 		ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
@@ -560,14 +632,14 @@ func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *tes
 		t.Cleanup(releaseScope)
 
 		var calls atomic.Int32
-		val := countingOpenAIRequestPatchMarshaler{payload: "hello<tag>", calls: &calls}
+		val := boundedOpenAIRequestPatchMarshaler{payload: "hello<tag>", maxBytes: 128, calls: &calls}
 		patches := []openAIRequestPatch{
 			{path: "model", value: "mapped"},
 			{path: "metadata", value: val},
 		}
 		got, err := requestViewWithPatches(body, patches).ApplyPatches(scope)
 		require.NoError(t, err)
-		require.Equal(t, int32(1), calls.Load(), "pre-encoded custom marshaler must be invoked only once")
+		require.Equal(t, int32(1), calls.Load(), "bounded marshaler must be invoked only once")
 		require.JSONEq(t, `{"model":"mapped","input":[],"metadata":{"blob":"hello<tag>"}}`, string(got))
 
 		probe, releaseProbe := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
@@ -580,6 +652,19 @@ func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *tes
 		probe2, releaseProbe2 := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
 		t.Cleanup(releaseProbe2)
 		require.NoError(t, httputil.ReserveRequestBodyMemory(probe2, limit))
+	})
+
+	t.Run("bounded custom marshaler exceeding budget rejected before invocation", func(t *testing.T) {
+		budget := httputil.NewBodyMemoryBudget(budgetLimit)
+		ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+		t.Cleanup(release)
+
+		var calls atomic.Int32
+		val := boundedOpenAIRequestPatchMarshaler{payload: bigPayload, maxBytes: 128 << 10, calls: &calls}
+		got, err := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: val}}).ApplyPatches(ctx)
+		require.ErrorIs(t, err, httputil.ErrRequestBodyMemoryBudget)
+		require.Nil(t, got)
+		require.Zero(t, calls.Load(), "bounded marshaler whose MaxJSONBytes exceeds budget must be rejected before MarshalJSON is invoked")
 	})
 
 	t.Run("base64 length upper bound rejects overflow safely", func(t *testing.T) {

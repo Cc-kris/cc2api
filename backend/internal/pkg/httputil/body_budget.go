@@ -44,6 +44,16 @@ func WithRequestBodyMemoryBudget(ctx context.Context, budget *BodyMemoryBudget) 
 	return context.WithValue(ctx, bodyMemoryReservationKey{}, r), r.release
 }
 
+// HasRequestBodyMemoryBudget reports whether ctx carries an active
+// BodyMemoryBudget reservation.
+func HasRequestBodyMemoryBudget(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	r, _ := ctx.Value(bodyMemoryReservationKey{}).(*bodyMemoryReservation)
+	return r != nil && r.budget != nil && r.budget.limit > 0
+}
+
 // WithRequestBodyMemoryScope opens a nested reservation on the request's budget
 // for representations that die before the handler returns, such as one upstream
 // attempt's rewritten body. Release returns only the scope's bytes and is

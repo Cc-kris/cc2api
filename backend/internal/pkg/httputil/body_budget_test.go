@@ -776,3 +776,28 @@ func TestDetachRequestBodyMemoryRejectsWhenBudgetExhausted(t *testing.T) {
 		releaseNoop()
 	}
 }
+
+func TestHasRequestBodyMemoryBudget(t *testing.T) {
+	if HasRequestBodyMemoryBudget(context.Background()) {
+		t.Fatal("background context must not report an active budget")
+	}
+	if HasRequestBodyMemoryBudget(nil) { //nolint:staticcheck // intentional nil guard check
+		t.Fatal("nil context must not report an active budget")
+	}
+	zeroCtx, releaseZero := WithRequestBodyMemoryBudget(context.Background(), NewBodyMemoryBudget(0))
+	defer releaseZero()
+	if HasRequestBodyMemoryBudget(zeroCtx) {
+		t.Fatal("disabled zero-limit budget must not report active")
+	}
+	budget := NewBodyMemoryBudget(100)
+	ctx, release := WithRequestBodyMemoryBudget(context.Background(), budget)
+	defer release()
+	if !HasRequestBodyMemoryBudget(ctx) {
+		t.Fatal("budgeted context must report active")
+	}
+	scope, releaseScope := WithRequestBodyMemoryScope(ctx)
+	defer releaseScope()
+	if !HasRequestBodyMemoryBudget(scope) {
+		t.Fatal("scoped budgeted context must report active")
+	}
+}

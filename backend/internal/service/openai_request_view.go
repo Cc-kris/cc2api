@@ -3,12 +3,15 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"strings"
+	"time"
 	"unicode/utf8"
 	"unsafe"
 
@@ -410,35 +413,22 @@ func (v openAIRequestView) ApplyPatches(ctx context.Context) ([]byte, error) {
 	if v.patchesDisabled || len(v.patches) == 0 {
 		return nil, errors.New("openai request patches disabled")
 	}
-	// Reserve the input size upfront before inspecting or encoding any patch
-	// values so an already-exhausted or closed budget rejects immediately.
-	reserved := int64(len(v.body))
+	hasBudget := httputil.HasRequestBodyMemoryBudget(ctx)
+	// Compute a provable zero-allocation upper bound on the rewritten output
+	// BEFORE materializing out (or invoking any custom json.Marshaler). When an
+	// active budget is present, opaque unbounded marshalers are rejected upfront.
+	reserved, err := v.estimatePatchReservationForContext(hasBudget)
+	if err != nil {
+		return nil, err
+	}
 	if err := httputil.ReserveRequestBodyMemory(ctx, reserved); err != nil {
 		return nil, err
 	}
-	extraEstimate, rawValues, releasePreencoded, err := v.preparePatchesWithBudget(ctx)
+	out, err := v.materializePatches()
 	if err != nil {
 		httputil.ReleaseRequestBodyMemory(ctx, reserved)
 		return nil, err
 	}
-	defer releasePreencoded()
-
-	if extraEstimate > 0 {
-		if err := httputil.ReserveRequestBodyMemory(ctx, extraEstimate); err != nil {
-			httputil.ReleaseRequestBodyMemory(ctx, reserved)
-			return nil, err
-		}
-		reserved += extraEstimate
-	}
-
-	out, err := v.materializePatches(rawValues)
-	if err != nil {
-		httputil.ReleaseRequestBodyMemory(ctx, reserved)
-		return nil, err
-	}
-	// Release temporary pre-encoded patch buffers once out is materialized.
-	releasePreencoded()
-
 	actualCharged := int64(cap(out))
 	if diff := actualCharged - reserved; diff > 0 {
 		if err := httputil.ReserveRequestBodyMemory(ctx, diff); err != nil {
@@ -455,81 +445,69 @@ type openAIPatchBoundKind uint8
 
 const (
 	openAIPatchBoundExact openAIPatchBoundKind = iota
-	openAIPatchBoundNeedsEncode
+	openAIPatchBoundOpaque
+	openAIPatchBoundUnsupported
 	openAIPatchBoundOverflow
 )
 
-// preparePatchesWithBudget computes a provable upper bound on the additional
-// bytes all queued set patches can add beyond len(v.body). Common Go types are
-// bounded with zero allocations; arbitrary structs, pointers, named types,
-// custom json.Marshaler values, or deeply nested graphs are pre-encoded through
-// a budget-gated writer into compact JSON so expansion cannot bypass the budget
-// before out is materialized and custom marshalers are never invoked twice.
-func (v openAIRequestView) preparePatchesWithBudget(ctx context.Context) (int64, [][]byte, func(), error) {
-	extraTotal := int64(0)
-	var rawValues [][]byte
-	var preScope context.Context
-	releasePre := func() {}
-	ensurePreScope := func() context.Context {
-		if preScope == nil {
-			preScope, releasePre = httputil.WithRequestBodyMemoryScope(ctx)
-		}
-		return preScope
-	}
-	fail := func(err error) (int64, [][]byte, func(), error) {
-		releasePre()
-		return 0, nil, func() {}, err
-	}
+// openAIBoundedJSONMarshaler can be implemented by custom json.Marshaler or
+// encoding.TextMarshaler patch values that declare a provable upper bound on
+// their encoded byte length (JSON output including HTML escaping for
+// json.Marshaler, or raw text bytes before JSON escaping for TextMarshaler).
+type openAIBoundedJSONMarshaler interface {
+	MaxJSONBytes() int64
+}
 
-	for i, patch := range v.patches {
+var (
+	jsonMarshalerType    = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
+	textMarshalerType    = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
+	jsonRawMessageType   = reflect.TypeOf(json.RawMessage(nil))
+	jsonNumberType       = reflect.TypeOf(json.Number(""))
+	timeTimeType         = reflect.TypeOf(time.Time{})
+	boundedMarshalerType = reflect.TypeOf((*openAIBoundedJSONMarshaler)(nil)).Elem()
+)
+
+// estimatePatchReservation returns the provable output upper bound assuming an
+// active memory budget (rejecting opaque unbounded marshalers).
+func (v openAIRequestView) estimatePatchReservation() (int64, error) {
+	return v.estimatePatchReservationForContext(true)
+}
+
+func (v openAIRequestView) estimatePatchReservationForContext(enforceOpaqueBound bool) (int64, error) {
+	total := int64(len(v.body))
+	var estimator reflectPatchBoundEstimator
+	for _, patch := range v.patches {
 		if patch.delete {
 			continue
 		}
 		pathBound, ok := openAIPatchPathUpperBound(patch.path)
 		if !ok {
-			return fail(httputil.ErrRequestBodyMemoryBudget)
+			return 0, httputil.ErrRequestBodyMemoryBudget
 		}
-		valBound, kind := estimateOpenAIPatchValueUpperBound(patch.value, 0)
+		valBound, kind := estimator.estimateAny(patch.value)
 		switch kind {
 		case openAIPatchBoundOverflow:
-			return fail(httputil.ErrRequestBodyMemoryBudget)
-		case openAIPatchBoundNeedsEncode:
-			encoded, encErr := encodeOpenAIPatchValueWithBudget(ensurePreScope(), patch.value)
-			if encErr != nil {
-				return fail(encErr)
+			return 0, httputil.ErrRequestBodyMemoryBudget
+		case openAIPatchBoundOpaque:
+			if enforceOpaqueBound {
+				return 0, httputil.ErrRequestBodyMemoryBudget
 			}
-			if rawValues == nil {
-				rawValues = make([][]byte, len(v.patches))
-			}
-			rawValues[i] = encoded
-			valBound = int64(len(encoded))
+			// No active budget: allow sjson/encoding/json to invoke the custom
+			// marshaler and propagate any value error unchanged.
+			valBound = 0
+		case openAIPatchBoundUnsupported:
+			// Unsupported types (chan, func, complex, cycles) fail immediately
+			// inside encoding/json without allocating large outputs.
+			valBound = 0
 		}
 		patchBound, ok := addInt64Checked(pathBound, valBound)
 		if !ok {
-			return fail(httputil.ErrRequestBodyMemoryBudget)
+			return 0, httputil.ErrRequestBodyMemoryBudget
 		}
-		extraTotal, ok = addInt64Checked(extraTotal, patchBound)
+		total, ok = addInt64Checked(total, patchBound)
 		if !ok {
-			return fail(httputil.ErrRequestBodyMemoryBudget)
+			return 0, httputil.ErrRequestBodyMemoryBudget
 		}
-	}
-	if _, ok := addInt64Checked(int64(len(v.body)), extraTotal); !ok {
-		return fail(httputil.ErrRequestBodyMemoryBudget)
-	}
-	return extraTotal, rawValues, releasePre, nil
-}
-
-// estimatePatchReservation returns the total provable output upper bound for
-// exact-bound patches (used by tests to verify pre-materialization boundaries).
-func (v openAIRequestView) estimatePatchReservation() (int64, error) {
-	extra, _, releasePre, err := v.preparePatchesWithBudget(context.Background())
-	defer releasePre()
-	if err != nil {
-		return 0, err
-	}
-	total, ok := addInt64Checked(int64(len(v.body)), extra)
-	if !ok {
-		return 0, httputil.ErrRequestBodyMemoryBudget
 	}
 	return total, nil
 }
@@ -559,8 +537,72 @@ func openAIPatchPathUpperBound(path string) (int64, bool) {
 	}
 }
 
-func estimateOpenAIPatchValueUpperBound(value any, depth int) (int64, openAIPatchBoundKind) {
-	const maxDepth = 32
+// estimateRawMessageUpperBound computes a provable zero-allocation upper bound
+// on encoding/json.compact(dst, v, escape=true): whitespace is stripped, empty
+// RawMessage becomes "null" (4 bytes), '<'/'>'/'&' expand by +5 bytes each
+// (\u00XX), and UTF-8 U+2028/U+2029 expand by +3 bytes each (\u2028/\u2029).
+func estimateRawMessageUpperBound(v []byte) (int64, openAIPatchBoundKind) {
+	if len(v) == 0 {
+		return 4, openAIPatchBoundExact // "null"
+	}
+	total := int64(len(v))
+	for i := 0; i < len(v); i++ {
+		var add int64
+		switch v[i] {
+		case '<', '>', '&':
+			add = 5 // 1 byte -> \u00XX (6 bytes)
+		case 0xe2:
+			if i+2 < len(v) && v[i+1] == 0x80 && (v[i+2] == 0xa8 || v[i+2] == 0xa9) {
+				add = 3 // 3 bytes -> \u2028 / \u2029 (6 bytes)
+				i += 2
+			}
+		}
+		if add > 0 {
+			var ok bool
+			total, ok = addInt64Checked(total, add)
+			if !ok {
+				return 0, openAIPatchBoundOverflow
+			}
+		}
+	}
+	return total, openAIPatchBoundExact
+}
+
+// estimateBase64JSONStringLen computes the exact JSON-encoded byte length of a
+// []byte value (4 bytes for nil "null", or 2 + ceil(n/3)*4 for Base64) without
+// risking int64 overflow before the bounds check.
+func estimateBase64JSONStringLen(n int64) (int64, openAIPatchBoundKind) {
+	if n < 0 {
+		return 0, openAIPatchBoundOverflow
+	}
+	if n == 0 {
+		return 4, openAIPatchBoundExact // "null" (4) or "" (2)
+	}
+	groups := n / 3
+	if n%3 != 0 {
+		groups++
+	}
+	if groups > (math.MaxInt64-2)/4 {
+		return 0, openAIPatchBoundOverflow
+	}
+	return groups*4 + 2, openAIPatchBoundExact
+}
+
+const reflectPatchCycleDetectAfter = 1000
+
+type reflectPatchCycleKey struct {
+	ptr    uintptr
+	typ    reflect.Type
+	length int
+}
+
+type reflectPatchBoundEstimator struct {
+	ptrLevel uint
+	ptrSeen  map[reflectPatchCycleKey]struct{}
+}
+
+func (e *reflectPatchBoundEstimator) estimateAny(value any) (int64, openAIPatchBoundKind) {
+	// Zero-allocation fast path for the common Go types used in request patches.
 	switch v := value.(type) {
 	case nil:
 		return 4, openAIPatchBoundExact
@@ -578,10 +620,9 @@ func estimateOpenAIPatchValueUpperBound(value any, depth int) (int64, openAIPatc
 		}
 		return int64(len(v)), openAIPatchBoundExact
 	case json.RawMessage:
-		if len(v) < 4 {
-			return 4, openAIPatchBoundExact
-		}
-		return int64(len(v)), openAIPatchBoundExact
+		return estimateRawMessageUpperBound(v)
+	case time.Time:
+		return 39, openAIPatchBoundExact // quoted RFC3339Nano
 	case []byte:
 		return estimateBase64JSONStringLen(int64(len(v)))
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
@@ -645,15 +686,18 @@ func estimateOpenAIPatchValueUpperBound(value any, depth int) (int64, openAIPatc
 		}
 		return total, openAIPatchBoundExact
 	case []any:
-		if depth >= maxDepth {
-			return 0, openAIPatchBoundNeedsEncode
-		}
 		if len(v) == 0 {
 			return 4, openAIPatchBoundExact // "null" or "[]"
 		}
+		key := reflectPatchCycleKey{ptr: reflect.ValueOf(v).Pointer(), typ: reflect.TypeOf(v), length: len(v)}
+		pop, cycle := e.enterContainer(key)
+		if cycle {
+			return 0, openAIPatchBoundUnsupported
+		}
+		defer pop()
 		total := int64(2) // "[]"
 		for i, elem := range v {
-			elemBound, kind := estimateOpenAIPatchValueUpperBound(elem, depth+1)
+			elemBound, kind := e.estimateAny(elem)
 			if kind != openAIPatchBoundExact {
 				return 0, kind
 			}
@@ -672,12 +716,15 @@ func estimateOpenAIPatchValueUpperBound(value any, depth int) (int64, openAIPatc
 		}
 		return total, openAIPatchBoundExact
 	case map[string]any:
-		if depth >= maxDepth {
-			return 0, openAIPatchBoundNeedsEncode
-		}
 		if len(v) == 0 {
 			return 4, openAIPatchBoundExact // "null" or "{}"
 		}
+		key := reflectPatchCycleKey{ptr: reflect.ValueOf(v).Pointer(), typ: reflect.TypeOf(v)}
+		pop, cycle := e.enterContainer(key)
+		if cycle {
+			return 0, openAIPatchBoundUnsupported
+		}
+		defer pop()
 		total := int64(2) // "{}"
 		first := true
 		for k, elem := range v {
@@ -685,11 +732,10 @@ func estimateOpenAIPatchValueUpperBound(value any, depth int) (int64, openAIPatc
 			if !ok {
 				return 0, openAIPatchBoundOverflow
 			}
-			elemBound, kind := estimateOpenAIPatchValueUpperBound(elem, depth+1)
+			elemBound, kind := e.estimateAny(elem)
 			if kind != openAIPatchBoundExact {
 				return 0, kind
 			}
-			// ":" plus optional ","
 			overhead := int64(1)
 			if !first {
 				overhead = 2
@@ -710,108 +756,455 @@ func estimateOpenAIPatchValueUpperBound(value any, depth int) (int64, openAIPatc
 		}
 		return total, openAIPatchBoundExact
 	default:
-		// Arbitrary structs, pointers, named types, or custom json.Marshaler
-		// values cannot be bounded without encoding; pre-encode under budget.
-		return 0, openAIPatchBoundNeedsEncode
+		return e.estimateReflect(reflect.ValueOf(value))
 	}
 }
 
-// estimateBase64JSONStringLen computes the exact JSON-encoded byte length of a
-// []byte value (4 bytes for nil "null", or 2 + ceil(n/3)*4 for Base64) without
-// risking int64 overflow before the bounds check.
-func estimateBase64JSONStringLen(n int64) (int64, openAIPatchBoundKind) {
-	if n < 0 {
-		return 0, openAIPatchBoundOverflow
+func (e *reflectPatchBoundEstimator) enterContainer(key reflectPatchCycleKey) (func(), bool) {
+	e.ptrLevel++
+	if e.ptrLevel > reflectPatchCycleDetectAfter {
+		if e.ptrSeen == nil {
+			e.ptrSeen = make(map[reflectPatchCycleKey]struct{})
+		}
+		if _, seen := e.ptrSeen[key]; seen {
+			e.ptrLevel--
+			return nil, true
+		}
+		e.ptrSeen[key] = struct{}{}
+		return func() {
+			delete(e.ptrSeen, key)
+			e.ptrLevel--
+		}, false
 	}
-	if n == 0 {
-		return 4, openAIPatchBoundExact // "null" (4) or "" (2)
-	}
-	groups := n / 3
-	if n%3 != 0 {
-		groups++
-	}
-	if groups > (math.MaxInt64-2)/4 {
-		return 0, openAIPatchBoundOverflow
-	}
-	return groups*4 + 2, openAIPatchBoundExact
+	return func() {
+		e.ptrLevel--
+	}, false
 }
 
-// budgetedJSONBuffer backs json.NewEncoder while charging every backing-slice
-// capacity allocation against ctx before calling make([]byte, ...).
-type budgetedJSONBuffer struct {
-	ctx      context.Context
-	buf      []byte
-	reserved int64
+func (e *reflectPatchBoundEstimator) estimateReflect(rv reflect.Value) (int64, openAIPatchBoundKind) {
+	if !rv.IsValid() {
+		return 4, openAIPatchBoundExact
+	}
+	// A nil pointer never invokes MarshalJSON/MarshalText and encodes as "null".
+	if rv.Kind() == reflect.Pointer && rv.IsNil() {
+		return 4, openAIPatchBoundExact
+	}
+	if rv.Kind() == reflect.Interface {
+		if rv.IsNil() {
+			return 4, openAIPatchBoundExact
+		}
+		return e.estimateReflect(rv.Elem())
+	}
+
+	t := rv.Type()
+	// Special-case known bounded standard library types first.
+	if t == jsonRawMessageType {
+		return estimateRawMessageUpperBound(rv.Bytes())
+	}
+	if t == timeTimeType {
+		return 39, openAIPatchBoundExact
+	}
+	if t == jsonNumberType {
+		s := rv.String()
+		if len(s) == 0 {
+			return 1, openAIPatchBoundExact
+		}
+		return int64(len(s)), openAIPatchBoundExact
+	}
+	if rv.Kind() == reflect.Pointer {
+		elemType := t.Elem()
+		if elemType == jsonRawMessageType {
+			return estimateRawMessageUpperBound(rv.Elem().Bytes())
+		}
+		if elemType == timeTimeType {
+			return 39, openAIPatchBoundExact
+		}
+	}
+
+	// Check json.Marshaler / encoding.TextMarshaler on both T and *T (encoding/json
+	// uses pointer receivers whenever a value is addressable).
+	implementsJSON := t.Implements(jsonMarshalerType) || (rv.Kind() != reflect.Pointer && reflect.PointerTo(t).Implements(jsonMarshalerType))
+	implementsText := t.Implements(textMarshalerType) || (rv.Kind() != reflect.Pointer && reflect.PointerTo(t).Implements(textMarshalerType))
+	if implementsJSON || implementsText {
+		if bound, kind, handled := estimateBoundedMarshaler(rv, implementsJSON); handled {
+			return bound, kind
+		}
+		return 0, openAIPatchBoundOpaque
+	}
+
+	switch rv.Kind() {
+	case reflect.Bool:
+		return 5, openAIPatchBoundExact
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return 20, openAIPatchBoundExact
+	case reflect.Float32, reflect.Float64:
+		return 24, openAIPatchBoundExact
+	case reflect.String:
+		n, ok := jsonStringEncodedLen(rv.String())
+		if !ok {
+			return 0, openAIPatchBoundOverflow
+		}
+		return n, openAIPatchBoundExact
+	case reflect.Pointer:
+		key := reflectPatchCycleKey{ptr: rv.Pointer(), typ: t}
+		pop, cycle := e.enterContainer(key)
+		if cycle {
+			return 0, openAIPatchBoundUnsupported
+		}
+		defer pop()
+		return e.estimateReflect(rv.Elem())
+	case reflect.Slice:
+		if rv.IsNil() {
+			return 4, openAIPatchBoundExact
+		}
+		elemType := t.Elem()
+		if elemType.Kind() == reflect.Uint8 &&
+			!elemType.Implements(jsonMarshalerType) && !elemType.Implements(textMarshalerType) &&
+			!reflect.PointerTo(elemType).Implements(jsonMarshalerType) && !reflect.PointerTo(elemType).Implements(textMarshalerType) {
+			return estimateBase64JSONStringLen(int64(rv.Len()))
+		}
+		if rv.Len() == 0 {
+			return 2, openAIPatchBoundExact // "[]"
+		}
+		key := reflectPatchCycleKey{ptr: rv.Pointer(), typ: t, length: rv.Len()}
+		pop, cycle := e.enterContainer(key)
+		if cycle {
+			return 0, openAIPatchBoundUnsupported
+		}
+		defer pop()
+		return e.estimateSequence(rv)
+	case reflect.Array:
+		return e.estimateSequence(rv)
+	case reflect.Map:
+		if rv.IsNil() {
+			return 4, openAIPatchBoundExact
+		}
+		if rv.Len() == 0 {
+			return 2, openAIPatchBoundExact // "{}"
+		}
+		key := reflectPatchCycleKey{ptr: rv.Pointer(), typ: t}
+		pop, cycle := e.enterContainer(key)
+		if cycle {
+			return 0, openAIPatchBoundUnsupported
+		}
+		defer pop()
+		return e.estimateMap(rv)
+	case reflect.Struct:
+		total := int64(2) // "{}"
+		fieldCount := 0
+		fieldsBound, kind := e.estimateStructFields(rv, &fieldCount)
+		if kind != openAIPatchBoundExact {
+			return 0, kind
+		}
+		total, ok := addInt64Checked(total, fieldsBound)
+		if !ok {
+			return 0, openAIPatchBoundOverflow
+		}
+		return total, openAIPatchBoundExact
+	default:
+		// chan, func, complex64, complex128, unsafe.Pointer
+		return 0, openAIPatchBoundUnsupported
+	}
 }
 
-func (b *budgetedJSONBuffer) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
+func estimateBoundedMarshaler(rv reflect.Value, implementsJSON bool) (int64, openAIPatchBoundKind, bool) {
+	var bounded openAIBoundedJSONMarshaler
+	if rv.CanInterface() {
+		if m, ok := rv.Interface().(openAIBoundedJSONMarshaler); ok {
+			bounded = m
+		}
 	}
-	needed, ok := addInt64Checked(int64(len(b.buf)), int64(len(p)))
-	if !ok || needed > int64(math.MaxInt) {
-		return 0, httputil.ErrRequestBodyMemoryBudget
+	if bounded == nil && rv.CanAddr() && rv.Addr().CanInterface() {
+		if m, ok := rv.Addr().Interface().(openAIBoundedJSONMarshaler); ok {
+			bounded = m
+		}
 	}
-	if needed > int64(cap(b.buf)) {
-		newCap := int64(128)
-		if curCap := int64(cap(b.buf)); curCap > 0 {
-			if curCap > math.MaxInt64/2 {
-				newCap = needed
-			} else if curCap*2 > newCap {
-				newCap = curCap * 2
+	if bounded == nil {
+		return 0, openAIPatchBoundOpaque, false
+	}
+	declared := bounded.MaxJSONBytes()
+	if declared < 0 {
+		return 0, openAIPatchBoundOpaque, true
+	}
+	if implementsJSON {
+		if declared < 4 {
+			declared = 4
+		}
+		return declared, openAIPatchBoundExact, true
+	}
+	// TextMarshaler output is JSON-string-quoted and escaped (<= 6x + 2 quotes).
+	escaped, ok := mulAddInt64Checked(declared, 6, 2)
+	if !ok {
+		return 0, openAIPatchBoundOverflow, true
+	}
+	return escaped, openAIPatchBoundExact, true
+}
+
+func (e *reflectPatchBoundEstimator) estimateSequence(rv reflect.Value) (int64, openAIPatchBoundKind) {
+	n := rv.Len()
+	total := int64(2) // "[]"
+	for i := 0; i < n; i++ {
+		elemBound, kind := e.estimateReflect(rv.Index(i))
+		if kind != openAIPatchBoundExact {
+			return 0, kind
+		}
+		if i > 0 {
+			var ok bool
+			total, ok = addInt64Checked(total, 1)
+			if !ok {
+				return 0, openAIPatchBoundOverflow
 			}
 		}
-		if newCap < needed {
-			newCap = needed
+		var ok bool
+		total, ok = addInt64Checked(total, elemBound)
+		if !ok {
+			return 0, openAIPatchBoundOverflow
 		}
-		if newCap > int64(math.MaxInt) {
-			return 0, httputil.ErrRequestBodyMemoryBudget
-		}
-		if err := httputil.ReserveRequestBodyMemory(b.ctx, newCap); err != nil {
-			return 0, err
-		}
-		next := make([]byte, len(b.buf), int(newCap))
-		copy(next, b.buf)
-		oldReserved := b.reserved
-		b.buf = next
-		b.reserved = int64(cap(next))
-		if oldReserved > 0 {
-			httputil.ReleaseRequestBodyMemory(b.ctx, oldReserved)
-		}
-		if diff := b.reserved - newCap; diff > 0 {
-			if err := httputil.ReserveRequestBodyMemory(b.ctx, diff); err != nil {
-				b.release()
-				return 0, err
+	}
+	return total, openAIPatchBoundExact
+}
+
+func (e *reflectPatchBoundEstimator) estimateMap(rv reflect.Value) (int64, openAIPatchBoundKind) {
+	keyType := rv.Type().Key()
+	keyImplementsText := keyType.Implements(textMarshalerType)
+	total := int64(2) // "{}"
+	first := true
+	iter := rv.MapRange()
+	for iter.Next() {
+		k := iter.Key()
+		var keyBound int64
+		if keyType == timeTimeType {
+			keyBound = 39
+		} else if keyImplementsText {
+			bound, kind, handled := estimateBoundedMarshaler(k, false)
+			if !handled {
+				return 0, openAIPatchBoundOpaque
 			}
-		} else if diff < 0 {
-			httputil.ReleaseRequestBodyMemory(b.ctx, -diff)
+			if kind != openAIPatchBoundExact {
+				return 0, kind
+			}
+			keyBound = bound
+		} else {
+			switch k.Kind() {
+			case reflect.String:
+				var ok bool
+				keyBound, ok = jsonStringEncodedLen(k.String())
+				if !ok {
+					return 0, openAIPatchBoundOverflow
+				}
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+				reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+				keyBound = 22 // quoted 64-bit integer
+			default:
+				return 0, openAIPatchBoundUnsupported
+			}
+		}
+		valBound, kind := e.estimateReflect(iter.Value())
+		if kind != openAIPatchBoundExact {
+			return 0, kind
+		}
+		overhead := int64(1) // ":"
+		if !first {
+			overhead = 2 // "," + ":"
+		}
+		first = false
+		entry, ok := addInt64Checked(keyBound, overhead)
+		if !ok {
+			return 0, openAIPatchBoundOverflow
+		}
+		entry, ok = addInt64Checked(entry, valBound)
+		if !ok {
+			return 0, openAIPatchBoundOverflow
+		}
+		total, ok = addInt64Checked(total, entry)
+		if !ok {
+			return 0, openAIPatchBoundOverflow
 		}
 	}
-	b.buf = append(b.buf, p...)
-	return len(p), nil
+	return total, openAIPatchBoundExact
 }
 
-func (b *budgetedJSONBuffer) release() {
-	if b.reserved > 0 {
-		httputil.ReleaseRequestBodyMemory(b.ctx, b.reserved)
-		b.reserved = 0
+func (e *reflectPatchBoundEstimator) estimateStructFields(rv reflect.Value, fieldCount *int) (int64, openAIPatchBoundKind) {
+	t := rv.Type()
+	total := int64(0)
+	for i := 0; i < t.NumField(); i++ {
+		sf := t.Field(i)
+		isUnexported := sf.PkgPath != ""
+		if isUnexported {
+			if !sf.Anonymous {
+				continue
+			}
+			ft := sf.Type
+			if ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			if ft.Kind() != reflect.Struct {
+				continue
+			}
+		}
+		tag := sf.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, opts, _ := strings.Cut(tag, ",")
+		fv := rv.Field(i)
+		if sf.Anonymous && name == "" {
+			embedded := fv
+			if embedded.Kind() == reflect.Pointer {
+				if embedded.IsNil() {
+					continue
+				}
+				key := reflectPatchCycleKey{ptr: embedded.Pointer(), typ: embedded.Type()}
+				pop, cycle := e.enterContainer(key)
+				if cycle {
+					return 0, openAIPatchBoundUnsupported
+				}
+				embedded = embedded.Elem()
+				if embedded.Kind() == reflect.Struct &&
+					!embedded.Type().Implements(jsonMarshalerType) &&
+					!embedded.Type().Implements(textMarshalerType) &&
+					!reflect.PointerTo(embedded.Type()).Implements(jsonMarshalerType) &&
+					!reflect.PointerTo(embedded.Type()).Implements(textMarshalerType) {
+					subBound, kind := e.estimateStructFields(embedded, fieldCount)
+					pop()
+					if kind != openAIPatchBoundExact {
+						return 0, kind
+					}
+					var ok bool
+					total, ok = addInt64Checked(total, subBound)
+					if !ok {
+						return 0, openAIPatchBoundOverflow
+					}
+					continue
+				}
+				pop()
+			} else if embedded.Kind() == reflect.Struct &&
+				!embedded.Type().Implements(jsonMarshalerType) &&
+				!embedded.Type().Implements(textMarshalerType) &&
+				!reflect.PointerTo(embedded.Type()).Implements(jsonMarshalerType) &&
+				!reflect.PointerTo(embedded.Type()).Implements(textMarshalerType) {
+				subBound, kind := e.estimateStructFields(embedded, fieldCount)
+				if kind != openAIPatchBoundExact {
+					return 0, kind
+				}
+				var ok bool
+				total, ok = addInt64Checked(total, subBound)
+				if !ok {
+					return 0, openAIPatchBoundOverflow
+				}
+				continue
+			}
+		}
+		if isUnexported {
+			continue
+		}
+		if name == "" {
+			name = sf.Name
+		}
+		keyBound, ok := jsonStringEncodedLen(name)
+		if !ok {
+			return 0, openAIPatchBoundOverflow
+		}
+		valBound, kind := e.estimateReflect(fv)
+		if kind != openAIPatchBoundExact {
+			return 0, kind
+		}
+		if hasJSONTagOption(opts, "string") {
+			// ",string" wraps scalars in quotes and double-escapes string payloads.
+			valBound, ok = mulAddInt64Checked(valBound, 2, 2)
+			if !ok {
+				return 0, openAIPatchBoundOverflow
+			}
+		}
+		overhead := int64(1) // ":"
+		if *fieldCount > 0 {
+			overhead = 2 // "," + ":"
+		}
+		*fieldCount++
+		entry, ok := addInt64Checked(keyBound, overhead)
+		if !ok {
+			return 0, openAIPatchBoundOverflow
+		}
+		entry, ok = addInt64Checked(entry, valBound)
+		if !ok {
+			return 0, openAIPatchBoundOverflow
+		}
+		total, ok = addInt64Checked(total, entry)
+		if !ok {
+			return 0, openAIPatchBoundOverflow
+		}
 	}
-	b.buf = nil
+	return total, openAIPatchBoundExact
 }
 
-func encodeOpenAIPatchValueWithBudget(ctx context.Context, value any) ([]byte, error) {
-	var buf budgetedJSONBuffer
-	buf.ctx = ctx
-	enc := json.NewEncoder(&buf)
-	if err := enc.Encode(value); err != nil {
-		buf.release()
+func hasJSONTagOption(opts, target string) bool {
+	for opts != "" {
+		var opt string
+		opt, opts, _ = strings.Cut(opts, ",")
+		if opt == target {
+			return true
+		}
+	}
+	return false
+}
+
+func mulAddInt64Checked(a, mul, add int64) (int64, bool) {
+	if a < 0 || mul < 0 || add < 0 {
+		return 0, false
+	}
+	if mul > 0 && a > math.MaxInt64/mul {
+		return 0, false
+	}
+	return addInt64Checked(a*mul, add)
+}
+
+type checkedBoundedJSONMarshaler struct {
+	inner    json.Marshaler
+	maxBytes int64
+}
+
+func (c checkedBoundedJSONMarshaler) MarshalJSON() ([]byte, error) {
+	raw, err := c.inner.MarshalJSON()
+	if err != nil {
 		return nil, err
 	}
-	raw := buf.buf
-	if n := len(raw); n > 0 && raw[n-1] == '\n' {
-		raw = raw[:n-1]
+	bound, kind := estimateRawMessageUpperBound(raw)
+	if kind != openAIPatchBoundExact || bound > c.maxBytes {
+		return nil, httputil.ErrRequestBodyMemoryBudget
 	}
 	return raw, nil
+}
+
+type checkedBoundedTextMarshaler struct {
+	inner    encoding.TextMarshaler
+	maxBytes int64
+}
+
+func (c checkedBoundedTextMarshaler) MarshalText() ([]byte, error) {
+	text, err := c.inner.MarshalText()
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(text)) > c.maxBytes {
+		return nil, httputil.ErrRequestBodyMemoryBudget
+	}
+	return text, nil
+}
+
+func wrapBoundedPatchValue(value any) any {
+	bounded, ok := value.(openAIBoundedJSONMarshaler)
+	if !ok {
+		return value
+	}
+	maxBytes := bounded.MaxJSONBytes()
+	if jm, ok := value.(json.Marshaler); ok {
+		return checkedBoundedJSONMarshaler{inner: jm, maxBytes: maxBytes}
+	}
+	if tm, ok := value.(encoding.TextMarshaler); ok {
+		return checkedBoundedTextMarshaler{inner: tm, maxBytes: maxBytes}
+	}
+	return value
 }
 
 // jsonStringEncodedLen computes an upper bound (exact for valid UTF-8) on the
@@ -866,11 +1259,11 @@ func addInt64Checked(a, b int64) (int64, bool) {
 	return a + b, true
 }
 
-func (v openAIRequestView) materializePatches(rawValues [][]byte) ([]byte, error) {
+func (v openAIRequestView) materializePatches() ([]byte, error) {
 	// A single edit already needs only one output buffer. Keep sjson's exact
 	// behavior for it and for inputs outside ojson's compatibility contract.
-	if len(v.patches) == 1 || len(rawValues) > 0 || !v.canBatchPatches() {
-		return v.applyPatchesSequential(rawValues)
+	if len(v.patches) == 1 || !v.canBatchPatches() {
+		return v.applyPatchesSequential()
 	}
 
 	// Doc borrows the immutable request body only within this call. Materialize
@@ -886,7 +1279,7 @@ func (v openAIRequestView) materializePatches(rawValues [][]byte) ([]byte, error
 		if err != nil {
 			// Doc rejects some edits sjson accepts (e.g. a key under an array).
 			// Only scalar values reach here, so retrying runs no marshaler twice.
-			return v.applyPatchesSequential(rawValues)
+			return v.applyPatchesSequential()
 		}
 	}
 	return doc.Bytes(), nil
@@ -1068,9 +1461,9 @@ func isOpenAIBatchPatchPath(path string) bool {
 	return !start
 }
 
-func (v openAIRequestView) applyPatchesSequential(rawValues [][]byte) ([]byte, error) {
+func (v openAIRequestView) applyPatchesSequential() ([]byte, error) {
 	body := v.body
-	for i, patch := range v.patches {
+	for _, patch := range v.patches {
 		object := gjson.Parse(openAIWSPayloadStringView(body))
 		if !isSimpleOpenAIRequestPatchPath(patch.path) || !canPatchOpenAIRequestPath(object, patch.path) {
 			return nil, errors.New("request field requires decoded serialization")
@@ -1078,10 +1471,8 @@ func (v openAIRequestView) applyPatchesSequential(rawValues [][]byte) ([]byte, e
 		var err error
 		if patch.delete {
 			body, err = sjson.DeleteBytes(body, patch.path)
-		} else if i < len(rawValues) && rawValues[i] != nil {
-			body, err = sjson.SetRawBytes(body, patch.path, rawValues[i])
 		} else {
-			body, err = sjson.SetBytes(body, patch.path, patch.value)
+			body, err = sjson.SetBytes(body, patch.path, wrapBoundedPatchValue(patch.value))
 		}
 		if err != nil {
 			return nil, err
