@@ -71,8 +71,9 @@ func newAnthropicCompatStream(cfg *config.Config, c *gin.Context, resp *http.Res
 		maxLineSize = cfg.Gateway.MaxLineSize
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner.Split(newBoundedSSESplit(cfg, maxLineSize, nil))
 	stream := &anthropicCompatStream{
-		pump:        newAnthropicNativeLinePump(scanner, resp.Body, anthropicNativeStreamInterval(cfg)),
+		pump:        newAnthropicNativeLinePump(scanner, resp.Body, anthropicNativeStreamInterval(cfg), cfg),
 		body:        resp.Body,
 		maxLineSize: maxLineSize,
 		logPrefix:   logPrefix,
@@ -123,9 +124,6 @@ func (st *anthropicCompatStream) nextLine() (string, bool) {
 		}
 		line, err := st.pump.nextOrClientGone(st.clientGone)
 		if err == nil {
-			if payload, ok := extractOpenAISSEDataLine(line); ok && strings.TrimSpace(payload) == "[DONE]" {
-				st.sawTerminal = true
-			}
 			return line, true
 		}
 		if errors.Is(err, errAnthropicNativeClientGone) {
@@ -169,6 +167,7 @@ func (st *anthropicCompatStream) observe(event *apicompat.AnthropicStreamEvent, 
 	switch event.Type {
 	case "message_start":
 		st.sawMessageStart = true
+		st.sawTerminal = false
 	case "message_stop":
 		st.sawTerminal = true
 	case "message_delta":
@@ -190,27 +189,38 @@ func (st *anthropicCompatStream) observe(event *apicompat.AnthropicStreamEvent, 
 }
 
 // failure returns the cause of an upstream interruption before the terminal
-// event. A clean EOF after any non-heartbeat event, even a usage-only delta
-// before message_start, must not synthesize successful completion. Callers
-// separately handle an empty or heartbeat-only EOF.
+// event. Explicit upstream error events and SSE transport limit violations
+// always take precedence over an earlier stop_reason/terminal marker. A clean
+// EOF after any non-heartbeat event, even a usage-only delta before
+// message_start, must not synthesize successful completion. Callers separately
+// handle an empty or heartbeat-only EOF.
 func (st *anthropicCompatStream) failure() *anthropicCompatStreamFailure {
-	if st.clientDisconnected || st.sawTerminal {
+	if st.clientDisconnected {
 		return nil
 	}
-	switch {
-	case st.upstreamErrType != "":
+	if st.upstreamErrType != "" {
 		return st.explicitErrorFailure()
-	case errors.Is(st.readErr, ErrAnthropicNativeStreamIdle):
-		return &anthropicCompatStreamFailure{
-			err:     ErrAnthropicNativeStreamIdle,
-			errType: "stream_timeout",
-			message: fmt.Sprintf("upstream stream idle for %s", st.pump.interval),
-		}
-	case errors.Is(st.readErr, bufio.ErrTooLong):
+	}
+	if errors.Is(st.readErr, errSSETransportLimit) || errors.Is(st.readErr, bufio.ErrTooLong) {
 		return &anthropicCompatStreamFailure{
 			err:     fmt.Errorf("stream usage incomplete: %w", st.readErr),
 			errType: "response_too_large",
 			message: fmt.Sprintf("upstream SSE line exceeded %d bytes", st.maxLineSize),
+		}
+	}
+	if st.sawTerminal {
+		return nil
+	}
+	switch {
+	case errors.Is(st.readErr, ErrAnthropicNativeStreamIdle):
+		var interval time.Duration
+		if st.pump != nil {
+			interval = st.pump.interval
+		}
+		return &anthropicCompatStreamFailure{
+			err:     ErrAnthropicNativeStreamIdle,
+			errType: "stream_timeout",
+			message: fmt.Sprintf("upstream stream idle for %s", interval),
 		}
 	case st.readErr != nil && !errors.Is(st.readErr, io.EOF):
 		return &anthropicCompatStreamFailure{
@@ -227,6 +237,47 @@ func (st *anthropicCompatStream) failure() *anthropicCompatStreamFailure {
 	default:
 		return nil
 	}
+}
+
+// anthropicSSEFrameAccumulator collects event:/data: lines until an SSE blank
+// line closes the frame, preventing unclosed or transport-limited frames from
+// dispatching or marking sawTerminal prematurely. Any trailing lines without a
+// blank-line delimiter at EOF are discarded.
+type anthropicSSEFrameAccumulator struct {
+	eventType string
+	dataLines []string
+}
+
+func (a *anthropicSSEFrameAccumulator) addLine(rawLine string) (eventType, payload string, ready bool) {
+	line := strings.TrimRight(rawLine, "\r\n")
+	if strings.TrimSpace(line) == "" {
+		return a.flush()
+	}
+	if ev, ok := extractOpenAISSEEventLine(line); ok {
+		a.eventType = ev
+		return "", "", false
+	}
+	if data, ok := extractOpenAISSEDataLine(line); ok {
+		a.dataLines = append(a.dataLines, data)
+	}
+	return "", "", false
+}
+
+func (a *anthropicSSEFrameAccumulator) flush() (eventType, payload string, ok bool) {
+	if len(a.dataLines) == 0 {
+		a.reset()
+		return "", "", false
+	}
+	eventType = a.eventType
+	payload = strings.Join(a.dataLines, "\n")
+	a.reset()
+	return eventType, payload, true
+}
+
+func (a *anthropicSSEFrameAccumulator) reset() {
+	a.eventType = ""
+	clear(a.dataLines)
+	a.dataLines = a.dataLines[:0]
 }
 
 // errAnthropicCompatEmptyStream 是上游只有心跳或没有任何事件即正常关闭时，返回给调用方的错误。

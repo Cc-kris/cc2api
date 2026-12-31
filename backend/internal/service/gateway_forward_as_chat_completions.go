@@ -256,29 +256,33 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	rawScanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
-	scanner := newAnthropicNativeLinePump(rawScanner, resp.Body, s.anthropicNativeStreamInterval())
+	rawScanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
+	scanner := newAnthropicNativeLinePump(rawScanner, resp.Body, s.anthropicNativeStreamInterval(), s.cfg)
 	defer scanner.stop()
 
 	var finalResp *apicompat.AnthropicResponse
 	var usage ClaudeUsage
 	toolInputs := make(bufferedAnthropicToolInputs)
+	streamStatus := &anthropicCompatStream{pump: scanner, body: resp.Body, maxLineSize: maxLineSize}
+	var frameAcc anthropicSSEFrameAccumulator
+	defer frameAcc.reset()
 
-	for scanner.Scan() {
-		if _, ok := extractOpenAISSEEventLine(scanner.Text()); !ok {
-			continue
+	handleBufferedFrame := func(eventType, payload string) bool {
+		if strings.TrimSpace(payload) == "[DONE]" {
+			streamStatus.sawTerminal = true
+			return false
 		}
-
-		if !scanner.Scan() {
-			break
-		}
-		payload, ok := extractOpenAISSEDataLine(scanner.Text())
-		if !ok {
-			continue
-		}
-
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
-			continue
+			return false
+		}
+		if event.Type == "" {
+			event.Type = eventType
+		}
+
+		streamStatus.observe(&event, payload)
+		if streamStatus.upstreamErrType != "" {
+			return true
 		}
 
 		// message_start carries the initial response structure and cache usage
@@ -313,8 +317,20 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 				}
 			}
 		}
+		return false
 	}
 
+	for scanner.Scan() {
+		eventType, payload, ready := frameAcc.addLine(scanner.Text())
+		if !ready {
+			continue
+		}
+		if handleBufferedFrame(eventType, payload) {
+			break
+		}
+	}
+
+	frameAcc.reset()
 	if err := scanner.Err(); err != nil {
 		if errors.Is(err, ErrAnthropicNativeStreamIdle) {
 			// The JSON error is the whole response when nothing was written before it.
@@ -345,6 +361,32 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 		}
+	}
+
+	streamStatus.readErr = scanner.Err()
+	if streamStatus.readErr == nil {
+		streamStatus.readErr = io.EOF
+	}
+	if failure := streamStatus.failure(); failure != nil {
+		_ = resp.Body.Close()
+		wasWritten := c.Writer.Written()
+		writeGatewayCCError(c, http.StatusBadGateway, firstNonEmpty(failure.errType, "server_error"), failure.message)
+		if !wasWritten {
+			MarkResponseCommitted(c)
+		}
+		if !usage.hasObservedTokens() {
+			return nil, failure.err
+		}
+		return &ForwardResult{
+			RequestID:       requestID,
+			UpstreamHeaders: resp.Header,
+			Usage:           usage,
+			Model:           originalModel,
+			UpstreamModel:   mappedModel,
+			ReasoningEffort: reasoningEffort,
+			Stream:          false,
+			Duration:        time.Since(startTime),
+		}, failure.err
 	}
 
 	if finalResp == nil {
@@ -513,28 +555,19 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		}
 	}
 
-	for {
-		line, ok := stream.nextLine()
-		if !ok {
-			break
+	var frameAcc anthropicSSEFrameAccumulator
+	defer frameAcc.reset()
+	handleStreamFrame := func(eventType, payload string) bool {
+		if strings.TrimSpace(payload) == "[DONE]" {
+			stream.sawTerminal = true
+			return false
 		}
-		// 与缓冲路径一致：接受 SSE 紧凑格式（冒号后无空格，#4653 同根因）。
-		if _, ok := extractOpenAISSEEventLine(line); !ok {
-			continue
-		}
-
-		dataLine, ok := stream.nextLine()
-		if !ok {
-			break
-		}
-		payload, ok := extractOpenAISSEDataLine(dataLine)
-		if !ok {
-			continue
-		}
-
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
-			continue
+			return false
+		}
+		if event.Type == "" {
+			event.Type = eventType
 		}
 
 		// Forward received usage regardless of the client stream_options.
@@ -543,10 +576,26 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 
 		stream.observe(&event, payload)
 		if stream.upstreamErrType != "" {
-			break
+			return true
 		}
 		processAnthropicEvent(&event)
+		return false
 	}
+
+	for {
+		line, ok := stream.nextLine()
+		if !ok {
+			break
+		}
+		eventType, payload, ready := frameAcc.addLine(line)
+		if !ready {
+			continue
+		}
+		if handleStreamFrame(eventType, payload) {
+			break
+		}
+	}
+	frameAcc.reset()
 
 	if stream.emptyUpstreamEOF() {
 		// Only heartbeats or nothing arrived before EOF: no [DONE] success and no billing.

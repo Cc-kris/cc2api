@@ -896,3 +896,105 @@ func (r *sameReadErrorBody) Read(p []byte) (int, error) {
 }
 
 func (r *sameReadErrorBody) Close() error { return nil }
+
+func TestNativeAnthropicBridgeMessageStopRequiresClosedFrame(t *testing.T) {
+	prefix := "" +
+		"event: message_start\n" +
+		`data: {"type":"message_start","message":{"id":"msg_s2","type":"message","role":"assistant","model":"kimi-k2","content":[],"usage":{"input_tokens":10,"output_tokens":0}}}` + "\n\n" +
+		"event: content_block_start\n" +
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+		"event: content_block_delta\n" +
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}` + "\n\n" +
+		"event: content_block_stop\n" +
+		`data: {"type":"content_block_stop","index":0}` + "\n\n" +
+		"event: message_delta\n" +
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}` + "\n\n"
+
+	type streamPath struct {
+		name    string
+		path    string
+		body    []byte
+		forward func(*OpenAIGatewayService, context.Context, *gin.Context, *Account, []byte) (*OpenAIForwardResult, error)
+		isChat  bool
+	}
+	paths := []streamPath{
+		{
+			name: "responses_to_anthropic",
+			path: "/v1/responses",
+			body: []byte(`{"model":"kimi-k2","input":"hi","stream":true}`),
+			forward: func(s *OpenAIGatewayService, ctx context.Context, c *gin.Context, a *Account, b []byte) (*OpenAIForwardResult, error) {
+				return s.Forward(ctx, c, a, b)
+			},
+		},
+		{
+			name: "chat_to_anthropic",
+			path: "/v1/chat/completions",
+			body: []byte(`{"model":"kimi-k2","messages":[{"role":"user","content":"hi"}],"stream":true}`),
+			forward: func(s *OpenAIGatewayService, ctx context.Context, c *gin.Context, a *Account, b []byte) (*OpenAIForwardResult, error) {
+				return s.ForwardAsChatCompletions(ctx, c, a, b, "", "")
+			},
+			isChat: true,
+		},
+	}
+
+	cases := []struct {
+		name          string
+		gateway       config.GatewayConfig
+		tail          string
+		wantLimitErr  bool
+		wantErrorCode string
+	}{
+		{
+			name:          "unterminated_message_stop_eof_with_newline",
+			tail:          "event: message_stop\ndata: {\"type\":\"message_stop\"}\n",
+			wantErrorCode: "stream_incomplete",
+		},
+		{
+			name:          "unterminated_message_stop_eof_no_newline",
+			tail:          "event: message_stop\ndata: {\"type\":\"message_stop\"}",
+			wantErrorCode: "stream_incomplete",
+		},
+		{
+			name:          "message_stop_same_frame_exceeds_line_limit",
+			gateway:       config.GatewayConfig{MaxLineSize: 1 << 20, SSEEventMaxLines: 4},
+			tail:          "event: message_stop\ndata: {\"type\":\"message_stop\"}\n: extra1\n: extra2\n: extra3\n\n",
+			wantLimitErr:  true,
+			wantErrorCode: "response_too_large",
+		},
+		{
+			name:          "message_stop_same_frame_exceeds_byte_limit",
+			gateway:       config.GatewayConfig{MaxLineSize: 1 << 20, SSEEventMaxBytes: 512},
+			tail:          "event: message_stop\ndata: {\"type\":\"message_stop\"}\n:" + strings.Repeat("x", 600) + "\n\n",
+			wantLimitErr:  true,
+			wantErrorCode: "response_too_large",
+		},
+	}
+
+	account := nativeAnthropicBridgeTestAccount(APIProtocolAnthropic, nil)
+	for _, sp := range paths {
+		for _, tc := range cases {
+			t.Run(sp.name+"/"+tc.name, func(t *testing.T) {
+				upstream := &httpUpstreamRecorder{resp: nativeAnthropicSSEResp(prefix + tc.tail)}
+				svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: tc.gateway}, httpUpstream: upstream}
+				c, rec := nativeAnthropicBridgeGinCtx(sp.path, sp.body)
+
+				res, err := sp.forward(svc, context.Background(), c, account, sp.body)
+				require.Error(t, err)
+				require.Nil(t, res)
+				if tc.wantLimitErr {
+					require.ErrorIs(t, err, errSSETransportLimit)
+				}
+				wire := rec.Body.String()
+				require.NotContains(t, wire, "event: response.completed", "unclosed/oversized message_stop must never synthesize response.completed")
+				require.NotContains(t, wire, "data: [DONE]", "unclosed/oversized message_stop must never emit [DONE]")
+				if sp.isChat {
+					require.Contains(t, wire, `"error":`)
+					require.Contains(t, wire, tc.wantErrorCode)
+				} else {
+					require.Contains(t, wire, "event: response.failed\n")
+					require.Contains(t, wire, tc.wantErrorCode)
+				}
+			})
+		}
+	}
+}

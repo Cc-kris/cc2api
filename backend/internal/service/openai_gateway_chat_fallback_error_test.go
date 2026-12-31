@@ -50,3 +50,40 @@ func TestResponsesChatFallback_MalformedEventDoesNotFinalizeSuccess(t *testing.T
 	require.NotContains(t, w.Body.String(), "response.completed")
 	require.NotContains(t, w.Body.String(), "data: [DONE]")
 }
+
+func TestChatFallbackTruncatedEOFNeverSynthesizesTerminal(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	partial := "data: {\"id\":\"chatcmpl_trunc\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n"
+
+	t.Run("responses_chat_fallback", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		resp := &http.Response{
+			Header: http.Header{},
+			Body:   io.NopCloser(strings.NewReader(partial)),
+		}
+
+		_, err := (&OpenAIGatewayService{}).streamChatCompletionsAsResponses(
+			c, resp, "gpt-test", "gpt-test", "provider-model", nil, nil, time.Now(), openAIResponsesChatToolMapping{},
+		)
+		require.ErrorContains(t, err, "missing terminal event")
+		require.NotContains(t, w.Body.String(), "response.completed")
+		require.NotContains(t, w.Body.String(), "data: [DONE]")
+		require.Contains(t, w.Body.String(), "response.failed")
+	})
+
+	t.Run("messages_chat_fallback", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		resp := &http.Response{
+			Header: http.Header{},
+			Body:   io.NopCloser(strings.NewReader(partial)),
+		}
+
+		_, err := (&OpenAIGatewayService{}).handleAnthropicFromRawChatCompletionsStream(
+			resp, c, "claude-test", "claude-test", "provider-model", time.Now(),
+		)
+		require.ErrorContains(t, err, "missing terminal event")
+		require.NotContains(t, w.Body.String(), "message_stop")
+	})
+}
