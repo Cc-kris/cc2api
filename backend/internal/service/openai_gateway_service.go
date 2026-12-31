@@ -24,6 +24,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -3400,45 +3401,50 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	requestView := openAIRequestView{body: body}
 	bodyModified := false
 	var reqBody map[string]any
-	applyQueuedPatchesToMap := func(target map[string]any) {
-		for _, patch := range requestView.patches {
-			if patch.delete {
-				deleteOpenAIRequestMapPath(target, patch.path)
-				continue
-			}
-			setOpenAIRequestMapPath(target, patch.path, patch.value)
+	// Each patched body supersedes the previous one, so this attempt holds only
+	// the live output's budget, returned when Forward ends rather than retained
+	// across failover attempts until the handler returns.
+	releasePatchedBodyMemory := func() {}
+	defer func() { releasePatchedBodyMemory() }()
+	flushPatches := func() error {
+		if !requestView.HasPatches() {
+			return nil
 		}
+		patchCtx, releasePatch := httputil.WithRequestBodyMemoryScope(ctx)
+		patchedBody, patchErr := requestView.ApplyPatches(patchCtx)
+		if patchErr == nil {
+			releasePatchedBodyMemory()
+			releasePatchedBodyMemory = releasePatch
+			body = patchedBody
+			requestView = newOpenAIRequestView(body)
+			reqBody = nil
+			bodyModified = false
+			return nil
+		}
+		releasePatch()
+		if errors.Is(patchErr, httputil.ErrRequestBodyMemoryBudget) {
+			return patchErr
+		}
+		// Raw edits cannot express this patch set. Replay it on the decoded
+		// body so the map-based fallback still applies every edit.
+		if reqBody == nil {
+			decoded, decodeErr := requestView.Decode(c)
+			if decodeErr != nil {
+				return decodeErr
+			}
+			reqBody = decoded
+		}
+		requestView.MovePatchesTo(reqBody)
+		return nil
 	}
 	// ensureReqBody materialises queued raw patches first and only then decodes
 	// the request map. Requests whose edits all stay on simple scalar paths
 	// never reach this point, so large input items stay on the raw bytes.
 	ensureReqBody := func() (map[string]any, error) {
-		if reqBody != nil {
-			return reqBody, nil
+		if err := flushPatches(); err != nil {
+			return nil, err
 		}
-		if requestView.HasPatches() {
-			patched, patchErr := requestView.ApplyPatches()
-			if patchErr == nil {
-				body = patched
-				requestView = newOpenAIRequestView(body)
-				bodyModified = false
-				decoded, decodeErr := requestView.Decode(c)
-				if decodeErr != nil {
-					return nil, decodeErr
-				}
-				reqBody = decoded
-				return reqBody, nil
-			}
-			// Ambiguous paths (duplicate keys, escaped spellings) cannot be
-			// patched on raw bytes. Apply them to the decoded map with last-key
-			// semantics and serialize that map instead.
-			decoded, decodeErr := requestView.Decode(c)
-			if decodeErr != nil {
-				return nil, decodeErr
-			}
-			applyQueuedPatchesToMap(decoded)
-			requestView.DisablePatches()
-			reqBody = decoded
+		if reqBody != nil {
 			return reqBody, nil
 		}
 		decoded, decodeErr := requestView.Decode(c)
@@ -3929,26 +3935,39 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 
 	// Re-serialize body only if modified. Raw patches are applied in order;
-	// complex decoded mutations deliberately fall back to the map path.
+	// complex decoded mutations deliberately fall back to the map path and are
+	// accounted under the attempt's memory budget scope.
 	if bodyModified {
-		if requestView.HasPatches() {
-			if patched, patchErr := requestView.ApplyPatches(); patchErr == nil {
-				body = patched
-				requestView = newOpenAIRequestView(body)
-				reqBody = nil
-				bodyModified = false
-			}
+		if err := flushPatches(); err != nil {
+			return nil, err
 		}
 		if bodyModified {
 			decoded, decodeErr := ensureReqBody()
 			if decodeErr != nil {
 				return nil, decodeErr
 			}
-			var marshalErr error
-			body, marshalErr = marshalOpenAIUpstreamJSON(decoded)
+			marshalCtx, releaseMarshal := httputil.WithRequestBodyMemoryScope(ctx)
+			reserved := int64(len(body))
+			if err := httputil.ReserveRequestBodyMemory(marshalCtx, reserved); err != nil {
+				releaseMarshal()
+				return nil, err
+			}
+			marshaled, marshalErr := marshalOpenAIUpstreamJSON(decoded)
 			if marshalErr != nil {
+				releaseMarshal()
 				return nil, fmt.Errorf("serialize request body: %w", marshalErr)
 			}
+			if extra := int64(len(marshaled)) - reserved; extra > 0 {
+				if err := httputil.ReserveRequestBodyMemory(marshalCtx, extra); err != nil {
+					releaseMarshal()
+					return nil, err
+				}
+			} else if extra < 0 {
+				httputil.ReleaseRequestBodyMemory(marshalCtx, -extra)
+			}
+			releasePatchedBodyMemory()
+			releasePatchedBodyMemory = releaseMarshal
+			body = marshaled
 			requestView = newOpenAIRequestView(body)
 		}
 	}
@@ -11090,8 +11109,8 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 			normalized = next
 			changed = true
 		}
-		if !opts.DeferOrphanOutputCleanup {
-			orphanSafeBody, orphanChanged, orphanErr := sanitizeOpenAIResponsesOrphanToolOutputsBody(normalized)
+		if !opts.DeferOrphanOutputCleanup && openAIResponsesInputMayNeedOrphanCleanup(normalized) {
+			orphanSafeBody, orphanChanged, orphanErr := sanitizeOpenAIResponsesOrphanCompatBody(normalized)
 			if orphanErr != nil {
 				return body, false, orphanErr
 			}

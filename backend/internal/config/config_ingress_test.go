@@ -11,6 +11,8 @@ import (
 
 func TestLoadHTTPIngressSafetyDefaults(t *testing.T) {
 	viper.Reset()
+	t.Cleanup(viper.Reset)
+	stubMemoryLimit(t, 0)
 	t.Setenv("JWT_SECRET", "test-secret-for-unit-tests-only-1234567890")
 	t.Setenv("TOTP_ENCRYPTION_KEY", "test-totp-key-for-unit-tests-1234567890")
 

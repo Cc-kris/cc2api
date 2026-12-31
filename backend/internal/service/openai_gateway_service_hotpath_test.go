@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"net/http/httptest"
 	"testing"
@@ -15,7 +16,7 @@ func TestOpenAIRequestViewAppliesMultiplePatchesWithoutDecodingNumbers(t *testin
 	view.MarkPatchSet("model", "gpt-5.5")
 	view.MarkPatchSet("reasoning.effort", "none")
 	view.MarkPatchDelete("sequence")
-	patched, err := view.ApplyPatches()
+	patched, err := view.ApplyPatches(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "9007199254740993", gjson.GetBytes(patched, "input.0.nonce").Raw)
 	require.False(t, gjson.GetBytes(patched, "sequence").Exists())
@@ -27,7 +28,7 @@ func TestOpenAIRequestViewDisablePatches(t *testing.T) {
 	view.MarkPatchSet("model", "gpt-5.5")
 	view.DisablePatches()
 	require.False(t, view.HasPatches())
-	_, err := view.ApplyPatches()
+	_, err := view.ApplyPatches(context.Background())
 	require.Error(t, err)
 }
 

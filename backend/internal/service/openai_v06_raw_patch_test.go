@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -59,7 +60,7 @@ func TestOpenAIV06RequestPatchDeclinesAmbiguousEdits(t *testing.T) {
 	} {
 		view := openAIRequestView{body: []byte(tt.body)}
 		view.MarkPatchSet(tt.path, "none")
-		_, err := view.ApplyPatches()
+		_, err := view.ApplyPatches(context.Background())
 		require.Error(t, err, tt.body)
 	}
 	for _, path := range []string{"", ".model", "reasoning.", "reasoning..effort", `reasoning\.effort`, "input.0.text"} {
