@@ -2,12 +2,17 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"hash/crc32"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -241,6 +246,84 @@ func TestBedrockEventStreamDecoder(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "prelude CRC mismatch")
 	})
+}
+
+func TestBedrockEventStreamDecoderRejectsUntrustedLengths(t *testing.T) {
+	// Only the prelude is sent: the decoder must reject the declared lengths
+	// before allocating or reading the frame body.
+	prelude := func(totalLen, headersLen uint32) []byte {
+		var buf bytes.Buffer
+		_ = binary.Write(&buf, binary.BigEndian, totalLen)
+		_ = binary.Write(&buf, binary.BigEndian, headersLen)
+		_ = binary.Write(&buf, binary.BigEndian, crc32.Checksum(buf.Bytes(), crc32.MakeTable(crc32.IEEE)))
+		return buf.Bytes()
+	}
+	for _, tc := range []struct {
+		name       string
+		totalLen   uint32
+		headersLen uint32
+	}{
+		{name: "zero total length", totalLen: 0, headersLen: 0},
+		{name: "total length below minimum", totalLen: 15, headersLen: 0},
+		{name: "total length underflow with non-zero headers", totalLen: 12, headersLen: 1},
+		{name: "headers wraparound on minimum frame", totalLen: 16, headersLen: 1},
+		{name: "maximum headers length wraparound", totalLen: 16, headersLen: ^uint32(0)},
+		{name: "headers beyond frame", totalLen: 64, headersLen: 49},
+		{name: "headers over protocol limit", totalLen: 16 + bedrockEventStreamMaxHeadersLength + 1, headersLen: bedrockEventStreamMaxHeadersLength + 1},
+		{name: "payload over protocol limit", totalLen: 16 + bedrockEventStreamMaxPayloadLength + 1, headersLen: 0},
+		{name: "max headers with payload over protocol limit", totalLen: 16 + bedrockEventStreamMaxHeadersLength + bedrockEventStreamMaxPayloadLength + 1, headersLen: bedrockEventStreamMaxHeadersLength},
+		{name: "maximum total length", totalLen: ^uint32(0), headersLen: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			decoder := newBedrockEventStreamDecoder(bytes.NewReader(prelude(tc.totalLen, tc.headersLen)))
+			_, err := decoder.Decode()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "invalid eventstream frame")
+		})
+	}
+
+	t.Run("minimum valid frame is accepted", func(t *testing.T) {
+		var frame bytes.Buffer
+		_, _ = frame.Write(prelude(16, 0))
+		_ = binary.Write(&frame, binary.BigEndian, crc32.Checksum(frame.Bytes(), crc32.MakeTable(crc32.IEEE)))
+		decoder := newBedrockEventStreamDecoder(bytes.NewReader(frame.Bytes()))
+		_, err := decoder.Decode()
+		assert.Equal(t, io.EOF, err)
+	})
+
+	t.Run("headers filling the frame are accepted", func(t *testing.T) {
+		var frame bytes.Buffer
+		_, _ = frame.Write(prelude(16+4, 4))
+		_, _ = frame.Write([]byte{0, 0, 0, 0}) // empty-name, unknown-type header bytes
+		_ = binary.Write(&frame, binary.BigEndian, crc32.Checksum(frame.Bytes(), crc32.MakeTable(crc32.IEEE)))
+		decoder := newBedrockEventStreamDecoder(bytes.NewReader(frame.Bytes()))
+		_, err := decoder.Decode()
+		assert.Equal(t, io.EOF, err)
+	})
+}
+
+func TestBedrockHandleStreamingResponseRejectsUntrustedFrameWithoutPanic(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	var prelude bytes.Buffer
+	_ = binary.Write(&prelude, binary.BigEndian, uint32(64))
+	_ = binary.Write(&prelude, binary.BigEndian, uint32(49)) // exceeds total_length - 16 (48)
+	_ = binary.Write(&prelude, binary.BigEndian, crc32.Checksum(prelude.Bytes(), crc32.MakeTable(crc32.IEEE)))
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{},
+		Body:       io.NopCloser(bytes.NewReader(prelude.Bytes())),
+	}
+
+	svc := &GatewayService{}
+	_, err := svc.handleBedrockStreamingResponse(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "claude-sonnet-4")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid eventstream frame")
+	assert.Empty(t, rec.Body.String())
 }
 
 func TestBuildBedrockURL(t *testing.T) {
