@@ -152,12 +152,34 @@ func IsRequestBodyReadTimeout(err error) bool {
 	return errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, ErrRequestBodyReadIdleTimeout) || (errors.As(err, &netErr) && netErr.Timeout())
 }
 
-func requestBodyClientGone(req *http.Request, err error, lowerErr string) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+// IsDeterministicRequestBodyReadError reports whether err already identifies a
+// concrete request failure (size limit, read timeout, or Content-Encoding
+// decode/unsupported error) that must take precedence over a concurrently
+// canceled request context (499).
+func IsDeterministicRequestBodyReadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
 		return true
 	}
-	// HTTP/2 reports a closed client connection with this message.
-	if strings.Contains(lowerErr, "client disconnected") {
+	if IsRequestBodyReadTimeout(err) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "decode content-encoding")
+}
+
+func requestBodyClientGone(req *http.Request, err error, lowerErr string) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	// HTTP/2 and transport close errors indicating a gone peer.
+	if strings.Contains(lowerErr, "client disconnected") ||
+		strings.Contains(lowerErr, "connection reset by peer") ||
+		strings.Contains(lowerErr, "broken pipe") ||
+		strings.Contains(lowerErr, "use of closed network connection") {
 		return true
 	}
 	// net/http cancels the request context when the connection fails, so an

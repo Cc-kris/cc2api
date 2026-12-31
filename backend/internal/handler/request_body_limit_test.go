@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -19,25 +20,47 @@ func TestRequestBodyLimitTooLarge(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	limit := int64(16)
-	router := gin.New()
-	router.Use(middleware.RequestBodyLimit(limit))
-	router.POST("/test", func(c *gin.Context) {
-		_, err := io.ReadAll(c.Request.Body)
-		if err != nil {
-			status, message := requestBodyReadFailure(nil, c.Request, err)
-			c.JSON(status, gin.H{"error": message})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"ok": true})
+	payload := bytes.Repeat([]byte("a"), int(limit+1))
+
+	t.Run("known_content_length_rejected_by_middleware", func(t *testing.T) {
+		router := gin.New()
+		router.Use(middleware.RequestBodyLimit(limit))
+		router.POST("/test", func(c *gin.Context) {
+			t.Fatal("middleware should reject known oversized Content-Length before handler")
+		})
+		req := httptest.NewRequest(http.MethodPost, "/test", bytes.NewReader(payload))
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+
+		require.Equal(t, http.StatusRequestEntityTooLarge, recorder.Code)
+		require.Contains(t, recorder.Body.String(), buildBodyTooLargeMessage(limit))
 	})
 
-	payload := bytes.Repeat([]byte("a"), int(limit+1))
-	req := httptest.NewRequest(http.MethodPost, "/test", bytes.NewReader(payload))
-	recorder := httptest.NewRecorder()
-	router.ServeHTTP(recorder, req)
+	t.Run("unknown_content_length_triggers_handler_max_bytes_reader", func(t *testing.T) {
+		handlerCalled := false
+		router := gin.New()
+		router.Use(middleware.RequestBodyLimit(limit))
+		router.POST("/test", func(c *gin.Context) {
+			handlerCalled = true
+			_, err := io.ReadAll(c.Request.Body)
+			if err != nil {
+				status, message := requestBodyReadFailure(nil, c.Request, err)
+				c.JSON(status, gin.H{"error": message})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"ok": true})
+		})
 
-	require.Equal(t, http.StatusRequestEntityTooLarge, recorder.Code)
-	require.Contains(t, recorder.Body.String(), buildBodyTooLargeMessage(limit))
+		req := httptest.NewRequest(http.MethodPost, "/test", nil)
+		req.Body = io.NopCloser(bytes.NewReader(payload))
+		req.ContentLength = -1
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+
+		require.True(t, handlerCalled, "streaming unknown-length request must reach handler MaxBytesReader branch")
+		require.Equal(t, http.StatusRequestEntityTooLarge, recorder.Code)
+		require.Contains(t, recorder.Body.String(), buildBodyTooLargeMessage(limit))
+	})
 }
 
 func TestHandleRequestBodyReadErrorCancellation(t *testing.T) {
@@ -52,9 +75,11 @@ func TestHandleRequestBodyReadErrorCancellation(t *testing.T) {
 		{name: "cancelled", cancelled: true, handled: true},
 		{name: "cancelled_after_commit", cancelled: true, committed: true, handled: true},
 		{name: "ordinary_read_error"},
-		// An HTTP/1 read deadline also cancels the request context; the
-		// timeout must reach requestBodyReadFailure (408).
+		// Deterministic failures (408 timeout, 413 max bytes, Content-Encoding
+		// decode errors) must reach requestBodyReadFailure even when ctx is canceled.
 		{name: "read_timeout_with_cancelled_context", cancelled: true, readErr: &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}},
+		{name: "max_bytes_with_cancelled_context", cancelled: true, readErr: &http.MaxBytesError{Limit: 1024}},
+		{name: "decode_error_with_cancelled_context", cancelled: true, readErr: errors.New(`decode Content-Encoding "gzip": unexpected EOF`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder := httptest.NewRecorder()

@@ -4,6 +4,7 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -33,9 +34,11 @@ func TestRejectRequestBodyReadErrorCancellation(t *testing.T) {
 		{name: "cancelled", cancelled: true, handled: true},
 		{name: "cancelled_after_commit", cancelled: true, committed: true, handled: true},
 		{name: "ordinary_read_error"},
-		// An HTTP/1 read deadline also cancels the request context; the
-		// timeout must reach AbortWithRequestBodyReadFailure (408).
+		// Deterministic failures (408 timeout, 413 max bytes, Content-Encoding
+		// decode errors) must bypass client-gone 499 even when context is canceled.
 		{name: "read_timeout_with_cancelled_context", cancelled: true, readErr: &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}},
+		{name: "max_bytes_with_cancelled_context", cancelled: true, readErr: &http.MaxBytesError{Limit: 1024}},
+		{name: "decode_error_with_cancelled_context", cancelled: true, readErr: errors.New(`decode Content-Encoding "gzip": unexpected EOF`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder := httptest.NewRecorder()

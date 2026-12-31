@@ -271,3 +271,96 @@ func TestHTTPServerBodyReadTimeoutH2CEnabled(t *testing.T) {
 	require.GreaterOrEqual(t, time.Since(start), 900*time.Millisecond)
 	require.Less(t, time.Since(start), 5*time.Second)
 }
+
+// P1-01 regression: HTTP/1.1 requests carrying Upgrade: h2c headers with a
+// request body must NEVER bypass WithBodyReadTimeout or MaxBytesHandler via
+// legacy x/net/http2/h2c Upgrade buffering.
+func TestHTTPServerH2CUpgradeRequestProtectedByReadTimeoutAndMaxBytes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	newServer := func(t *testing.T, maxBody int64) (string, func()) {
+		t.Helper()
+		r := gin.New()
+		groupID := int64(1)
+		r.POST("/v1/messages", func(c *gin.Context) {
+			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{ID: 1, UserID: 1, GroupID: &groupID})
+			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+			c.Next()
+		}, (&handler.GatewayHandler{}).Messages)
+		cfg := ingressTestConfig()
+		cfg.Server.MaxRequestBodySize = maxBody
+		cfg.Gateway.MaxBodySize = maxBody
+		cfg.Gateway.RequestBodyReadTimeoutSeconds = 1
+		cfg.Server.H2C.Enabled = true
+		cfg.Server.H2C.MaxConcurrentStreams = 50
+		cfg.Server.H2C.IdleTimeout = 75
+		cfg.Server.H2C.MaxReadFrameSize = 1 << 20
+		cfg.Server.H2C.MaxUploadBufferPerConnection = 2 << 20
+		cfg.Server.H2C.MaxUploadBufferPerStream = 512 << 10
+		return serveBodyReadTimeoutTCPServer(t, ProvideHTTPServer(cfg, r))
+	}
+
+	t.Run("stalled_upgrade_body_returns_408", func(t *testing.T) {
+		addr, stop := newServer(t, 0)
+		defer stop()
+
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		require.NoError(t, err)
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+		rawReq := "POST /v1/messages HTTP/1.1\r\n" +
+			"Host: test\r\n" +
+			"Connection: Upgrade, HTTP2-Settings\r\n" +
+			"Upgrade: h2c\r\n" +
+			"HTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n" +
+			"Content-Type: application/json\r\n" +
+			"Content-Length: 1048576\r\n" +
+			"\r\n" +
+			`{"model":"claude-sonnet-4-5","messages":[`
+		_, err = io.WriteString(conn, rawReq)
+		require.NoError(t, err)
+
+		start := time.Now()
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		require.NoError(t, err)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		require.Equal(t, http.StatusRequestTimeout, resp.StatusCode, string(body))
+		require.Contains(t, string(body), "Timed out reading request body")
+		require.True(t, resp.Close)
+		require.GreaterOrEqual(t, time.Since(start), 900*time.Millisecond)
+		require.Less(t, time.Since(start), 5*time.Second)
+	})
+
+	t.Run("oversized_upgrade_body_returns_413", func(t *testing.T) {
+		addr, stop := newServer(t, 64)
+		defer stop()
+
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		require.NoError(t, err)
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+		oversized := `{"model":"claude-sonnet-4-5","padding":"` + string(bytes.Repeat([]byte("a"), 256)) + `"}`
+		rawReq := "POST /v1/messages HTTP/1.1\r\n" +
+			"Host: test\r\n" +
+			"Connection: Upgrade, HTTP2-Settings\r\n" +
+			"Upgrade: h2c\r\n" +
+			"HTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n" +
+			"Content-Type: application/json\r\n" +
+			"Content-Length: " + strconv.Itoa(len(oversized)) + "\r\n" +
+			"\r\n" +
+			oversized
+		_, err = io.WriteString(conn, rawReq)
+		require.NoError(t, err)
+
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		require.NoError(t, err)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		require.Equal(t, http.StatusRequestEntityTooLarge, resp.StatusCode, string(body))
+		require.Contains(t, string(body), pkghttputil.RequestBodyTooLargeClientMessage)
+	})
+}

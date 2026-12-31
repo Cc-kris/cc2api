@@ -10,11 +10,12 @@ import (
 // RejectRequestBodyReadError handles early ingress termination before the route
 // handler runs. Cancelled clients have no response body and an uncommitted
 // response is marked 499, matching the gateway handler's cancellation path.
-// A read deadline on HTTP/1 also cancels the request context; timeouts are left
-// to AbortWithRequestBodyReadFailure (408).
+// Deterministic failures (413 max bytes, 408 read timeout, Content-Encoding
+// decode errors) always take precedence over a canceled request context so
+// HTTP/1 deadline cancellation or body-close drain cannot mask them as 499.
 func RejectRequestBodyReadError(c *gin.Context, component string, err error) bool {
-	if err != nil && c != nil && c.Request != nil && c.Request.Context().Err() != nil && !httputil.IsRequestBodyReadTimeout(err) {
-		logRequestBodyReadFailure(c, component, httputil.DescribeRequestBodyReadFailure(c.Request, err))
+	if err != nil && c != nil && c.Request != nil && c.Request.Context().Err() != nil && !httputil.IsDeterministicRequestBodyReadError(err) {
+		LogRequestBodyReadFailure(c, component, httputil.DescribeRequestBodyReadFailure(c.Request, err))
 		if c.Writer != nil && !c.Writer.Written() {
 			c.Status(httputil.StatusClientClosedRequest)
 		}
@@ -30,12 +31,14 @@ func RejectRequestBodyReadError(c *gin.Context, component string, err error) boo
 func AbortWithRequestBodyReadFailure(c *gin.Context, component string, err error) {
 	failure := httputil.DescribeRequestBodyReadFailure(c.Request, err)
 	if failure.Kind != httputil.RequestBodyReadErrorMaxBytes {
-		logRequestBodyReadFailure(c, component, failure)
+		LogRequestBodyReadFailure(c, component, failure)
 	}
 	c.AbortWithStatusJSON(failure.Status, gin.H{"error": gin.H{"type": "invalid_request_error", "message": failure.Message}})
 }
 
-func logRequestBodyReadFailure(c *gin.Context, component string, failure httputil.RequestBodyReadFailure) {
+// LogRequestBodyReadFailure emits the payload-free structured warning for a
+// classified request body read failure with its component label.
+func LogRequestBodyReadFailure(c *gin.Context, component string, failure httputil.RequestBodyReadFailure) {
 	fields := append([]zap.Field{zap.String("component", component)}, failure.LogFields()...)
 	logger.FromContext(c.Request.Context()).Warn("read request body failed", fields...)
 }

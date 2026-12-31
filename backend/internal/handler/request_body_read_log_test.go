@@ -354,6 +354,78 @@ func TestRequestBodyReadClassificationAcrossSixNewlyWiredHandlers(t *testing.T) 
 				require.Contains(t, rec.Body.String(), pkghttputil.RequestBodyTooLargeClientMessage)
 				require.Empty(t, logs.All())
 			})
+
+			// 4. Truncated body (uncanceled ctx) returns 400 and logs truncated_body.
+			t.Run("truncated_body", func(t *testing.T) {
+				log, logs := newObservedLogger(t)
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				body := io.MultiReader(strings.NewReader(`{"secret":"payload"`), iotest.ErrReader(io.ErrUnexpectedEOF))
+				req := httptest.NewRequest(http.MethodPost, h.path, body).
+					WithContext(logger.IntoContext(context.Background(), log))
+				req.ContentLength = 4096
+				c.Request = req
+				c.Set(string(middleware.ContextKeyAPIKey), h.apiKey)
+				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+
+				h.invoke(c)
+
+				require.Equal(t, http.StatusBadRequest, c.Writer.Status(), rec.Body.String())
+				require.Contains(t, rec.Body.String(), "Failed to read request body")
+				entries := logs.All()
+				require.Len(t, entries, 1)
+				fields := entries[0].ContextMap()
+				require.Equal(t, pkghttputil.RequestBodyReadErrorTruncated, fields["error_kind"])
+				require.NotContains(t, fmt.Sprint(fields), "secret")
+			})
+
+			// 5. Unsupported Content-Encoding returns 400 and logs unsupported_content_encoding.
+			t.Run("unsupported_content_encoding", func(t *testing.T) {
+				log, logs := newObservedLogger(t)
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				req := httptest.NewRequest(http.MethodPost, h.path, strings.NewReader(`{"secret":"payload"}`)).
+					WithContext(logger.IntoContext(context.Background(), log))
+				req.Header.Set("Content-Encoding", "br")
+				c.Request = req
+				c.Set(string(middleware.ContextKeyAPIKey), h.apiKey)
+				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+
+				h.invoke(c)
+
+				require.Equal(t, http.StatusBadRequest, c.Writer.Status(), rec.Body.String())
+				require.Contains(t, rec.Body.String(), "Failed to read request body")
+				entries := logs.All()
+				require.Len(t, entries, 1)
+				fields := entries[0].ContextMap()
+				require.Equal(t, pkghttputil.RequestBodyReadErrorUnsupportedContentEncoding, fields["error_kind"])
+				require.Equal(t, "other", fields["content_encoding"])
+				require.NotContains(t, fmt.Sprint(fields), "secret")
+			})
+
+			// 6. Corrupt gzip body returns 400 and logs decode_content_encoding.
+			t.Run("decode_content_encoding", func(t *testing.T) {
+				log, logs := newObservedLogger(t)
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				req := httptest.NewRequest(http.MethodPost, h.path, strings.NewReader("not-valid-gzip-secret")).
+					WithContext(logger.IntoContext(context.Background(), log))
+				req.Header.Set("Content-Encoding", "gzip")
+				c.Request = req
+				c.Set(string(middleware.ContextKeyAPIKey), h.apiKey)
+				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+
+				h.invoke(c)
+
+				require.Equal(t, http.StatusBadRequest, c.Writer.Status(), rec.Body.String())
+				require.Contains(t, rec.Body.String(), "Failed to read request body")
+				entries := logs.All()
+				require.Len(t, entries, 1)
+				fields := entries[0].ContextMap()
+				require.Equal(t, pkghttputil.RequestBodyReadErrorDecodeContentEncoding, fields["error_kind"])
+				require.Equal(t, "gzip", fields["content_encoding"])
+				require.NotContains(t, fmt.Sprint(fields), "secret")
+			})
 		})
 	}
 }

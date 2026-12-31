@@ -4,6 +4,7 @@ package routes
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -34,6 +35,20 @@ func (r compositeCancelOnReadErr) Read([]byte) (int, error) {
 	return 0, r.err
 }
 
+type compositeCancelOnCloseBody struct {
+	io.Reader
+	cancel context.CancelFunc
+	closed bool
+}
+
+func (b *compositeCancelOnCloseBody) Close() error {
+	b.closed = true
+	if b.cancel != nil {
+		b.cancel()
+	}
+	return nil
+}
+
 func TestCompositeRoutingClassifiesRequestBodyReadFailures(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	deadlineErr := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
@@ -49,14 +64,27 @@ func TestCompositeRoutingClassifiesRequestBodyReadFailures(t *testing.T) {
 	}
 
 	endpoints := []struct {
-		name string
-		mw   gin.HandlerFunc
-		path string
+		name          string
+		mw            gin.HandlerFunc
+		path          string
+		anthropicWrap bool
 	}{
 		{
-			name: "composite_json",
+			name: "composite_responses",
 			mw:   resolveCompositeJSON(nil, service.CompositeRouteEndpointResponses, func(c *gin.Context) { c.Status(http.StatusOK) }),
 			path: "/v1/responses",
+		},
+		{
+			name:          "composite_messages",
+			mw:            resolveCompositeJSON(nil, service.CompositeRouteEndpointMessages, func(c *gin.Context) { c.Status(http.StatusOK) }),
+			path:          "/v1/messages",
+			anthropicWrap: true,
+		},
+		{
+			name:          "composite_count_tokens",
+			mw:            resolveCompositeJSON(nil, service.CompositeRouteEndpointCountTokens, func(c *gin.Context) { c.Status(http.StatusOK) }),
+			path:          "/v1/messages/count_tokens",
+			anthropicWrap: true,
 		},
 		{
 			name: "composite_images",
@@ -68,31 +96,32 @@ func TestCompositeRoutingClassifiesRequestBodyReadFailures(t *testing.T) {
 	for _, ep := range endpoints {
 		t.Run(ep.name, func(t *testing.T) {
 			for _, tc := range []struct {
-				name       string
-				readErr    error
-				cancelCtx  bool
-				wantStatus int
-				wantBody   string
-				wantKind   string
-				wantLog    bool
+				name          string
+				readErr       error
+				cancelOnRead  bool
+				cancelOnClose bool
+				wantStatus    int
+				wantBody      string
+				wantKind      string
+				wantLog       bool
 			}{
 				{
-					name:       "http1_read_timeout_wins_over_ctx_cancel",
-					readErr:    deadlineErr,
-					cancelCtx:  true,
-					wantStatus: http.StatusRequestTimeout,
-					wantBody:   "Timed out reading request body",
-					wantKind:   pkghttputil.RequestBodyReadErrorTimeout,
-					wantLog:    true,
+					name:         "http1_read_timeout_wins_over_ctx_cancel",
+					readErr:      deadlineErr,
+					cancelOnRead: true,
+					wantStatus:   http.StatusRequestTimeout,
+					wantBody:     "Timed out reading request body",
+					wantKind:     pkghttputil.RequestBodyReadErrorTimeout,
+					wantLog:      true,
 				},
 				{
-					name:       "client_disconnect_returns_empty_499",
-					readErr:    io.ErrUnexpectedEOF,
-					cancelCtx:  true,
-					wantStatus: pkghttputil.StatusClientClosedRequest,
-					wantBody:   "",
-					wantKind:   pkghttputil.RequestBodyReadErrorClientDisconnect,
-					wantLog:    true,
+					name:         "client_disconnect_returns_empty_499",
+					readErr:      io.ErrUnexpectedEOF,
+					cancelOnRead: true,
+					wantStatus:   pkghttputil.StatusClientClosedRequest,
+					wantBody:     "",
+					wantKind:     pkghttputil.RequestBodyReadErrorClientDisconnect,
+					wantLog:      true,
 				},
 				{
 					name:       "max_bytes_returns_local_413_without_log",
@@ -102,12 +131,37 @@ func TestCompositeRoutingClassifiesRequestBodyReadFailures(t *testing.T) {
 					wantLog:    false,
 				},
 				{
+					name:         "max_bytes_wins_over_canceled_context",
+					readErr:      &http.MaxBytesError{Limit: 1024},
+					cancelOnRead: true,
+					wantStatus:   http.StatusRequestEntityTooLarge,
+					wantBody:     pkghttputil.RequestBodyTooLargeClientMessage,
+					wantLog:      false,
+				},
+				{
+					name:          "max_bytes_preserved_when_close_cancels_context",
+					readErr:       &http.MaxBytesError{Limit: 1024},
+					cancelOnClose: true,
+					wantStatus:    http.StatusRequestEntityTooLarge,
+					wantBody:      pkghttputil.RequestBodyTooLargeClientMessage,
+					wantLog:       false,
+				},
+				{
 					name:       "truncated_body_returns_400",
 					readErr:    io.ErrUnexpectedEOF,
 					wantStatus: http.StatusBadRequest,
 					wantBody:   "Failed to read request body",
 					wantKind:   pkghttputil.RequestBodyReadErrorTruncated,
 					wantLog:    true,
+				},
+				{
+					name:          "truncated_body_preserved_when_close_cancels_context",
+					readErr:       io.ErrUnexpectedEOF,
+					cancelOnClose: true,
+					wantStatus:    http.StatusBadRequest,
+					wantBody:      "Failed to read request body",
+					wantKind:      pkghttputil.RequestBodyReadErrorTruncated,
+					wantLog:       true,
 				},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -121,20 +175,41 @@ func TestCompositeRoutingClassifiesRequestBodyReadFailures(t *testing.T) {
 					ctx, cancel := context.WithCancel(logger.IntoContext(context.Background(), zap.New(core)))
 					defer cancel()
 					failing := iotest.ErrReader(tc.readErr)
-					if tc.cancelCtx {
+					if tc.cancelOnRead {
 						failing = compositeCancelOnReadErr{err: tc.readErr, cancel: cancel}
 					}
-					body := io.MultiReader(strings.NewReader(`{"model":"secret-payload"`), failing)
-					req := httptest.NewRequest(http.MethodPost, ep.path, body).WithContext(ctx)
+					bodyReader := io.MultiReader(strings.NewReader(`{"model":"secret-payload"`), failing)
+					req := httptest.NewRequest(http.MethodPost, ep.path, nil).WithContext(ctx)
+					var closeBody *compositeCancelOnCloseBody
+					if tc.cancelOnClose {
+						closeBody = &compositeCancelOnCloseBody{Reader: bodyReader, cancel: cancel}
+						req.Body = closeBody
+					} else {
+						req.Body = io.NopCloser(bodyReader)
+					}
 					req.ContentLength = 2048
 					rec := httptest.NewRecorder()
 					router.ServeHTTP(rec, req)
 
+					if closeBody != nil {
+						require.True(t, closeBody.closed)
+					}
 					require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
 					if tc.wantBody == "" {
 						require.Empty(t, rec.Body.String())
 					} else {
-						require.Contains(t, rec.Body.String(), tc.wantBody)
+						var payload map[string]any
+						require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+						if ep.anthropicWrap {
+							require.Equal(t, "error", payload["type"], "Anthropic composite endpoint must keep top-level type=error")
+						} else {
+							_, hasTopType := payload["type"]
+							require.False(t, hasTopType, "OpenAI composite endpoint must not add Anthropic top-level type")
+						}
+						errObj, ok := payload["error"].(map[string]any)
+						require.True(t, ok)
+						require.Equal(t, "invalid_request_error", errObj["type"])
+						require.Equal(t, tc.wantBody, errObj["message"])
 					}
 					entries := logs.All()
 					if !tc.wantLog {

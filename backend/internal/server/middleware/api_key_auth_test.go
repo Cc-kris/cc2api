@@ -6,8 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"syscall"
 	"testing"
 	"time"
 
@@ -67,11 +70,94 @@ func TestAPIKeyAuthLookupFailureWhenClientGoneReturns499(t *testing.T) {
 					entries := logs.All()
 					require.Len(t, entries, 1)
 					require.Equal(t, "api key lookup failed", entries[0].Message)
-					require.Contains(t, entries[0].ContextMap()["error"], "db unavailable")
+					fields := entries[0].ContextMap()
+					require.Equal(t, "lookup_error", fields["error_kind"])
+					require.Contains(t, fields["error_summary"], "db unavailable")
 				} else {
 					require.Empty(t, logs.All())
 				}
 				cancel()
+			}
+		})
+	}
+}
+
+func TestAPIKeyAuthLookupFailureSanitizesRawIPAndCredentialsInLogs(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+
+	cases := []struct {
+		name         string
+		repoErr      error
+		wantKind     string
+		wantSQLState string
+		wantSummary  string
+		forbidden    []string
+	}{
+		{
+			name: "ipv4_socket_address_stripped",
+			repoErr: &net.OpError{
+				Op:   "dial",
+				Net:  "tcp",
+				Addr: &net.TCPAddr{IP: net.IPv4(10, 20, 30, 40), Port: 5432},
+				Err:  syscall.ECONNREFUSED,
+			},
+			wantKind:    "connection_refused",
+			wantSummary: "connection refused",
+			forbidden:   []string{"10.20.30.40", "5432"},
+		},
+		{
+			name:         "dsn_ipv6_and_sqlstate_sanitized",
+			repoErr:      errors.New("connect postgres://admin:supersecret@db.internal:5432/sub2api via [2001:db8::1]:5432 failed (SQLSTATE 08006)"),
+			wantKind:     "db_error",
+			wantSQLState: "08006",
+			wantSummary:  "SQLSTATE 08006",
+			forbidden:    []string{"supersecret", "db.internal", "2001:db8", "5432"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &stubApiKeyRepo{getByKey: func(context.Context, string) (*service.APIKey, error) {
+				return nil, tc.repoErr
+			}}
+			svc := service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg)
+
+			for _, mwCase := range []struct {
+				name string
+				mw   gin.HandlerFunc
+			}{
+				{name: "openai_anthropic", mw: gin.HandlerFunc(NewAPIKeyAuthMiddleware(svc, nil, cfg))},
+				{name: "google", mw: APIKeyAuthWithSubscriptionGoogle(svc, nil, cfg)},
+			} {
+				t.Run(mwCase.name, func(t *testing.T) {
+					core, logs := observer.New(zap.WarnLevel)
+					ctx := logger.IntoContext(context.Background(), zap.New(core))
+					r := gin.New()
+					r.Use(mwCase.mw)
+					r.GET("/t", func(c *gin.Context) { c.Status(http.StatusOK) })
+					w := httptest.NewRecorder()
+					req := httptest.NewRequest(http.MethodGet, "/t", nil).WithContext(ctx)
+					req.Header.Set("x-api-key", "sk-test-key")
+					req.Header.Set("x-goog-api-key", "sk-test-key")
+					r.ServeHTTP(w, req)
+
+					require.Equal(t, http.StatusInternalServerError, w.Code)
+					entries := logs.All()
+					require.Len(t, entries, 1)
+					require.Equal(t, "api key lookup failed", entries[0].Message)
+					fields := entries[0].ContextMap()
+					require.Equal(t, tc.wantKind, fields["error_kind"])
+					require.Contains(t, fields["error_summary"], tc.wantSummary)
+					if tc.wantSQLState != "" {
+						require.Equal(t, tc.wantSQLState, fields["sql_state"])
+					}
+					require.NotContains(t, fields, "error", "raw zap.Error must not be logged")
+					rendered := entries[0].Message + " " + fmt.Sprint(fields)
+					for _, secret := range tc.forbidden {
+						require.NotContains(t, rendered, secret)
+					}
+				})
 			}
 		})
 	}

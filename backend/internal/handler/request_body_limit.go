@@ -12,11 +12,11 @@ import (
 // handleRequestBodyReadError handles client cancellation before callers
 // classify malformed or oversized request bodies.
 //
-// A read deadline on HTTP/1 also cancels the request context, so a body read
-// timeout is left to requestBodyReadFailure (408) instead of being reported as
-// a client that went away (499).
+// Deterministic failures (413 max bytes, 408 read timeout, Content-Encoding
+// decode errors) are left to requestBodyReadFailure instead of being reported
+// as a client that went away (499).
 func handleRequestBodyReadError(c *gin.Context, reqLog *zap.Logger, err error) bool {
-	if err != nil && !pkghttputil.IsRequestBodyReadTimeout(err) && failoverClientGone(c) {
+	if err != nil && !pkghttputil.IsDeterministicRequestBodyReadError(err) && failoverClientGone(c) {
 		logRequestBodyReadFailure(reqLog, pkghttputil.DescribeRequestBodyReadFailure(c.Request, err))
 		if c != nil && c.Writer != nil && !c.Writer.Written() {
 			c.Status(statusClientClosedRequest)
