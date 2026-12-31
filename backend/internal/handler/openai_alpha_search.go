@@ -160,12 +160,13 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 					upstreamEndpoint = "/backend-api/codex/alpha/search"
 				}
 			}
+			usageResult := result.CloneForUsageRecord(account)
 			input := &service.OpenAIRecordUsageInput{
-				Result: result, APIKey: apiKey, User: apiKey.User, Account: account, Subscription: subscription,
+				Result: usageResult, APIKey: apiKey, User: apiKey.User, Account: account, Subscription: subscription,
 				InboundEndpoint: GetInboundEndpoint(c), UpstreamEndpoint: upstreamEndpoint,
 				UserAgent: c.GetHeader("User-Agent"), IPAddress: middleware.SecurityClientIP(c),
 				SessionID: service.ExtractClientSessionID(c), RequestPayloadHash: service.HashUsageRequestPayload(body),
-				APIKeyService: h.apiKeyService, ChannelUsageFields: mapping.ToUsageFields(model, result.UpstreamModel),
+				APIKeyService: h.apiKeyService, ChannelUsageFields: mapping.ToUsageFields(model, usageResult.UpstreamModel),
 				RequestedPublicModel: compositeRequestedPublicModel(apiKey, model),
 				AlphaSearchQuote:     quote,
 			}

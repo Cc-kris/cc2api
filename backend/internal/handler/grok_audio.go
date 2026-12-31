@@ -215,6 +215,11 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
 		}
+		if errors.Is(err, pkghttputil.ErrRequestBodyMemoryBudget) {
+			setOpsRequestBodyDiagnostics(c, err, time.Since(readStart))
+			middleware2.RejectRequestBodyMemoryOverload(c, err)
+			return
+		}
 		bodyLog := requestLogger(c, "handler.openai_gateway.grok_voice", zap.String("endpoint", endpoint))
 		status, message := classifyGrokVoiceBodyReadFailure(c, bodyLog, err, time.Since(readStart))
 		h.errorResponse(c, status, "invalid_request_error", message)
@@ -528,6 +533,7 @@ func (h *OpenAIGatewayHandler) recordGrokVoiceUsage(
 		ChannelMappedModel: model,
 	}
 	upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+	usageResult := result.CloneForUsageRecord(account)
 	var userID int64
 	if apiKey.User != nil {
 		userID = apiKey.User.ID
@@ -535,7 +541,7 @@ func (h *OpenAIGatewayHandler) recordGrokVoiceUsage(
 
 	h.submitMandatoryUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 		if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-			Result:                 result,
+			Result:                 usageResult,
 			APIKey:                 apiKey,
 			User:                   apiKey.User,
 			Account:                account,

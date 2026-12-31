@@ -417,13 +417,18 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		stampOpenAIUsageAudit(c, result)
 		usageSessionID := service.ExtractClientSessionID(c)
 		cyberBlocked := service.GetOpsCyberPolicy(c) != nil
-		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(ctx context.Context) {
+		usageResult := result.CloneForUsageRecord(account)
+		upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+		channelUsageFields := channelMapping.ToUsageFields(reqModel, usageResult.UpstreamModel)
+		requestedPublicModel := compositeRequestedPublicModel(apiKey, reqModel)
+		clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
+		h.submitOpenAIUsageRecordTask(c.Request.Context(), usageResult, func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-				Result:                 result,
+				Result:                 usageResult,
 				APIKey:                 apiKey,
 				User:                   apiKey.User,
 				Account:                account,
-				UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
+				UpstreamCostMultiplier: upstreamCostMultiplier,
 				Subscription:           subscription,
 				InboundEndpoint:        inboundEndpoint,
 				UpstreamEndpoint:       upstreamEndpoint,
@@ -431,9 +436,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				IPAddress:              clientIP,
 				SessionID:              usageSessionID,
 				APIKeyService:          h.apiKeyService,
-				ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
-				RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
-				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+				ChannelUsageFields:     channelUsageFields,
+				RequestedPublicModel:   requestedPublicModel,
+				UpstreamAttempts:       clonedAttempts,
 				CyberBlocked:           cyberBlocked,
 			}); err != nil {
 				logger.L().With(

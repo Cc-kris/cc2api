@@ -57,6 +57,8 @@ func TestDescribeRequestBodyReadFailure(t *testing.T) {
 		{"net closed", context.Background(), net.ErrClosed, RequestBodyReadErrorClientDisconnect, StatusClientClosedRequest},
 		{"http2 client disconnected", context.Background(), errors.New("client disconnected"), RequestBodyReadErrorClientDisconnect, StatusClientClosedRequest},
 		{"max bytes wins over canceled ctx", canceledCtx, &RequestBodyReadError{Err: &http.MaxBytesError{Limit: 64}}, RequestBodyReadErrorMaxBytes, http.StatusRequestEntityTooLarge},
+		{"memory budget wins over canceled ctx", canceledCtx, &RequestBodyReadError{Err: ErrRequestBodyMemoryBudget}, RequestBodyReadErrorMemoryBudget, http.StatusServiceUnavailable},
+		{"memory budget during gzip decode", canceledCtx, fmt.Errorf(`decode Content-Encoding "gzip": %w`, ErrRequestBodyMemoryBudget), RequestBodyReadErrorMemoryBudget, http.StatusServiceUnavailable},
 		{"decode wins over canceled ctx", canceledCtx, errors.New(`decode Content-Encoding "gzip": unexpected EOF`), RequestBodyReadErrorDecodeContentEncoding, http.StatusBadRequest},
 		{"truncated body", context.Background(), &RequestBodyReadError{Err: io.ErrUnexpectedEOF}, RequestBodyReadErrorTruncated, http.StatusBadRequest},
 		{"http2 short body", context.Background(), errors.New("request declared a Content-Length of 10 but only wrote 3 bytes"), RequestBodyReadErrorTruncated, http.StatusBadRequest},

@@ -826,16 +826,21 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
 		stampForwardUsageAudit(c, result)
 		usageSessionID := service.ExtractClientSessionID(c)
+		usageResult := result.CloneForUsageRecord(account)
+		upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+		channelUsageFields := channelMapping.ToUsageFields(reqModel, usageResult.UpstreamModel)
+		requestedPublicModel := compositeRequestedPublicModel(apiKey, reqModel)
+		clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
 		h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 			// 长上下文阶梯由目录数据驱动（*_above_XXXk_tokens，整请求按高档价），统一在计费路径内生效，
 			// 入口不再声明写死的 200K/2x 边际规则（V03-T11，上游 530fb20f2）。
 			if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
-				Result:                 result,
+				Result:                 usageResult,
 				QuotaPlatform:          quotaPlatform,
 				APIKey:                 apiKey,
 				User:                   apiKey.User,
 				Account:                account,
-				UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
+				UpstreamCostMultiplier: upstreamCostMultiplier,
 				Subscription:           subscription,
 				InboundEndpoint:        inboundEndpoint,
 				UpstreamEndpoint:       upstreamEndpoint,
@@ -845,9 +850,9 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				RequestPayloadHash:     requestPayloadHash,
 				ForceCacheBilling:      fs.ForceCacheBilling,
 				APIKeyService:          h.apiKeyService,
-				ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
-				RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
-				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+				ChannelUsageFields:     channelUsageFields,
+				RequestedPublicModel:   requestedPublicModel,
+				UpstreamAttempts:       clonedAttempts,
 			}); err != nil {
 				logger.L().With(
 					zap.String("component", "handler.gemini_v1beta.models"),

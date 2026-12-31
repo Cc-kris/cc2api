@@ -251,3 +251,112 @@ func TestCompositeRoutingClassifiesRequestBodyReadFailures(t *testing.T) {
 		})
 	}
 }
+
+type stubCompositeGateway struct {
+	platform string
+}
+
+func (g stubCompositeGateway) ResolveCompositeRoute(ctx context.Context, key *service.APIKey, model, endpoint string) (context.Context, error) {
+	return service.WithCompositeRouteDecision(ctx, *key.GroupID, model, service.CompositeRouteDecision{
+		Matched:        true,
+		TargetPlatform: g.platform,
+		UpstreamModel:  model,
+		Source:         "route",
+	}), nil
+}
+
+func TestCompositeRoutingPrereadBodyZeroDoubleChargeAndMemoryOverload(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	groupID := int64(801)
+	key := &service.APIKey{
+		ID: 1, UserID: 1, GroupID: &groupID,
+		Group: &service.Group{
+			ID:                   groupID,
+			Platform:             service.PlatformComposite,
+			Status:               service.StatusActive,
+			AllowImageGeneration: true,
+		},
+	}
+
+	// Budget holds slightly more than one copy of the payload (including EOF probe),
+	// so a second reservation in the downstream handler would fail with 503 if
+	// composite routing did not hand off *pkghttputil.PrereadBody.
+	payload := `{"model":"gpt-5.4","padding":"` + strings.Repeat("x", 600) + `"}`
+	budgetLimit := int64(len(payload) + 32)
+	for _, tc := range []struct {
+		name     string
+		path     string
+		endpoint string
+		images   bool
+	}{
+		{name: "json_messages", path: "/v1/messages", endpoint: service.CompositeRouteEndpointMessages},
+		{name: "json_responses", path: "/v1/responses", endpoint: service.CompositeRouteEndpointResponses},
+		{name: "images_generations", path: "/v1/images/generations", endpoint: service.CompositeRouteEndpointImages, images: true},
+	} {
+		t.Run(tc.name+"/zero_double_charge", func(t *testing.T) {
+			budget := pkghttputil.NewBodyMemoryBudget(budgetLimit)
+			var downstreamBody []byte
+			var sawPreread bool
+			next := func(c *gin.Context) {
+				_, sawPreread = c.Request.Body.(*pkghttputil.PrereadBody)
+				got, err := pkghttputil.ReadLenientJSONRequestBodyWithPrealloc(c.Request, 4096)
+				require.NoError(t, err)
+				downstreamBody = got
+				c.Status(http.StatusOK)
+			}
+			var mw gin.HandlerFunc
+			if tc.images {
+				mw = resolveCompositeImages(stubCompositeGateway{platform: service.PlatformOpenAI}, next)
+			} else {
+				mw = resolveCompositeJSON(stubCompositeGateway{platform: service.PlatformOpenAI}, tc.endpoint, next)
+			}
+			router := gin.New()
+			router.POST(tc.path, servermiddleware.RequestBodyLimit(4096, budget), func(c *gin.Context) {
+				c.Set(string(servermiddleware.ContextKeyAPIKey), key)
+				c.Next()
+			}, mw)
+
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.True(t, sawPreread, "composite middleware must hand off *pkghttputil.PrereadBody")
+			require.Equal(t, payload, string(downstreamBody))
+		})
+
+		t.Run(tc.name+"/memory_budget_overload_returns_503", func(t *testing.T) {
+			budget := pkghttputil.NewBodyMemoryBudget(32)
+			var mw gin.HandlerFunc
+			if tc.images {
+				mw = resolveCompositeImages(stubCompositeGateway{platform: service.PlatformOpenAI}, func(c *gin.Context) {
+					t.Fatal("next handler must not run on budget exhaustion")
+				})
+			} else {
+				mw = resolveCompositeJSON(stubCompositeGateway{platform: service.PlatformOpenAI}, tc.endpoint, func(c *gin.Context) {
+					t.Fatal("next handler must not run on budget exhaustion")
+				})
+			}
+			router := gin.New()
+			router.POST(tc.path, servermiddleware.RequestBodyLimit(4096, budget), func(c *gin.Context) {
+				c.Set(string(servermiddleware.ContextKeyAPIKey), key)
+				c.Next()
+			}, mw)
+
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+			require.Equal(t, "1", rec.Header().Get("Retry-After"))
+			require.Contains(t, rec.Body.String(), "Request body buffering capacity is exhausted")
+			if tc.endpoint == service.CompositeRouteEndpointMessages {
+				var resp map[string]any
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+				require.Equal(t, "error", resp["type"])
+			}
+		})
+	}
+}

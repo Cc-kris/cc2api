@@ -75,7 +75,7 @@ func resolveCompositeJSON(gateway compositeGateway, endpoint string, next gin.Ha
 			return
 		}
 		c.Request = c.Request.WithContext(ctx)
-		c.Request.Body = io.NopCloser(bytes.NewReader(data))
+		c.Request.Body = pkghttputil.NewPrereadBody(data)
 		c.Request.ContentLength = int64(len(data))
 		next(c)
 	}
@@ -131,7 +131,7 @@ func resolveCompositeImages(gateway compositeGateway, next gin.HandlerFunc) gin.
 			return
 		}
 		c.Request = c.Request.WithContext(ctx)
-		c.Request.Body = io.NopCloser(bytes.NewReader(data))
+		c.Request.Body = pkghttputil.NewPrereadBody(data)
 		c.Request.ContentLength = int64(len(data))
 		next(c)
 	}
@@ -224,6 +224,9 @@ func abortCompositeBodyReadFailure(c *gin.Context, endpoint string, err error, f
 			c.Status(pkghttputil.StatusClientClosedRequest)
 		}
 		c.Abort()
+		return
+	}
+	if middleware.RejectRequestBodyMemoryOverload(c, err) {
 		return
 	}
 	if failure.Kind != pkghttputil.RequestBodyReadErrorMaxBytes {

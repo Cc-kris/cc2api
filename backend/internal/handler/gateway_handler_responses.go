@@ -180,14 +180,19 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
 		upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
 		usageSessionID := service.ExtractClientSessionID(c)
+		usageResult := result.CloneForUsageRecord(account)
+		upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+		channelUsageFields := channelMapping.ToUsageFields(reqModel, usageResult.UpstreamModel)
+		requestedPublicModel := compositeRequestedPublicModel(apiKey, reqModel)
+		clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
 		h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
-				Result:                 result,
+				Result:                 usageResult,
 				QuotaPlatform:          quotaPlatform,
 				APIKey:                 apiKey,
 				User:                   apiKey.User,
 				Account:                account,
-				UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
+				UpstreamCostMultiplier: upstreamCostMultiplier,
 				Subscription:           subscription,
 				InboundEndpoint:        inboundEndpoint,
 				UpstreamEndpoint:       upstreamEndpoint,
@@ -197,9 +202,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				RequestPayloadHash:     requestPayloadHash,
 				ForceCacheBilling:      forceCacheBilling,
 				APIKeyService:          h.apiKeyService,
-				ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
-				RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
-				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+				ChannelUsageFields:     channelUsageFields,
+				RequestedPublicModel:   requestedPublicModel,
+				UpstreamAttempts:       clonedAttempts,
 			}); err != nil {
 				reqLog.Error("gateway.responses.record_usage_failed",
 					zap.Int64("account_id", account.ID),

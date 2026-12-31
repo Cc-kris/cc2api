@@ -227,9 +227,11 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 	}
 
 	// output_config.effort: Claude API 的推理强度控制参数
-	parsed.OutputEffort = strings.TrimSpace(gjson.Get(jsonStr, "output_config.effort").String())
+	// Zero-copy gjson strings alias body; clone persistent scalars so queued
+	// billing/routing metadata never pins the full request buffer in memory.
+	parsed.OutputEffort = strings.Clone(strings.TrimSpace(gjson.Get(jsonStr, "output_config.effort").String()))
 	if protocol == domain.PlatformAnthropic {
-		parsed.Speed = strings.ToLower(strings.TrimSpace(gjson.Get(jsonStr, "speed").String()))
+		parsed.Speed = strings.Clone(strings.ToLower(strings.TrimSpace(gjson.Get(jsonStr, "speed").String())))
 	}
 
 	// max_tokens: 仅接受整数值
