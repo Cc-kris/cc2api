@@ -401,7 +401,7 @@ func TestNotifyAccountQuotaRecoversReaderPanic(t *testing.T) {
 		panic("quota reader failure")
 	})
 	snapshot := snapshotAccountQuotaNotify(&Account{ID: 41}, 1, nil)
-	require.NotPanics(t, func() { notifyAccountQuota(s, snapshot) })
+	require.NotPanics(t, func() { notifyAccountQuota(context.Background(), s, snapshot) })
 	require.True(t, called)
 }
 

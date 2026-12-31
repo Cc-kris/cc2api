@@ -67,6 +67,7 @@ type BalanceNotifyService struct {
 	accountRepo              AccountQuotaReader
 	balanceLowUserRepo       BalanceLowNotifyRepository
 	notificationEmailService *NotificationEmailService
+	usageNotifications       *usageNotificationWorker
 }
 
 // NewBalanceNotifyService creates a new BalanceNotifyService.
@@ -76,6 +77,7 @@ func NewBalanceNotifyService(emailService *EmailService, settingRepo SettingRepo
 		settingRepo:        settingRepo,
 		accountRepo:        accountRepo,
 		balanceLowUserRepo: balanceLowUserRepo,
+		usageNotifications: newUsageNotificationWorker(),
 	}
 }
 
@@ -120,6 +122,9 @@ func (s *BalanceNotifyService) ScanBalanceLowUsers(ctx context.Context) (Balance
 	}
 	siteName := s.getSiteName(ctx)
 	for _, user := range users {
+		if ctx.Err() != nil {
+			return stats, ctx.Err()
+		}
 		marked, err := s.balanceLowUserRepo.MarkBalanceLowNotified(ctx, user.ID)
 		if err != nil {
 			slog.Error("mark balance low notified failed", "user_id", user.ID, "error", err)
@@ -133,7 +138,7 @@ func (s *BalanceNotifyService) ScanBalanceLowUsers(ctx context.Context) (Balance
 		if email == "" {
 			continue
 		}
-		s.sendBalanceLowEmails([]string{email}, user.ID, user.Username, email, user.Balance, threshold, siteName, rechargeURL)
+		s.sendBalanceLowEmails(ctx, []string{email}, user.ID, user.Username, email, user.Balance, threshold, siteName, rechargeURL)
 		stats.Sent++
 	}
 	return stats, nil
@@ -228,7 +233,7 @@ func (s *BalanceNotifyService) CheckAccountQuotaAfterIncrement(ctx context.Conte
 	if account == nil || cost <= 0 {
 		return
 	}
-	s.checkAccountQuotaNotification(ctx, snapshotAccountQuotaNotify(account, cost, quotaState), s.asyncSendQuotaAlert)
+	s.checkAccountQuotaNotification(ctx, snapshotAccountQuotaNotify(account, cost, quotaState), s.quotaAlertSenderForContext(ctx))
 }
 
 func (s *BalanceNotifyService) checkAccountQuotaNotification(ctx context.Context, snapshot accountQuotaNotifySnapshot, send quotaAlertSender) {
@@ -272,16 +277,12 @@ func checkQuotaDimCrossings(account accountQuotaNotifyIdentity, dims []quotaDim,
 	}
 }
 
-// asyncSendQuotaAlert sends quota alert email in a goroutine with panic recovery.
-func (s *BalanceNotifyService) asyncSendQuotaAlert(adminEmails []string, accountID int64, accountName, platform string, dim quotaDim, newUsed, effectiveThreshold float64, siteName string) {
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				slog.Error("panic in quota notification", "recover", r)
-			}
-		}()
-		s.sendQuotaAlertEmails(adminEmails, accountID, accountName, platform, dim, newUsed, siteName)
-	}()
+// quotaAlertSenderForContext binds the notification task context and sends inline
+// within the bounded worker without spawning unbounded goroutines.
+func (s *BalanceNotifyService) quotaAlertSenderForContext(ctx context.Context) quotaAlertSender {
+	return func(adminEmails []string, accountID int64, accountName, platform string, dim quotaDim, newUsed, _ float64, siteName string) {
+		s.sendQuotaAlertEmails(ctx, adminEmails, accountID, accountName, platform, dim, newUsed, siteName)
+	}
 }
 
 // getBalanceNotifyConfig reads global balance notification settings.
@@ -375,13 +376,19 @@ func filterVerifiedEmails(entries []NotifyEmailEntry) []string {
 }
 
 // sendEmails sends an email to all recipients with shared timeout and error logging.
-func (s *BalanceNotifyService) sendEmails(recipients []string, subject, body string, logAttrs ...any) {
+func (s *BalanceNotifyService) sendEmails(parent context.Context, recipients []string, subject, body string, logAttrs ...any) {
 	if len(recipients) == 0 {
 		slog.Warn("sendEmails: no recipients", "subject", subject)
 		return
 	}
+	if parent == nil {
+		parent = context.Background()
+	}
 	for _, to := range recipients {
-		ctx, cancel := context.WithTimeout(context.Background(), emailSendTimeout)
+		if parent.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(parent, emailSendTimeout)
 		if err := s.emailService.SendEmail(ctx, to, subject, body); err != nil {
 			attrs := append([]any{"to", to, "error", err}, logAttrs...)
 			slog.Error("failed to send notification", attrs...)
@@ -393,7 +400,13 @@ func (s *BalanceNotifyService) sendEmails(recipients []string, subject, body str
 }
 
 // sendBalanceLowEmails sends balance low notification to all recipients.
-func (s *BalanceNotifyService) sendBalanceLowEmails(recipients []string, userID int64, userName, userEmail string, balance, threshold float64, siteName, rechargeURL string) {
+func (s *BalanceNotifyService) sendBalanceLowEmails(parent context.Context, recipients []string, userID int64, userName, userEmail string, balance, threshold float64, siteName, rechargeURL string) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		return
+	}
 	displayName := userName
 	if displayName == "" {
 		displayName = userEmail
@@ -401,7 +414,10 @@ func (s *BalanceNotifyService) sendBalanceLowEmails(recipients []string, userID 
 	if s.notificationEmailService != nil {
 		fallbackRecipients := make([]string, 0, len(recipients))
 		for _, to := range recipients {
-			ctx, cancel := context.WithTimeout(context.Background(), emailSendTimeout)
+			if parent.Err() != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(parent, emailSendTimeout)
 			err := s.notificationEmailService.Send(ctx, NotificationEmailSendInput{
 				Event:          NotificationEmailEventBalanceLow,
 				RecipientEmail: to,
@@ -433,11 +449,17 @@ func (s *BalanceNotifyService) sendBalanceLowEmails(recipients []string, userID 
 	}
 	subject := fmt.Sprintf("[%s] 余额不足提醒 / Balance Low Alert", sanitizeEmailHeader(siteName))
 	body := s.buildBalanceLowEmailBody(html.EscapeString(displayName), balance, threshold, html.EscapeString(siteName), rechargeURL)
-	s.sendEmails(recipients, subject, body, "user_email", userEmail, "balance", balance)
+	s.sendEmails(parent, recipients, subject, body, "user_email", userEmail, "balance", balance)
 }
 
 // sendQuotaAlertEmails sends quota alert notification to admin emails.
-func (s *BalanceNotifyService) sendQuotaAlertEmails(adminEmails []string, accountID int64, accountName, platform string, dim quotaDim, used float64, siteName string) {
+func (s *BalanceNotifyService) sendQuotaAlertEmails(parent context.Context, adminEmails []string, accountID int64, accountName, platform string, dim quotaDim, used float64, siteName string) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		return
+	}
 	dimLabel := quotaDimLabels[dim.name]
 	if dimLabel == "" {
 		dimLabel = dim.name
@@ -456,7 +478,10 @@ func (s *BalanceNotifyService) sendQuotaAlertEmails(adminEmails []string, accoun
 	if s.notificationEmailService != nil {
 		fallbackRecipients := make([]string, 0, len(adminEmails))
 		for _, to := range adminEmails {
-			ctx, cancel := context.WithTimeout(context.Background(), emailSendTimeout)
+			if parent.Err() != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(parent, emailSendTimeout)
 			err := s.notificationEmailService.Send(ctx, NotificationEmailSendInput{
 				Event:          NotificationEmailEventAccountQuotaAlert,
 				RecipientEmail: to,
@@ -493,7 +518,7 @@ func (s *BalanceNotifyService) sendQuotaAlertEmails(adminEmails []string, accoun
 
 	subject := fmt.Sprintf("[%s] 账号限额告警 / Account Quota Alert - %s", sanitizeEmailHeader(siteName), sanitizeEmailHeader(accountName))
 	body := s.buildQuotaAlertEmailBody(accountID, html.EscapeString(accountName), html.EscapeString(platform), html.EscapeString(dimLabel), used, dim.limit, remaining, thresholdDisplay, html.EscapeString(siteName))
-	s.sendEmails(adminEmails, subject, body, "account", accountName, "dimension", dim.name)
+	s.sendEmails(parent, adminEmails, subject, body, "account", accountName, "dimension", dim.name)
 }
 
 // sanitizeEmailHeader removes CR/LF characters to prevent SMTP header injection.

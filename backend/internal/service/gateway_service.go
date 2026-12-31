@@ -155,7 +155,7 @@ var (
 	modelsListCacheMissTotal  atomic.Int64
 	modelsListCacheStoreTotal atomic.Int64
 
-	// userPlatformQuotaDBIncrErrorTotal 统计 finalizePostUsageBilling 异步 goroutine
+	// userPlatformQuotaDBIncrErrorTotal 统计 finalizePostUsageBilling 内联路径
 	// 中 IncrementUsageWithReset 失败次数。Redis 已成功累加 + DB 写失败意味着
 	// Redis cache TTL 过期或被清后该笔 cost 会丢失（与实际消费偏差）。
 	// oncall 通过 GatewayUserPlatformQuotaIncrStats() 暴露给 ops 面板做阈值告警。
@@ -190,7 +190,7 @@ func GatewayModelsListCacheStats() (cacheHit, cacheMiss, store int64) {
 }
 
 // GatewayUserPlatformQuotaIncrStats 返回 (mainPathErr, legacyPathErr, sentinelSetErr)。
-// mainPathErr：finalizePostUsageBilling 异步 goroutine 写 DB 失败累计次数；
+// mainPathErr：finalizePostUsageBilling 内联写 DB 失败累计次数；
 // legacyPathErr：postUsageBilling fallback 路径写 DB 失败累计次数；
 // sentinelSetErr：DB 无行时回填 sentinel cache entry 写 Redis 失败累计次数。
 // ops 监控面板可以按"持续上升斜率"做告警阈值。
@@ -10118,36 +10118,44 @@ func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, de
 
 	deps.deferredService.ScheduleLastUsedUpdate(p.Account.ID)
 
-	// Platform quota 累加：仅在 standard（余额）模式生效；订阅模式豁免
-	// Redis 同步写 + DB 异步持久化:
-	//   - Redis 同步:确保下次 preflight 立即看到最新 usage,把 TOCTOU 超支窗口
-	//     限制在并发 in-flight 请求数量内（旧实现的异步入队会让超支无限累积直到 worker 处理）
-	//   - DB 异步:在独立 goroutine 中走 detached context,失败用 ALERT log 触发 oncall 对账
+	// Redis is updated before returning so subsequent preflight checks observe the
+	// charge. Without the batch flusher, persist inline with the usage task (in a
+	// worker or its synchronous overflow caller), without spawning detached work.
+	// Synchronous overflow remains backpressure, not a global DB concurrency cap.
 	if !p.IsSubscriptionBill && p.Platform != "" && p.Cost.ActualCost > 0 && p.User != nil && deps.userPlatformQuotaRepo != nil &&
 		!deps.billingCacheService.captureQuotaUsage(p.User.ID, p.Platform, p.Cost.ActualCost) {
 		if deps.billingCacheService != nil {
 			deps.billingCacheService.IncrementUserPlatformQuotaUsage(p.User.ID, p.Platform, p.Cost.ActualCost)
 		}
-		dbCtx, dbCancel := detachedBillingContext(ctx)
-		userID, platform, cost := p.User.ID, p.Platform, p.Cost.ActualCost
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					logger.LegacyPrintf("service.gateway", "ALERT: panic in user platform quota incr goroutine user=%d platform=%s: %v", userID, platform, r)
-				}
-			}()
-			defer dbCancel()
-			if err := deps.userPlatformQuotaRepo.IncrementUsageWithReset(dbCtx, userID, platform, cost, time.Now().UTC()); err != nil {
-				// 失败计数器:暴露给 GatewayUserPlatformQuotaIncrStats(),由 ops 面板做斜率告警。
-				userPlatformQuotaDBIncrErrorTotal.Add(1)
-				// ALERT 级别:DB 持久化失败意味着 Redis cache 失效后该笔 cost 永久丢失,
-				// 用户配额视图与实际消费会偏差,oncall 需要据此对账或人工补录。
-				logger.LegacyPrintf("service.gateway", "ALERT: incr user platform quota DB failed user=%d platform=%s cost=%f: %v", userID, platform, cost, err)
-			}
-		}()
+		persistPostUsagePlatformQuota(ctx, deps.userPlatformQuotaRepo, p.User.ID, p.Platform, p.Cost.ActualCost)
 	}
 
 	queueAccountQuotaNotification(p, deps.balanceNotifyService, result)
+}
+
+// A committed charge must still attempt quota persistence if the request/worker
+// context expired. Bound that independent attempt, and keep failures observable;
+// this path has no durable retry queue.
+func persistPostUsagePlatformQuota(ctx context.Context, repo UserPlatformQuotaRepository, userID int64, platform string, cost float64) {
+	base := context.Background()
+	if ctx != nil {
+		base = context.WithoutCancel(ctx)
+	}
+	dbCtx, cancel := context.WithTimeout(base, 5*time.Second)
+	defer cancel()
+	defer func() {
+		if r := recover(); r != nil {
+			userPlatformQuotaDBIncrErrorTotal.Add(1)
+			logger.LegacyPrintf("service.gateway", "ALERT: panic persisting user platform quota user=%d platform=%s: %v", userID, platform, r)
+		}
+	}()
+	if err := repo.IncrementUsageWithReset(dbCtx, userID, platform, cost, time.Now().UTC()); err != nil {
+		// 失败计数器:暴露给 GatewayUserPlatformQuotaIncrStats(),由 ops 面板做斜率告警。
+		userPlatformQuotaDBIncrErrorTotal.Add(1)
+		// ALERT 级别:DB 持久化失败意味着 Redis cache 失效后该笔 cost 永久丢失,
+		// 用户配额视图与实际消费会偏差,oncall 需要据此对账或人工补录。
+		logger.LegacyPrintf("service.gateway", "ALERT: incr user platform quota DB failed user=%d platform=%s cost=%f: %v", userID, platform, cost, err)
+	}
 }
 
 // syncBalanceCacheAfterDeduction 把本次扣费反映到余额缓存（上游 52c123e6f）。
@@ -10168,12 +10176,12 @@ func syncBalanceCacheAfterDeduction(ctx context.Context, p *postUsageBillingPara
 	deps.billingCacheService.QueueDeductBalance(p.User.ID, p.Cost.ActualCost)
 }
 
-// queueAccountQuotaNotification projects request-derived values before launching
-// the detached check. A slow settings read must not retain the billing graph.
+// queueAccountQuotaNotification projects request-derived values before submitting
+// the bounded notification check. A slow settings read must not retain the billing graph.
 func queueAccountQuotaNotification(p *postUsageBillingParams, notifier *BalanceNotifyService, result *UsageBillingApplyResult) {
 	defer recoverAccountQuotaNotification()
 	if snapshot, ok := prepareAccountQuotaNotification(p, notifier, result); ok {
-		go notifyAccountQuota(notifier, snapshot)
+		notifier.submitAccountQuotaNotification(snapshot)
 	}
 }
 
@@ -10203,14 +10211,17 @@ func prepareAccountQuotaNotification(p *postUsageBillingParams, notifier *Balanc
 	return snapshotAccountQuotaNotify(p.Account, accountCost, quotaState), true
 }
 
-func notifyAccountQuota(notifier *BalanceNotifyService, snapshot accountQuotaNotifySnapshot) {
+func notifyAccountQuota(ctx context.Context, notifier *BalanceNotifyService, snapshot accountQuotaNotifySnapshot) {
 	defer recoverAccountQuotaNotification()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	slog.Debug("notifyAccountQuota: calling quota notification check",
 		"account_id", snapshot.identity.id,
 		"account_cost", snapshot.cost,
 		"has_quota_state", !snapshot.useFresh,
 	)
-	notifier.checkAccountQuotaNotification(context.Background(), snapshot, notifier.asyncSendQuotaAlert)
+	notifier.checkAccountQuotaNotification(ctx, snapshot, notifier.quotaAlertSenderForContext(ctx))
 }
 
 func recoverAccountQuotaNotification() {
