@@ -607,3 +607,73 @@ func TestConcurrencyCache_WSIngressRealRedis_RejectedAcquireAndMissingRefreshDoN
 	require.Greater(t, keyTTL, time.Duration(0))
 	require.LessOrEqual(t, keyTTL, 30*time.Second)
 }
+
+func TestConcurrencyCache_WSIngressReconcile_ZRangeArgsBatchAndExpiry(t *testing.T) {
+	ctx := context.Background()
+	cache, _, rdb := newConcurrencyIndexTestCache(t, 15, 900)
+
+	hook := &recordRedisZRangeHook{}
+	rdb.AddHook(hook)
+
+	now, err := cache.redisUnixSeconds(ctx)
+	require.NoError(t, err)
+
+	// 1. Live future lease: must never be touched by expired-index reconciliation.
+	const liveFutureKeyID = int64(88001)
+	ok, err := cache.AcquireWSIngressSlot(ctx, liveFutureKeyID, 2, "live-future", 120)
+	require.NoError(t, err)
+	require.True(t, ok)
+	liveFutureMember := strconv.FormatInt(liveFutureKeyID, 10)
+	liveFutureScore, err := rdb.ZScore(ctx, wsIngressActiveIndexKey, liveFutureMember).Result()
+	require.NoError(t, err)
+	require.Greater(t, int64(liveFutureScore), now)
+
+	// 2. Live lease with backdated index score: included in first batch and refreshed back to > now.
+	const liveStaleKeyID = int64(88002)
+	ok, err = cache.AcquireWSIngressSlot(ctx, liveStaleKeyID, 2, "live-stale-idx", 120)
+	require.NoError(t, err)
+	require.True(t, ok)
+	liveStaleMember := strconv.FormatInt(liveStaleKeyID, 10)
+	require.NoError(t, rdb.ZAdd(ctx, wsIngressActiveIndexKey, redis.Z{Score: float64(now - 20), Member: liveStaleMember}).Err())
+
+	// 3. Invalid member + expired empty members exceeding activeIndexCleanupBatchSize by 3 total.
+	expiredCount := activeIndexCleanupBatchSize + 1
+	expiredMembers := make([]redis.Z, 0, expiredCount+1)
+	expiredMembers = append(expiredMembers, redis.Z{Score: float64(now - 15), Member: "not-a-ws-key"})
+	for i := 1; i <= expiredCount; i++ {
+		expiredMembers = append(expiredMembers, redis.Z{
+			Score:  float64(now - 10),
+			Member: strconv.Itoa(70000 + i),
+		})
+	}
+	require.NoError(t, rdb.ZAdd(ctx, wsIngressActiveIndexKey, expiredMembers...).Err())
+
+	// Pass 1 processes at most activeIndexCleanupBatchSize expired candidates.
+	require.NoError(t, cache.reconcileExpiredWSIngressIndex(ctx))
+	requireZRangeArgsScoreCmd(t, hook.snapshot(), wsIngressActiveIndexKey, activeIndexCleanupBatchSize)
+
+	// Invalid member removed; liveStaleKeyID restored to future score and still refreshable.
+	_, err = rdb.ZScore(ctx, wsIngressActiveIndexKey, "not-a-ws-key").Result()
+	require.ErrorIs(t, err, redis.Nil)
+	refreshedScore, err := rdb.ZScore(ctx, wsIngressActiveIndexKey, liveStaleMember).Result()
+	require.NoError(t, err)
+	require.Greater(t, int64(refreshedScore), now)
+	refreshed, err := cache.RefreshWSIngressSlot(ctx, liveStaleKeyID, "live-stale-idx", 120)
+	require.NoError(t, err)
+	require.True(t, refreshed)
+
+	// 3 expired numeric members + 2 live members remain after pass 1.
+	remaining, err := rdb.ZCard(ctx, wsIngressActiveIndexKey).Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 5, remaining)
+
+	// Pass 2 clears the remaining 3 expired members while keeping both live leases intact.
+	require.NoError(t, cache.reconcileExpiredWSIngressIndex(ctx))
+	remaining, err = rdb.ZCard(ctx, wsIngressActiveIndexKey).Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 2, remaining)
+
+	gotFutureScore, err := rdb.ZScore(ctx, wsIngressActiveIndexKey, liveFutureMember).Result()
+	require.NoError(t, err)
+	require.Equal(t, liveFutureScore, gotFutureScore)
+}

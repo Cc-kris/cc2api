@@ -214,3 +214,47 @@ func TestUserMsgQueueCache_ReconcileRespectsMaxCount(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 3, remaining)
 }
+
+func TestUserMsgQueueCache_ReconcileExpiredLockCandidates_UsesZRangeArgsAndSkipsFutureMembers(t *testing.T) {
+	ctx := context.Background()
+	cache, _, rdb := newUMQUnitTestCache(t)
+
+	hook := &recordRedisZRangeHook{}
+	rdb.AddHook(hook)
+
+	nowMs, err := cache.GetCurrentTimeMs(ctx)
+	require.NoError(t, err)
+
+	futureScore := float64(nowMs + 60_000)
+	require.NoError(t, rdb.ZAdd(ctx, umqLockIndexKey,
+		redis.Z{Score: float64(nowMs - 30), Member: "901"},
+		redis.Z{Score: float64(nowMs - 20), Member: "902"},
+		redis.Z{Score: float64(nowMs - 10), Member: "903"},
+		redis.Z{Score: futureScore, Member: "999"},
+	).Err())
+
+	cleaned, err := cache.ReconcileExpiredLockCandidates(ctx, 2)
+	require.NoError(t, err)
+	require.Equal(t, 0, cleaned)
+	requireZRangeArgsScoreCmd(t, hook.snapshot(), umqLockIndexKey, 2)
+
+	remaining, err := rdb.ZCard(ctx, umqLockIndexKey).Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 2, remaining)
+
+	gotFutureScore, err := rdb.ZScore(ctx, umqLockIndexKey, "999").Result()
+	require.NoError(t, err)
+	require.Equal(t, futureScore, gotFutureScore, "future-score lock member must remain untouched")
+
+	// Second pass clears the last expired candidate and keeps only the future member.
+	cleaned, err = cache.ReconcileExpiredLockCandidates(ctx, 2)
+	require.NoError(t, err)
+	require.Equal(t, 0, cleaned)
+
+	remaining, err = rdb.ZCard(ctx, umqLockIndexKey).Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, remaining)
+	gotFutureScore, err = rdb.ZScore(ctx, umqLockIndexKey, "999").Result()
+	require.NoError(t, err)
+	require.Equal(t, futureScore, gotFutureScore)
+}
