@@ -470,7 +470,10 @@ func TestAnthropicCompatTerminalResetAndExplicitErrorPriority(t *testing.T) {
 			tail      string
 			wantLimit bool
 		}{
-			{"unterminated_eof_no_newline", "event: message_stop\ndata: {\"type\":\"message_stop\"}", false},
+			{"message_stop_single_newline_no_blank_line", "event: message_stop\ndata: {\"type\":\"message_stop\"}\n", false},
+			{"message_stop_no_newline_eof", "event: message_stop\ndata: {\"type\":\"message_stop\"}", false},
+			{"stop_reason_single_newline_no_blank_line", "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n", false},
+			{"done_single_newline_no_blank_line", "data: [DONE]\n", false},
 			{"same_frame_exceeds_line_limit", "event: message_stop\ndata: {\"type\":\"message_stop\"}\n: x1\n: x2\n: x3\n\n", true},
 		} {
 			for _, tc := range []struct {
@@ -502,9 +505,13 @@ func TestAnthropicCompatTerminalResetAndExplicitErrorPriority(t *testing.T) {
 					require.Error(t, err)
 					if sub.wantLimit {
 						require.ErrorIs(t, err, errSSETransportLimit)
+					} else {
+						require.ErrorContains(t, err, "missing terminal event")
 					}
 					if !tc.stream {
 						require.Equal(t, http.StatusBadGateway, rec.Code)
+					} else if !sub.wantLimit {
+						require.Contains(t, rec.Body.String(), "stream_incomplete")
 					}
 					require.NotContains(t, rec.Body.String(), "response.completed")
 					require.NotContains(t, rec.Body.String(), "data: [DONE]")

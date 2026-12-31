@@ -370,7 +370,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	rawScanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
-	rawScanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, scanSSELinesPreservingEndings))
+	rawScanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 	scanner := newAnthropicNativeLinePump(rawScanner, resp.Body, s.anthropicNativeStreamInterval(), s.cfg)
 	defer scanner.stop()
 
@@ -383,6 +383,10 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	defer frameAcc.reset()
 
 	handleBufferedFrame := func(eventType, payload string) bool {
+		if strings.TrimSpace(payload) == "[DONE]" {
+			streamStatus.sawTerminal = true
+			return false
+		}
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			logger.L().Warn("forward_as_responses buffered: failed to parse event",
@@ -448,8 +452,8 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		}
 	}
 
+	frameAcc.reset()
 	if err := scanner.Err(); err != nil {
-		frameAcc.reset()
 		if errors.Is(err, ErrAnthropicNativeStreamIdle) {
 			wasWritten := c.Writer.Written()
 			writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream data interval timeout")
@@ -476,10 +480,6 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 				zap.Error(err),
 				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
-		}
-	} else if streamStatus.upstreamErrType == "" {
-		if eventType, payload, ok := frameAcc.flushOnCleanEOF(); ok {
-			handleBufferedFrame(eventType, payload)
 		}
 	}
 
@@ -712,6 +712,10 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	var frameAcc anthropicSSEFrameAccumulator
 	defer frameAcc.reset()
 	handleStreamFrame := func(eventType, payload string) (bool, *ForwardResult, error) {
+		if strings.TrimSpace(payload) == "[DONE]" {
+			stream.sawTerminal = true
+			return false, nil, nil
+		}
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			logger.L().Warn("forward_as_responses stream: failed to parse event",
@@ -781,23 +785,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			break
 		}
 	}
-	if stream.upstreamErrType == "" {
-		if errors.Is(stream.readErr, io.EOF) {
-			if eventType, payload, ok := frameAcc.flushOnCleanEOF(); ok {
-				_, res, err := handleStreamFrame(eventType, payload)
-				if err != nil {
-					return res, err
-				}
-			}
-		} else if eventType, payload, ok := frameAcc.flushNonTerminalOnReadError(stream.readErr); ok {
-			_, res, err := handleStreamFrame(eventType, payload)
-			if err != nil {
-				return res, err
-			}
-		}
-	} else {
-		frameAcc.reset()
-	}
+	frameAcc.reset()
 
 	if !sawMessageStop {
 		message := "upstream stream ended without message_stop"

@@ -91,7 +91,7 @@ func namespaceToolAnthropicStream() string {
 		`event: message_stop`,
 		`data: {"type":"message_stop"}`,
 		``,
-	}, "\n")
+	}, "\n") + "\n"
 }
 
 func namespaceToolMapping() apicompat.ResponsesClientToolMapping {
@@ -179,7 +179,7 @@ func TestHandleResponsesBufferedStreamingResponse_PreservesMessageStartCacheUsag
 			`event: message_delta`,
 			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}`,
 			``,
-		}, "\n"))),
+		}, "\n") + "\n")),
 	}
 
 	svc := &GatewayService{}
@@ -215,7 +215,7 @@ func TestHandleResponsesStreamingResponse_PreservesMessageStartCacheUsage(t *tes
 			`event: message_stop`,
 			`data: {"type":"message_stop"}`,
 			``,
-		}, "\n"))),
+		}, "\n") + "\n")),
 	}
 
 	svc := &GatewayService{}
@@ -250,7 +250,7 @@ func TestHandleResponsesStreamingResponse_LateCacheBucketDoesNotReduceInput(t *t
 			`event: message_stop`,
 			`data: {"type":"message_stop"}`,
 			``,
-		}, "\n"))),
+		}, "\n") + "\n")),
 	}
 
 	svc := &GatewayService{}
@@ -283,7 +283,7 @@ func TestHandleResponsesBufferedStreamingResponse_LateCacheBucketDoesNotReduceIn
 			`event: message_delta`,
 			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7,"cache_read_input_tokens":15,"cache_creation_input_tokens":0}}`,
 			``,
-		}, "\n"))),
+		}, "\n") + "\n")),
 	}
 
 	svc := &GatewayService{}

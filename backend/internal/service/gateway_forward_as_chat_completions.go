@@ -256,7 +256,7 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	rawScanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
-	rawScanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, scanSSELinesPreservingEndings))
+	rawScanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 	scanner := newAnthropicNativeLinePump(rawScanner, resp.Body, s.anthropicNativeStreamInterval(), s.cfg)
 	defer scanner.stop()
 
@@ -268,6 +268,10 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	defer frameAcc.reset()
 
 	handleBufferedFrame := func(eventType, payload string) bool {
+		if strings.TrimSpace(payload) == "[DONE]" {
+			streamStatus.sawTerminal = true
+			return false
+		}
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			return false
@@ -326,8 +330,8 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		}
 	}
 
+	frameAcc.reset()
 	if err := scanner.Err(); err != nil {
-		frameAcc.reset()
 		if errors.Is(err, ErrAnthropicNativeStreamIdle) {
 			// The JSON error is the whole response when nothing was written before it.
 			// Commit it so the handler's SSE fallback cannot append an error event after it.
@@ -356,10 +360,6 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 				zap.Error(err),
 				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
-		}
-	} else if streamStatus.upstreamErrType == "" {
-		if eventType, payload, ok := frameAcc.flushOnCleanEOF(); ok {
-			handleBufferedFrame(eventType, payload)
 		}
 	}
 
@@ -558,6 +558,10 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	var frameAcc anthropicSSEFrameAccumulator
 	defer frameAcc.reset()
 	handleStreamFrame := func(eventType, payload string) bool {
+		if strings.TrimSpace(payload) == "[DONE]" {
+			stream.sawTerminal = true
+			return false
+		}
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			return false
@@ -591,17 +595,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			break
 		}
 	}
-	if stream.upstreamErrType == "" {
-		if errors.Is(stream.readErr, io.EOF) {
-			if eventType, payload, ok := frameAcc.flushOnCleanEOF(); ok {
-				handleStreamFrame(eventType, payload)
-			}
-		} else if eventType, payload, ok := frameAcc.flushNonTerminalOnReadError(stream.readErr); ok {
-			handleStreamFrame(eventType, payload)
-		}
-	} else {
-		frameAcc.reset()
-	}
+	frameAcc.reset()
 
 	if stream.emptyUpstreamEOF() {
 		// Only heartbeats or nothing arrived before EOF: no [DONE] success and no billing.

@@ -40,7 +40,7 @@ func responsesContinuationAnthropicEvents(messageID, text string, complete bool)
 			``,
 		)
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n") + "\n"
 }
 
 func responsesContinuationSSEData(body string) []string {
@@ -187,7 +187,7 @@ func TestHandleResponsesStreamingResponse_IgnoresNegativeContentBlockIndex(t *te
 		`event: message_stop`,
 		`data: {"type":"message_stop"}`,
 		``,
-	}, "\n")
+	}, "\n") + "\n"
 
 	_, err := (&GatewayService{}).handleResponsesStreamingResponse(
 		&http.Response{Header: http.Header{}, Body: io.NopCloser(strings.NewReader(stream))},

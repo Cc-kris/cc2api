@@ -71,7 +71,7 @@ func newAnthropicCompatStream(cfg *config.Config, c *gin.Context, resp *http.Res
 		maxLineSize = cfg.Gateway.MaxLineSize
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
-	scanner.Split(newBoundedSSESplit(cfg, maxLineSize, scanSSELinesPreservingEndings))
+	scanner.Split(newBoundedSSESplit(cfg, maxLineSize, nil))
 	stream := &anthropicCompatStream{
 		pump:        newAnthropicNativeLinePump(scanner, resp.Body, anthropicNativeStreamInterval(cfg), cfg),
 		body:        resp.Body,
@@ -124,12 +124,6 @@ func (st *anthropicCompatStream) nextLine() (string, bool) {
 		}
 		line, err := st.pump.nextOrClientGone(st.clientGone)
 		if err == nil {
-			terminated := strings.HasSuffix(line, "\n") || strings.HasSuffix(line, "\r")
-			if terminated {
-				if payload, ok := extractOpenAISSEDataLine(strings.TrimRight(line, "\r\n")); ok && strings.TrimSpace(payload) == "[DONE]" {
-					st.sawTerminal = true
-				}
-			}
 			return line, true
 		}
 		if errors.Is(err, errAnthropicNativeClientGone) {
@@ -247,20 +241,18 @@ func (st *anthropicCompatStream) failure() *anthropicCompatStreamFailure {
 
 // anthropicSSEFrameAccumulator collects event:/data: lines until an SSE blank
 // line closes the frame, preventing unclosed or transport-limited frames from
-// dispatching or marking sawTerminal prematurely.
+// dispatching or marking sawTerminal prematurely. Any trailing lines without a
+// blank-line delimiter at EOF are discarded.
 type anthropicSSEFrameAccumulator struct {
-	eventType      string
-	dataLines      []string
-	lastTerminated bool
+	eventType string
+	dataLines []string
 }
 
 func (a *anthropicSSEFrameAccumulator) addLine(rawLine string) (eventType, payload string, ready bool) {
-	terminated := strings.HasSuffix(rawLine, "\n") || strings.HasSuffix(rawLine, "\r")
 	line := strings.TrimRight(rawLine, "\r\n")
 	if strings.TrimSpace(line) == "" {
 		return a.flush()
 	}
-	a.lastTerminated = terminated
 	if ev, ok := extractOpenAISSEEventLine(line); ok {
 		a.eventType = ev
 		return "", "", false
@@ -282,45 +274,10 @@ func (a *anthropicSSEFrameAccumulator) flush() (eventType, payload string, ok bo
 	return eventType, payload, true
 }
 
-// flushOnCleanEOF delivers a trailing frame at clean io.EOF only when its
-// final line had a newline terminator (rejecting mid-line/unterminated tails).
-func (a *anthropicSSEFrameAccumulator) flushOnCleanEOF() (eventType, payload string, ok bool) {
-	if !a.lastTerminated {
-		a.reset()
-		return "", "", false
-	}
-	return a.flush()
-}
-
-// flushNonTerminalOnReadError delivers a newline-terminated non-terminal frame
-// that arrived immediately before an ordinary read error (so continuation and
-// client-disconnect detection observe already-delivered deltas), while always
-// discarding frames on SSE transport limit/idle errors and never delivering
-// terminal frames (message_stop / stop_reason) on an errored stream.
-func (a *anthropicSSEFrameAccumulator) flushNonTerminalOnReadError(readErr error) (eventType, payload string, ok bool) {
-	if !a.lastTerminated || errors.Is(readErr, errSSETransportLimit) || errors.Is(readErr, bufio.ErrTooLong) || errors.Is(readErr, ErrAnthropicNativeStreamIdle) {
-		a.reset()
-		return "", "", false
-	}
-	eventType, payload, ok = a.flush()
-	if !ok {
-		return "", "", false
-	}
-	effectiveType := eventType
-	if parsedType := gjson.Get(payload, "type").String(); parsedType != "" {
-		effectiveType = parsedType
-	}
-	if effectiveType == "message_stop" || (effectiveType == "message_delta" && gjson.Get(payload, "delta.stop_reason").String() != "") {
-		return "", "", false
-	}
-	return eventType, payload, true
-}
-
 func (a *anthropicSSEFrameAccumulator) reset() {
 	a.eventType = ""
 	clear(a.dataLines)
 	a.dataLines = a.dataLines[:0]
-	a.lastTerminated = false
 }
 
 // errAnthropicCompatEmptyStream 是上游只有心跳或没有任何事件即正常关闭时，返回给调用方的错误。
