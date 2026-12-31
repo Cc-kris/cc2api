@@ -84,6 +84,14 @@ func TestAPIKeyAuthLookupFailureWhenClientGoneReturns499(t *testing.T) {
 	}
 }
 
+type stubSQLStateError struct {
+	state string
+	msg   string
+}
+
+func (e *stubSQLStateError) Error() string    { return e.msg }
+func (e *stubSQLStateError) SQLState() string { return e.state }
+
 func TestAPIKeyAuthLookupFailureSanitizesRawIPAndCredentialsInLogs(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{RunMode: config.RunModeSimple}
@@ -111,12 +119,23 @@ func TestAPIKeyAuthLookupFailureSanitizesRawIPAndCredentialsInLogs(t *testing.T)
 			forbidden:   []string{"10.20.30.40", "5432"},
 		},
 		{
-			name:         "quoted_password_with_spaces_and_ipv4_ipv6_never_logged",
-			repoErr:      errors.New("connect failed: password='my secret with spaces' host=10.20.30.40 port=5432 [2001:db8::1]:5432 (SQLSTATE 08006)"),
+			name: "typed_sqlstate_with_quoted_password_and_ips_never_logged",
+			repoErr: &stubSQLStateError{
+				state: "08006",
+				msg:   "connect failed: password='my secret with spaces' host=10.20.30.40 port=5432 [2001:db8::1]:5432",
+			},
 			wantKind:     "sql_error",
 			wantSQLState: "08006",
 			wantTimeout:  false,
 			forbidden:    []string{"secret", "spaces", "10.20.30.40", "2001:db8", "5432"},
+		},
+		{
+			name:         "plain_text_sqlstate_in_password_not_extracted",
+			repoErr:      errors.New("dial failed password='SQLSTATE AB123' host=10.20.30.40"),
+			wantKind:     "repository_error",
+			wantSQLState: "",
+			wantTimeout:  false,
+			forbidden:    []string{"AB123", "password", "10.20.30.40"},
 		},
 		{
 			name:        "deadline_exceeded_closed_set_kind",
@@ -173,6 +192,8 @@ func TestAPIKeyAuthLookupFailureSanitizesRawIPAndCredentialsInLogs(t *testing.T)
 					require.Equal(t, tc.wantTimeout, fields["timeout"])
 					if tc.wantSQLState != "" {
 						require.Equal(t, tc.wantSQLState, fields["sql_state"])
+					} else {
+						require.NotContains(t, fields, "sql_state", "untyped error text must never populate sql_state")
 					}
 					if tc.wantNetOp != "" {
 						require.Equal(t, tc.wantNetOp, fields["net_op"])

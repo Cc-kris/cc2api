@@ -124,6 +124,15 @@ func TestCompositeRoutingClassifiesRequestBodyReadFailures(t *testing.T) {
 					wantLog:      true,
 				},
 				{
+					name:         "net_err_closed_without_canceled_ctx_returns_499_without_ops_mark",
+					readErr:      net.ErrClosed,
+					cancelOnRead: false,
+					wantStatus:   pkghttputil.StatusClientClosedRequest,
+					wantBody:     "Client closed the connection before the request body was received",
+					wantKind:     pkghttputil.RequestBodyReadErrorClientDisconnect,
+					wantLog:      true,
+				},
+				{
 					name:       "max_bytes_returns_local_413_without_log",
 					readErr:    &http.MaxBytesError{Limit: 1024},
 					wantStatus: http.StatusRequestEntityTooLarge,

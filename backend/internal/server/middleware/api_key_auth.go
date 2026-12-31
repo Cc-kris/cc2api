@@ -446,15 +446,13 @@ func validateAPIKeyGroupAvailable(apiKey *service.APIKey) (string, string, bool)
 	return "", "", true
 }
 
-var (
-	reAuthLookupSQLStateExact = regexp.MustCompile(`^[0-9A-Z]{5}$`)
-	reAuthLookupSQLStateText  = regexp.MustCompile(`(?i)\bSQLSTATE\s+([0-9A-Z]{5})\b`)
-)
+var reAuthLookupSQLStateExact = regexp.MustCompile(`^[0-9A-Z]{5}$`)
 
 // abortIfAPIKeyLookupClientGone 处理 GetByKey 的非业务错误。
 // 客户端已断开（连接关闭、HTTP/2 流被取消）时请求 ctx 被取消，查 Key 拿到的只是
-// context 错误，不是服务端故障：以 499 结束并返回 true。其余错误仅输出纯闭集
-// 白名单诊断字段（零自由文本、零 key、零原始 socket IP/凭据），由调用方按 500 处理。
+// context 错误，不是服务端故障：以 499 结束并返回 true。其余错误仅通过类型化接口
+// 输出纯闭集白名单诊断字段（不读取 err.Error() 文本，零自由文本/零 key/零原始 IP），
+// 由调用方按 500 处理。
 func abortIfAPIKeyLookupClientGone(c *gin.Context, err error) bool {
 	ctx := c.Request.Context()
 	if ctx.Err() != nil {
@@ -475,9 +473,10 @@ func classifyAPIKeyLookupErrorFields(err error) []zap.Field {
 
 	sqlState := extractValidatedSQLState(err)
 	var (
-		netErr net.Error
-		opErr  *net.OpError
-		dnsErr *net.DNSError
+		netErr   net.Error
+		opErr    *net.OpError
+		dnsErr   *net.DNSError
+		redisErr interface{ RedisError() }
 	)
 	isTimeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
 	netOp := ""
@@ -505,7 +504,7 @@ func classifyAPIKeyLookupErrorFields(err error) []zap.Field {
 		}
 	case sqlState != "" || errors.Is(err, sql.ErrConnDone) || errors.Is(err, sql.ErrTxDone) || errors.Is(err, sql.ErrNoRows):
 		kind = "sql_error"
-	case strings.Contains(strings.ToLower(err.Error()), "redis"):
+	case errors.As(err, &redisErr):
 		kind = "redis_error"
 	default:
 		kind = "repository_error"
@@ -528,12 +527,6 @@ func extractValidatedSQLState(err error) string {
 	var pgState interface{ SQLState() string }
 	if errors.As(err, &pgState) && pgState != nil {
 		candidate := strings.ToUpper(strings.TrimSpace(pgState.SQLState()))
-		if reAuthLookupSQLStateExact.MatchString(candidate) {
-			return candidate
-		}
-	}
-	if m := reAuthLookupSQLStateText.FindStringSubmatch(err.Error()); len(m) == 2 {
-		candidate := strings.ToUpper(m[1])
 		if reAuthLookupSQLStateExact.MatchString(candidate) {
 			return candidate
 		}
