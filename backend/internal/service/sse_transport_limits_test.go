@@ -358,3 +358,207 @@ func TestSSEDetachUpstreamContextWiresBoundedDrain(t *testing.T) {
 		}
 	})
 }
+
+func TestAnthropicCompatTerminalResetAndExplicitErrorPriority(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: 1 << 20, SSEEventMaxLines: 4, SSEQueueMaxBytes: 128}}
+	gateway := &GatewayService{cfg: cfg}
+	mapping := apicompat.ResponsesClientToolMapping{}
+
+	t.Run("message_start_resets_sawTerminal", func(t *testing.T) {
+		wire := "" +
+			"event: message_start\n" +
+			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_a\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"usage\":{\"input_tokens\":3}}}\n\n" +
+			"event: message_delta\n" +
+			"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+			"event: message_start\n" +
+			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_b\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"usage\":{\"input_tokens\":4}}}\n\n" +
+			"event: content_block_start\n" +
+			"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+			"event: content_block_delta\n" +
+			"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"
+
+		for _, tc := range []struct {
+			name   string
+			stream bool
+			call   func(*http.Response, *gin.Context) (*ForwardResult, error)
+		}{
+			{"cc_buffered", false, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+				return gateway.handleCCBufferedFromAnthropic(resp, c, "m", "m", nil, time.Now())
+			}},
+			{"responses_buffered", false, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+				return gateway.handleResponsesBufferedStreamingResponse(resp, c, "m", "m", nil, time.Now(), mapping)
+			}},
+			{"cc_stream", true, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+				return gateway.handleCCStreamingFromAnthropic(resp, c, "m", "m", nil, time.Now(), true)
+			}},
+			{"responses_stream", true, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+				return gateway.handleResponsesStreamingResponse(resp, c, "m", "m", nil, time.Now(), mapping)
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+				resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(wire))}
+				defer func() { _ = resp.Body.Close() }()
+
+				res, err := tc.call(resp, c)
+				require.Error(t, err)
+				require.NotNil(t, res)
+				if !tc.stream {
+					require.Equal(t, http.StatusBadGateway, rec.Code)
+				}
+				require.NotContains(t, rec.Body.String(), "response.completed")
+				require.NotContains(t, rec.Body.String(), "data: [DONE]")
+			})
+		}
+	})
+
+	t.Run("explicit_error_after_stop_reason_takes_precedence", func(t *testing.T) {
+		wire := "" +
+			"event: message_start\n" +
+			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_err\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"usage\":{\"input_tokens\":3}}}\n\n" +
+			"event: content_block_start\n" +
+			"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+			"event: content_block_delta\n" +
+			"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n" +
+			"event: message_delta\n" +
+			"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+			"event: error\n" +
+			"data: {\"error\":{\"type\":\"overloaded_error\",\"message\":\"upstream overloaded\"}}\n\n"
+
+		for _, tc := range []struct {
+			name   string
+			stream bool
+			call   func(*http.Response, *gin.Context) (*ForwardResult, error)
+		}{
+			{"cc_buffered", false, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+				return gateway.handleCCBufferedFromAnthropic(resp, c, "m", "m", nil, time.Now())
+			}},
+			{"responses_buffered", false, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+				return gateway.handleResponsesBufferedStreamingResponse(resp, c, "m", "m", nil, time.Now(), mapping)
+			}},
+			{"cc_stream", true, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+				return gateway.handleCCStreamingFromAnthropic(resp, c, "m", "m", nil, time.Now(), true)
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+				resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(wire))}
+				defer func() { _ = resp.Body.Close() }()
+
+				_, err := tc.call(resp, c)
+				require.Error(t, err)
+				var sseErr *sseStreamErrorEventError
+				require.ErrorAs(t, err, &sseErr)
+				if !tc.stream {
+					require.Equal(t, http.StatusBadGateway, rec.Code)
+				}
+				require.NotContains(t, rec.Body.String(), "response.completed")
+				require.NotContains(t, rec.Body.String(), "data: [DONE]")
+			})
+		}
+	})
+
+	t.Run("unterminated_and_oversized_terminal_frames_rejected", func(t *testing.T) {
+		head := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_f\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"usage\":{\"input_tokens\":3}}}\n\n"
+		for _, sub := range []struct {
+			name      string
+			tail      string
+			wantLimit bool
+		}{
+			{"unterminated_eof_no_newline", "event: message_stop\ndata: {\"type\":\"message_stop\"}", false},
+			{"same_frame_exceeds_line_limit", "event: message_stop\ndata: {\"type\":\"message_stop\"}\n: x1\n: x2\n: x3\n\n", true},
+		} {
+			for _, tc := range []struct {
+				name   string
+				stream bool
+				call   func(*http.Response, *gin.Context) (*ForwardResult, error)
+			}{
+				{"cc_buffered", false, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+					return gateway.handleCCBufferedFromAnthropic(resp, c, "m", "m", nil, time.Now())
+				}},
+				{"responses_buffered", false, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+					return gateway.handleResponsesBufferedStreamingResponse(resp, c, "m", "m", nil, time.Now(), mapping)
+				}},
+				{"cc_stream", true, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+					return gateway.handleCCStreamingFromAnthropic(resp, c, "m", "m", nil, time.Now(), true)
+				}},
+				{"responses_stream", true, func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+					return gateway.handleResponsesStreamingResponse(resp, c, "m", "m", nil, time.Now(), mapping)
+				}},
+			} {
+				t.Run(tc.name+"/"+sub.name, func(t *testing.T) {
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+					resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(head + sub.tail))}
+					defer func() { _ = resp.Body.Close() }()
+
+					_, err := tc.call(resp, c)
+					require.Error(t, err)
+					if sub.wantLimit {
+						require.ErrorIs(t, err, errSSETransportLimit)
+					}
+					if !tc.stream {
+						require.Equal(t, http.StatusBadGateway, rec.Code)
+					}
+					require.NotContains(t, rec.Body.String(), "response.completed")
+					require.NotContains(t, rec.Body.String(), "data: [DONE]")
+				})
+			}
+		}
+	})
+}
+
+func TestAnthropicBufferedFailureZeroUsageReturnsNilResult(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: 1 << 20, SSEEventMaxLines: 4}}
+	gateway := &GatewayService{cfg: cfg}
+	mapping := apicompat.ResponsesClientToolMapping{}
+
+	zeroUsageWire := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_z\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n"
+	nonzeroUsageWire := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_nz\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n"
+
+	for _, route := range []struct {
+		name string
+		call func(*http.Response, *gin.Context) (*ForwardResult, error)
+	}{
+		{"cc_buffered", func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+			return gateway.handleCCBufferedFromAnthropic(resp, c, "m", "m", nil, time.Now())
+		}},
+		{"responses_buffered", func(resp *http.Response, c *gin.Context) (*ForwardResult, error) {
+			return gateway.handleResponsesBufferedStreamingResponse(resp, c, "m", "m", nil, time.Now(), mapping)
+		}},
+	} {
+		t.Run(route.name+"/zero_usage_returns_nil_result", func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(zeroUsageWire))}
+			defer func() { _ = resp.Body.Close() }()
+
+			res, err := route.call(resp, c)
+			require.Error(t, err)
+			require.Nil(t, res, "buffered failure with zero observed tokens must return nil result")
+			require.Equal(t, http.StatusBadGateway, rec.Code)
+		})
+
+		t.Run(route.name+"/partial_usage_returns_result", func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(nonzeroUsageWire))}
+			defer func() { _ = resp.Body.Close() }()
+
+			res, err := route.call(resp, c)
+			require.Error(t, err)
+			require.NotNil(t, res, "buffered failure with observed tokens must preserve partial usage")
+			require.Equal(t, 5, res.Usage.InputTokens)
+			require.Equal(t, http.StatusBadGateway, rec.Code)
+		})
+	}
+}

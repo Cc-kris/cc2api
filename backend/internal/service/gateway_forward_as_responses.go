@@ -370,7 +370,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	rawScanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
-	rawScanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
+	rawScanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, scanSSELinesPreservingEndings))
 	scanner := newAnthropicNativeLinePump(rawScanner, resp.Body, s.anthropicNativeStreamInterval(), s.cfg)
 	defer scanner.stop()
 
@@ -379,22 +379,10 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	var usage ClaudeUsage
 	toolInputs := make(bufferedAnthropicToolInputs)
 	streamStatus := &anthropicCompatStream{pump: scanner, body: resp.Body, maxLineSize: maxLineSize}
+	var frameAcc anthropicSSEFrameAccumulator
+	defer frameAcc.reset()
 
-	for scanner.Scan() {
-		eventType, ok := extractOpenAISSEEventLine(scanner.Text())
-		if !ok {
-			continue
-		}
-
-		// Read the data line
-		if !scanner.Scan() {
-			break
-		}
-		payload, ok := extractOpenAISSEDataLine(scanner.Text())
-		if !ok {
-			continue
-		}
-
+	handleBufferedFrame := func(eventType, payload string) bool {
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			logger.L().Warn("forward_as_responses buffered: failed to parse event",
@@ -402,12 +390,15 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 				zap.String("event_type", eventType),
 			)
-			continue
+			return false
+		}
+		if event.Type == "" {
+			event.Type = eventType
 		}
 
 		streamStatus.observe(&event, payload)
 		if streamStatus.upstreamErrType != "" {
-			break
+			return true
 		}
 
 		// message_start carries the initial response structure
@@ -444,9 +435,21 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 				}
 			}
 		}
+		return false
+	}
+
+	for scanner.Scan() {
+		eventType, payload, ready := frameAcc.addLine(scanner.Text())
+		if !ready {
+			continue
+		}
+		if handleBufferedFrame(eventType, payload) {
+			break
+		}
 	}
 
 	if err := scanner.Err(); err != nil {
+		frameAcc.reset()
 		if errors.Is(err, ErrAnthropicNativeStreamIdle) {
 			wasWritten := c.Writer.Written()
 			writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream data interval timeout")
@@ -474,6 +477,10 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 		}
+	} else if streamStatus.upstreamErrType == "" {
+		if eventType, payload, ok := frameAcc.flushOnCleanEOF(); ok {
+			handleBufferedFrame(eventType, payload)
+		}
 	}
 
 	streamStatus.readErr = scanner.Err()
@@ -486,6 +493,9 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		writeResponsesError(c, http.StatusBadGateway, "server_error", failure.message)
 		if !wasWritten {
 			MarkResponseCommitted(c)
+		}
+		if !usage.hasObservedTokens() {
+			return nil, failure.err
 		}
 		return &ForwardResult{
 			RequestID:       requestID,
@@ -699,26 +709,9 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		return foErr
 	}
 	sawMessageStop := false
-	for {
-		line, ok := stream.nextLine()
-		if !ok {
-			break
-		}
-		eventType, ok := extractOpenAISSEEventLine(line)
-		if !ok {
-			continue
-		}
-
-		// Read data line
-		dataLine, ok := stream.nextLine()
-		if !ok {
-			break
-		}
-		payload, ok := extractOpenAISSEDataLine(dataLine)
-		if !ok {
-			continue
-		}
-
+	var frameAcc anthropicSSEFrameAccumulator
+	defer frameAcc.reset()
+	handleStreamFrame := func(eventType, payload string) (bool, *ForwardResult, error) {
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			logger.L().Warn("forward_as_responses stream: failed to parse event",
@@ -726,19 +719,22 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 				zap.String("event_type", eventType),
 			)
-			continue
+			return false, nil, nil
+		}
+		if event.Type == "" {
+			event.Type = eventType
 		}
 		if event.Type == "content_block_delta" && event.Index != nil && *event.Index < 0 {
-			continue
+			return false, nil, nil
 		}
 		if eventType == "error" || event.Type == "error" {
 			if !state.CompletedSent && streamCont.Active() && s.shouldFailoverUpstreamError(c.Request.Context(), http.StatusBadGateway) {
 				if continuationErr := interruptForContinuation("upstream sent error event mid-stream"); continuationErr != nil {
-					return nil, continuationErr
+					return true, nil, continuationErr
 				}
 			}
 			if !c.Writer.Written() {
-				return nil, &UpstreamFailoverError{
+				return true, nil, &UpstreamFailoverError{
 					StatusCode:   http.StatusBadGateway,
 					ResponseBody: []byte(payload),
 				}
@@ -754,7 +750,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			} else {
 				MarkResponseCommitted(c) // do not append another terminal or write on a closed stream
 			}
-			return nil, failure.err // an explicit event:error is not billable EOF
+			return true, nil, failure.err // an explicit event:error is not billable EOF
 		}
 		if event.Type == "message_stop" {
 			sawMessageStop = true
@@ -762,9 +758,45 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 		stream.observe(&event, payload)
 		if stream.upstreamErrType != "" {
-			break
+			return true, nil, nil
 		}
 		processEvent(&event)
+		return false, nil, nil
+	}
+
+	for {
+		line, ok := stream.nextLine()
+		if !ok {
+			break
+		}
+		eventType, payload, ready := frameAcc.addLine(line)
+		if !ready {
+			continue
+		}
+		stopLoop, res, err := handleStreamFrame(eventType, payload)
+		if err != nil {
+			return res, err
+		}
+		if stopLoop {
+			break
+		}
+	}
+	if stream.upstreamErrType == "" {
+		if errors.Is(stream.readErr, io.EOF) {
+			if eventType, payload, ok := frameAcc.flushOnCleanEOF(); ok {
+				_, res, err := handleStreamFrame(eventType, payload)
+				if err != nil {
+					return res, err
+				}
+			}
+		} else if eventType, payload, ok := frameAcc.flushNonTerminalOnReadError(stream.readErr); ok {
+			_, res, err := handleStreamFrame(eventType, payload)
+			if err != nil {
+				return res, err
+			}
+		}
+	} else {
+		frameAcc.reset()
 	}
 
 	if !sawMessageStop {

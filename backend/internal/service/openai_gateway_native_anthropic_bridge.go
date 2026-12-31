@@ -381,30 +381,30 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToResponses(
 		return err
 	}
 
-	for scanner.Scan() {
-		if ctx != nil && ctx.Err() != nil {
-			streamErr = ctx.Err()
-			streamErrCode = "request_cancelled"
-			streamErrMsg = "Request cancelled before stream completed"
-			break
+	var pendingDataLines []string
+	defer func() {
+		clear(pendingDataLines)
+		pendingDataLines = nil
+	}()
+	flushFrame := func() (bool, error) {
+		if len(pendingDataLines) == 0 {
+			return false, nil
 		}
-		trimmed := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(trimmed, "data:") {
-			continue
-		}
-		raw := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+		raw := strings.TrimSpace(strings.Join(pendingDataLines, "\n"))
+		clear(pendingDataLines)
+		pendingDataLines = pendingDataLines[:0]
 		if raw == "" || raw == "[DONE]" {
-			continue
+			return false, nil
 		}
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(raw), &event); err != nil {
 			streamErr = fmt.Errorf("parse native Anthropic stream event: %w", err)
 			streamErrCode = "stream_malformed_event"
 			streamErrMsg = "Upstream stream sent malformed event"
-			break
+			return true, nil
 		}
 		if event.Type == "ping" {
-			continue
+			return false, nil
 		}
 		if event.Type == "error" {
 			errType := strings.TrimSpace(gjson.Get(raw, "error.type").String())
@@ -418,7 +418,7 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToResponses(
 			streamErr = fmt.Errorf("upstream Anthropic stream error (%s): %s", errType, errMsg)
 			streamErrCode = errType
 			streamErrMsg = errMsg
-			break
+			return true, nil
 		}
 		receivedDataEvent = true
 		if event.Type == "message_start" {
@@ -436,7 +436,7 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToResponses(
 				streamErr = errors.New("upstream native Anthropic stream sent message_stop without message_start")
 				streamErrCode = "stream_incomplete"
 				streamErrMsg = "Upstream stream sent message_stop without message_start"
-				break
+				return true, nil
 			}
 			sawMessageStop = true
 		}
@@ -447,15 +447,37 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToResponses(
 				firstTokenMs = &ms
 			}
 			if err := writeResponsesEvent(evt); err != nil {
-				return nil, fmt.Errorf("write Responses stream event: %w", err)
+				return true, fmt.Errorf("write Responses stream event: %w", err)
 			}
 		}
 		if len(events) > 0 {
 			c.Writer.Flush()
 		}
-		// 收到合法终态 message_stop 后立即退出扫描循环，避免读取后续拖尾脏数据触发双终态。
-		if sawMessageStop {
+		// 仅在完整闭合的 SSE 帧（空行分隔后）收到合法终态 message_stop 才退出循环，
+		// 既避免未闭合/超限帧误判为成功，也避免读取后续拖尾脏数据触发双终态。
+		return sawMessageStop, nil
+	}
+
+	for scanner.Scan() {
+		if ctx != nil && ctx.Err() != nil {
+			streamErr = ctx.Err()
+			streamErrCode = "request_cancelled"
+			streamErrMsg = "Request cancelled before stream completed"
 			break
+		}
+		trimmed := strings.TrimSpace(scanner.Text())
+		if trimmed == "" {
+			stopLoop, writeErr := flushFrame()
+			if writeErr != nil {
+				return nil, writeErr
+			}
+			if stopLoop {
+				break
+			}
+			continue
+		}
+		if data, ok := extractOpenAISSEDataLine(trimmed); ok {
+			pendingDataLines = append(pendingDataLines, data)
 		}
 	}
 
@@ -693,30 +715,30 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 		return err
 	}
 
-	for scanner.Scan() {
-		if ctx != nil && ctx.Err() != nil {
-			streamErr = ctx.Err()
-			streamErrType = "request_cancelled"
-			streamErrMsg = "Request cancelled before stream completed"
-			break
+	var pendingDataLines []string
+	defer func() {
+		clear(pendingDataLines)
+		pendingDataLines = nil
+	}()
+	flushFrame := func() (bool, error) {
+		if len(pendingDataLines) == 0 {
+			return false, nil
 		}
-		trimmed := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(trimmed, "data:") {
-			continue
-		}
-		raw := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+		raw := strings.TrimSpace(strings.Join(pendingDataLines, "\n"))
+		clear(pendingDataLines)
+		pendingDataLines = pendingDataLines[:0]
 		if raw == "" || raw == "[DONE]" {
-			continue
+			return false, nil
 		}
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(raw), &event); err != nil {
 			streamErr = fmt.Errorf("parse native Anthropic stream event: %w", err)
 			streamErrType = "stream_malformed_event"
 			streamErrMsg = "Upstream stream sent malformed event"
-			break
+			return true, nil
 		}
 		if event.Type == "ping" {
-			continue
+			return false, nil
 		}
 		if event.Type == "error" {
 			errType := strings.TrimSpace(gjson.Get(raw, "error.type").String())
@@ -730,7 +752,7 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 			streamErr = fmt.Errorf("upstream Anthropic stream error (%s): %s", errType, errMsg)
 			streamErrType = errType
 			streamErrMsg = errMsg
-			break
+			return true, nil
 		}
 		receivedDataEvent = true
 		if event.Type == "message_start" {
@@ -748,7 +770,7 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 				streamErr = errors.New("upstream native Anthropic stream sent message_stop without message_start")
 				streamErrType = "stream_incomplete"
 				streamErrMsg = "Upstream stream sent message_stop without message_start"
-				break
+				return true, nil
 			}
 			sawMessageStop = true
 		}
@@ -760,7 +782,7 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 					firstTokenMs = &ms
 				}
 				if err := writeChunk(chunk); err != nil {
-					return nil, fmt.Errorf("write Chat Completions stream chunk: %w", err)
+					return true, fmt.Errorf("write Chat Completions stream chunk: %w", err)
 				}
 				wrote = true
 			}
@@ -768,9 +790,31 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 		if wrote {
 			c.Writer.Flush()
 		}
-		// 收到合法终态 message_stop 后立即退出扫描循环，避免读取后续拖尾脏数据触发双终态。
-		if sawMessageStop {
+		// 仅在完整闭合的 SSE 帧（空行分隔后）收到合法终态 message_stop 才退出循环，
+		// 既避免未闭合/超限帧误判为成功，也避免读取后续拖尾脏数据触发双终态。
+		return sawMessageStop, nil
+	}
+
+	for scanner.Scan() {
+		if ctx != nil && ctx.Err() != nil {
+			streamErr = ctx.Err()
+			streamErrType = "request_cancelled"
+			streamErrMsg = "Request cancelled before stream completed"
 			break
+		}
+		trimmed := strings.TrimSpace(scanner.Text())
+		if trimmed == "" {
+			stopLoop, writeErr := flushFrame()
+			if writeErr != nil {
+				return nil, writeErr
+			}
+			if stopLoop {
+				break
+			}
+			continue
+		}
+		if data, ok := extractOpenAISSEDataLine(trimmed); ok {
+			pendingDataLines = append(pendingDataLines, data)
 		}
 	}
 

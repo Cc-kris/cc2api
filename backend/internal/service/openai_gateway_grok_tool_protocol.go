@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -241,6 +242,23 @@ func transformGrokResponsesClientToolStream(
 		pendingFields = append(pendingFields, line)
 	}
 
+	if err := documents.Err(); err != nil {
+		if errors.Is(err, errSSETransportLimit) || errors.Is(err, bufio.ErrTooLong) {
+			clear(pendingFields)
+			pendingFields = pendingFields[:0]
+			_ = destination.CloseWithError(err)
+			return
+		}
+		for _, field := range pendingFields {
+			if writeErr := writeLine(field); writeErr != nil {
+				_ = destination.CloseWithError(writeErr)
+				return
+			}
+		}
+		_ = buffered.Flush()
+		_ = destination.CloseWithError(err)
+		return
+	}
 	for _, field := range pendingFields {
 		if err := writeLine(field); err != nil {
 			_ = destination.CloseWithError(err)
@@ -248,10 +266,6 @@ func transformGrokResponsesClientToolStream(
 		}
 	}
 	if err := buffered.Flush(); err != nil {
-		_ = destination.CloseWithError(err)
-		return
-	}
-	if err := documents.Err(); err != nil {
 		_ = destination.CloseWithError(err)
 		return
 	}

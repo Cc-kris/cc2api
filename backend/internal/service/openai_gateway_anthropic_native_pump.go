@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -16,9 +17,10 @@ var ErrAnthropicNativeStreamIdle = errors.New("upstream stream data interval tim
 var errAnthropicNativeClientGone = errors.New("client gone")
 
 type anthropicNativeScanResult struct {
-	line string
-	ok   bool
-	err  error
+	line        string
+	budgetBytes int
+	ok          bool
+	err         error
 }
 
 // anthropicNativeLinePump applies a fresh timeout to each Scan call. The
@@ -32,6 +34,8 @@ type anthropicNativeLinePump struct {
 	read        chan struct{}
 	results     chan anthropicNativeScanResult
 	done        chan struct{}
+	exited      chan struct{}
+	stopOnce    sync.Once
 	queueBudget *sseQueueBudget
 	current     anthropicNativeScanResult
 	finished    bool
@@ -56,21 +60,27 @@ func (p *anthropicNativeLinePump) start() {
 	p.read = make(chan struct{}, 1)
 	p.results = make(chan anthropicNativeScanResult, 1)
 	p.done = make(chan struct{})
+	p.exited = make(chan struct{})
 	go func() {
+		defer close(p.exited)
 		for {
 			select {
 			case <-p.done:
 				return
 			case <-p.read:
 				result := p.readLine()
-				if result.ok && p.queueBudget != nil && !p.queueBudget.acquire(len(result.line), p.done) {
-					return
+				if result.ok && len(result.line) > 0 && p.queueBudget != nil {
+					budgetBytes := len(result.line)
+					if !p.queueBudget.acquire(budgetBytes, p.done) {
+						return
+					}
+					result.budgetBytes = budgetBytes
 				}
 				select {
 				case p.results <- result:
 				case <-p.done:
-					if result.ok && p.queueBudget != nil {
-						p.queueBudget.release(len(result.line))
+					if result.budgetBytes > 0 && p.queueBudget != nil {
+						p.queueBudget.release(result.budgetBytes)
 					}
 					return
 				}
@@ -120,8 +130,9 @@ func (p *anthropicNativeLinePump) nextOrClientGone(clientGone <-chan struct{}) (
 			}
 			select {
 			case p.current = <-p.results:
-				if p.current.ok && p.queueBudget != nil {
-					p.queueBudget.release(len(p.current.line))
+				if p.current.budgetBytes > 0 && p.queueBudget != nil {
+					p.queueBudget.release(p.current.budgetBytes)
+					p.current.budgetBytes = 0
 				}
 				p.pending = false
 			case <-timeout:
@@ -153,12 +164,26 @@ func (p *anthropicNativeLinePump) Text() string { return p.current.line }
 func (p *anthropicNativeLinePump) Err() error   { return p.current.err }
 
 func (p *anthropicNativeLinePump) stop() {
-	if p.done != nil {
-		if p.pending {
+	p.stopOnce.Do(func() {
+		if p.done == nil {
+			return
+		}
+		if p.body != nil {
 			_ = p.body.Close()
 		}
 		close(p.done)
-	}
+		<-p.exited
+		for {
+			select {
+			case res := <-p.results:
+				if res.budgetBytes > 0 && p.queueBudget != nil {
+					p.queueBudget.release(res.budgetBytes)
+				}
+			default:
+				return
+			}
+		}
+	})
 }
 
 func (s *GatewayService) anthropicNativeStreamInterval() time.Duration {

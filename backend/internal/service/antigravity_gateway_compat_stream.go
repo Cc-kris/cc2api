@@ -107,15 +107,16 @@ type antigravityCompatScanEvent struct {
 }
 
 type antigravityCompatStreamSession struct {
-	processor      *antigravity.StreamingProcessor
-	adapter        antigravityCompatStreamAdapter
-	writer         *antigravityClientWriter
-	usage          *ClaudeUsage
-	pendingEvents  []apicompat.AnthropicStreamEvent
-	firstTokenMs   *int
-	startTime      time.Time
-	meaningfulData bool
-	sawTerminal    bool
+	processor         *antigravity.StreamingProcessor
+	adapter           antigravityCompatStreamAdapter
+	writer            *antigravityClientWriter
+	usage             *ClaudeUsage
+	pendingEvents     []apicompat.AnthropicStreamEvent
+	pendingFrameLines []string
+	firstTokenMs      *int
+	startTime         time.Time
+	meaningfulData    bool
+	sawTerminal       bool
 }
 
 func newAntigravityCompatStreamSession(
@@ -134,11 +135,31 @@ func newAntigravityCompatStreamSession(
 }
 
 func (s *antigravityCompatStreamSession) consume(line string) {
-	claudeEvents := s.processor.ProcessLine(strings.TrimRight(line, "\r\n"))
-	if len(claudeEvents) == 0 {
+	trimmed := strings.TrimRight(line, "\r\n")
+	if strings.TrimSpace(trimmed) == "" {
+		s.flushFrame()
 		return
 	}
-	s.consumeClaudeEvents(claudeEvents)
+	s.pendingFrameLines = append(s.pendingFrameLines, trimmed)
+}
+
+func (s *antigravityCompatStreamSession) flushFrame() {
+	if len(s.pendingFrameLines) == 0 {
+		return
+	}
+	for _, line := range s.pendingFrameLines {
+		claudeEvents := s.processor.ProcessLine(line)
+		if len(claudeEvents) > 0 {
+			s.consumeClaudeEvents(claudeEvents)
+		}
+	}
+	clear(s.pendingFrameLines)
+	s.pendingFrameLines = s.pendingFrameLines[:0]
+}
+
+func (s *antigravityCompatStreamSession) discardPendingFrame() {
+	clear(s.pendingFrameLines)
+	s.pendingFrameLines = s.pendingFrameLines[:0]
 }
 
 func (s *antigravityCompatStreamSession) hasMeaningfulData() bool {
@@ -187,6 +208,9 @@ func (s *antigravityCompatStreamSession) consumeClaudeData(eventType, payload st
 	}
 	if event.Type == "" {
 		event.Type = eventType
+	}
+	if event.Type == "message_start" {
+		s.sawTerminal = false
 	}
 	if event.Type == "message_stop" || (event.Type == "message_delta" && event.Delta != nil && event.Delta.StopReason != "") {
 		s.sawTerminal = true
@@ -304,11 +328,17 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStream(
 				queueBudget.release(len(event.line))
 			}
 			if !open {
-				if !session.hasMeaningfulData() && !writer.Disconnected() {
-					return nil, antigravityCompatEmptyStreamError()
-				}
 				if writer.Disconnected() {
+					// Client is already gone: flush pending lines only for billing usage
+					// (emitOrBuffer is a no-op once disconnected) and never synthesize terminals.
+					session.flushFrame()
 					return session.collectResult(true), nil
+				}
+				// Any data without a closing blank-line SSE frame delimiter at EOF is an
+				// incomplete/truncated frame and must never trigger sawTerminal or finish().
+				session.discardPendingFrame()
+				if !session.hasMeaningfulData() {
+					return nil, antigravityCompatEmptyStreamError()
 				}
 				if !session.sawTerminal {
 					writeAntigravityCompatStreamError(c, adapter, writer, "stream_incomplete")
@@ -317,12 +347,14 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStream(
 				return session.finish(), nil
 			}
 			if event.err != nil {
+				session.discardPendingFrame()
 				return s.handleAntigravityCompatReadError(c, session, event.err, maxLineSize, prefix)
 			}
 			resetAntigravityCompatTimer(timeoutTimer, timeout)
 			session.consume(event.line)
 
 		case <-timeoutCh:
+			session.discardPendingFrame()
 			if writer.Disconnected() {
 				return session.collectResult(true), nil
 			}

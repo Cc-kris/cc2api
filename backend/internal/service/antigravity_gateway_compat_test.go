@@ -733,3 +733,80 @@ func TestAntigravityCompatStreamTruncatedEOFNeverSynthesizesTerminal(t *testing.
 		})
 	}
 }
+
+func TestAntigravityCompatTerminalFrameRequiresBlankLineDelimiter(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	partialFrame := `data: {"response":{"responseId":"resp_p1","candidates":[{"content":{"parts":[{"text":"partial"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":1}}}` + "\n\n"
+	terminalJSON := `data: {"response":{"responseId":"resp_p1","candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":2}}}`
+
+	routes := []struct {
+		name string
+		path string
+		chat bool
+		run  func(*AntigravityGatewayService, *gin.Context, *http.Response) (*antigravityStreamResult, error)
+	}{
+		{
+			name: "chat_completions",
+			path: "/v1/chat/completions",
+			chat: true,
+			run: func(svc *AntigravityGatewayService, c *gin.Context, resp *http.Response) (*antigravityStreamResult, error) {
+				return svc.handleChatCompletionsStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high", true)
+			},
+		},
+		{
+			name: "responses",
+			path: "/v1/responses",
+			run: func(svc *AntigravityGatewayService, c *gin.Context, resp *http.Response) (*antigravityStreamResult, error) {
+				return svc.handleResponsesStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high")
+			},
+		},
+	}
+
+	cases := []struct {
+		name string
+		tail string
+	}{
+		{
+			name: "half_truncated_terminal_json_eof",
+			tail: `data: {"response":{"responseId":"resp_p1","candidates":[{"finishReason":"ST`,
+		},
+		{
+			name: "complete_terminal_json_single_newline_no_blank_line",
+			tail: terminalJSON + "\n",
+		},
+		{
+			name: "complete_terminal_json_no_newline_eof",
+			tail: terminalJSON,
+		},
+	}
+
+	for _, route := range routes {
+		for _, tc := range cases {
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, nil)
+				c, recorder := newAntigravityGatewayCompatContext(http.MethodPost, route.path, nil)
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(partialFrame + tc.tail)),
+				}
+
+				result, err := route.run(svc, c, resp)
+
+				require.Error(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, 8, result.usage.InputTokens)
+				require.Equal(t, 1, result.usage.OutputTokens)
+				require.True(t, IsResponseCommitted(c))
+				wire := recorder.Body.String()
+				require.Contains(t, wire, "stream_incomplete")
+				require.NotContains(t, wire, "response.completed")
+				require.NotContains(t, wire, "data: [DONE]")
+				if route.chat {
+					require.NotContains(t, wire, `"finish_reason":"stop"`)
+				}
+			})
+		}
+	}
+}

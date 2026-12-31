@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -178,16 +179,25 @@ func filterGrokResponsesBillingPings(
 	}
 	if len(pingFrame) > 0 {
 		// A read failure may truncate a non-ping payload before its type
-		// becomes visible. Replay the undecided bytes in that case.
-		var err error
-		if scanner.Err() != nil {
-			err = replayPingFrame()
+		// becomes visible. Replay the undecided bytes for ordinary read errors,
+		// but discard the incomplete frame on SSE transport limit violations so
+		// no truncated prefix is leaked downstream.
+		scanErr := scanner.Err()
+		if errors.Is(scanErr, errSSETransportLimit) || errors.Is(scanErr, bufio.ErrTooLong) {
+			clear(pingFrame)
+			pingFrame = pingFrame[:0]
+			pingFrameBytes = 0
 		} else {
-			err = endPingFrame(nil)
-		}
-		if err != nil {
-			abort(err)
-			return
+			var err error
+			if scanErr != nil {
+				err = replayPingFrame()
+			} else {
+				err = endPingFrame(nil)
+			}
+			if err != nil {
+				abort(err)
+				return
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {

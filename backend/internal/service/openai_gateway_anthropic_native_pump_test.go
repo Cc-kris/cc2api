@@ -232,3 +232,61 @@ func TestAnthropicNativeLinePumpKeepsReadError(t *testing.T) {
 	require.False(t, pump.Scan())
 	require.ErrorIs(t, pump.Err(), readErr)
 }
+
+func TestAnthropicNativeLinePumpStopDrainsBufferedBudgetAndIsIdempotent(t *testing.T) {
+	t.Run("drains_queued_result_and_releases_budget", func(t *testing.T) {
+		cfg := &config.Config{Gateway: config.GatewayConfig{SSEQueueMaxBytes: 64}}
+		body := io.NopCloser(strings.NewReader(strings.Repeat("x", 1024) + "\nsecond\n"))
+		pump := newAnthropicNativeLinePump(bufio.NewScanner(body), body, time.Second, cfg)
+		pump.start()
+		// Trigger one read and wait until the producer has acquired queue budget
+		// and placed the item into p.results, then stop without consuming it.
+		pump.read <- struct{}{}
+		require.Eventually(t, func() bool {
+			return len(pump.results) == 1 && pump.queueBudget.used.Load() == 64
+		}, time.Second, time.Millisecond)
+
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				require.NotPanics(t, func() { pump.stop() })
+			}()
+		}
+		wg.Wait()
+
+		select {
+		case <-pump.exited:
+		default:
+			t.Fatal("producer goroutine did not exit before stop returned")
+		}
+		require.Zero(t, pump.queueBudget.used.Load(), "stop must release queue budget held by buffered results")
+		require.Empty(t, pump.results)
+		require.NotPanics(t, func() { pump.stop() })
+	})
+
+	t.Run("unblocks_pending_body_read_and_idempotent_stop", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			body, writer := io.Pipe()
+			defer writer.Close()
+			cfg := &config.Config{Gateway: config.GatewayConfig{SSEQueueMaxBytes: 64}}
+			pump := newAnthropicNativeLinePump(bufio.NewScanner(body), body, time.Second, cfg)
+			pump.start()
+			pump.read <- struct{}{}
+			synctest.Wait()
+
+			require.NotPanics(t, func() { pump.stop() })
+			require.NotPanics(t, func() { pump.stop() })
+			require.Zero(t, pump.queueBudget.used.Load())
+		})
+	})
+
+	t.Run("unstarted_pump_repeated_stop_does_not_panic", func(t *testing.T) {
+		body := io.NopCloser(strings.NewReader("line\n"))
+		pump := newAnthropicNativeLinePump(bufio.NewScanner(body), body, 0)
+		require.NotPanics(t, func() { pump.stop() })
+		require.NotPanics(t, func() { pump.stop() })
+		require.Zero(t, pump.queueBudget.used.Load())
+	})
+}
