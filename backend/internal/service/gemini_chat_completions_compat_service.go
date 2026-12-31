@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -299,7 +298,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		clientDisconnect = streamRes.clientDisconnect
 		streamFinished = streamRes.finished
 	} else if useUpstreamStream {
-		collected, usageObj, err := collectGeminiSSE(resp.Body, account.Type == AccountTypeOAuth)
+		collected, usageObj, err := collectGeminiSSE(s.cfg, resp.Body, account.Type == AccountTypeOAuth)
 		if err != nil {
 			return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream")
 		}
@@ -656,10 +655,21 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 		return disconnected
 	}
 
-	reader := bufio.NewReader(resp.Body)
+	reader := newBoundedSSELineReader(resp.Body, s.cfg)
+	var eventLines []string
 	for {
-		line, err := reader.ReadString('\n')
-		if len(line) > 0 {
+		var readErr error
+		eventLines, readErr = reader.ReadEventLines(eventLines)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			if geminiStreamAbortedWithBillableOutput(c, readErr, &usage) {
+				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during chat completions stream, billing collected usage: %v", readErr)
+				clientDisconnect = true
+				return streamResult(), nil
+			}
+			return nil, fmt.Errorf("stream read error: %w", readErr)
+		}
+
+		for _, line := range eventLines {
 			trimmed := strings.TrimRight(line, "\r\n")
 			if strings.HasPrefix(trimmed, "data:") {
 				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
@@ -815,17 +825,11 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 				}
 			}
 		}
+		clear(eventLines)
+		eventLines = eventLines[:0]
 
-		if errors.Is(err, io.EOF) {
+		if errors.Is(readErr, io.EOF) {
 			break
-		}
-		if err != nil {
-			if geminiStreamAbortedWithBillableOutput(c, err, &usage) {
-				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during chat completions stream, billing collected usage: %v", err)
-				clientDisconnect = true
-				return streamResult(), nil
-			}
-			return nil, fmt.Errorf("stream read error: %w", err)
 		}
 	}
 
