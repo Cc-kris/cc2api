@@ -8648,7 +8648,7 @@ export default {
         claudeOAuthSystemPrompt: 'Expansion prompt',
         claudeOAuthSystemPromptHint: 'Generic prompt paragraph appended after the Claude Code identity block. Leave empty to use the built-in default.',
         claudeOAuthSystemPromptBlocks: 'System blocks config (JSON)',
-        claudeOAuthSystemPromptBlocksHint: 'Custom system block sequence. Supports {billing_header}, {cc_version}, {fp}, {claude_code_system_prompt}, {claude_code_expansion_prompt} placeholders and cache_control. Leave empty for the default 3 blocks.',
+        claudeOAuthSystemPromptBlocksHint: "Custom system block sequence. Supports {'{'}billing_header{'}'}, {'{'}cc_version{'}'}, {'{'}fp{'}'}, {'{'}claude_code_system_prompt{'}'}, {'{'}claude_code_expansion_prompt{'}'} placeholders and cache_control. Leave empty for the default 3 blocks.",
       },
       webSearchEmulation: {
         title: 'Web Search Emulation',

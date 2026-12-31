@@ -8805,7 +8805,7 @@ export default {
         claudeOAuthSystemPrompt: '扩充提示词',
         claudeOAuthSystemPromptHint: '追加在 Claude Code 身份块之后的通用提示词段落。留空使用内置默认。',
         claudeOAuthSystemPromptBlocks: 'System blocks 配置（JSON）',
-        claudeOAuthSystemPromptBlocksHint: '自定义 system 块序列，支持 {billing_header}、{cc_version}、{fp}、{claude_code_system_prompt}、{claude_code_expansion_prompt} 占位符与 cache_control。留空使用默认 3 块。',
+        claudeOAuthSystemPromptBlocksHint: "自定义 system 块序列，支持 {'{'}billing_header{'}'}、{'{'}cc_version{'}'}、{'{'}fp{'}'}、{'{'}claude_code_system_prompt{'}'}、{'{'}claude_code_expansion_prompt{'}'} 占位符与 cache_control。留空使用默认 3 块。",
       },
       webSearchEmulation: {
         title: 'Web Search 模拟',

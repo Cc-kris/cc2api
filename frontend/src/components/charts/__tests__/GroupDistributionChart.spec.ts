@@ -137,4 +137,26 @@ describe('GroupDistributionChart', () => {
     })
     expect(label).toBe('group-b: $0.900 (90.0%)')
   })
+
+  it('stacks donut above scrollable table to prevent right-edge clipping', () => {
+    const wrapper = mount(GroupDistributionChart, {
+      props: {
+        groupStats,
+      },
+      global: {
+        stubs: {
+          LoadingSpinner: true,
+        },
+      },
+    })
+
+    expect(wrapper.classes()).toContain('min-w-0')
+    const tableRegion = wrapper.get('[role="region"]')
+    expect(tableRegion.classes()).toContain('overflow-auto')
+    expect(tableRegion.classes()).toContain('min-w-0')
+    expect(tableRegion.classes()).toContain('w-full')
+    expect(tableRegion.element.parentElement?.className).toContain('flex-col')
+    expect(wrapper.find('tbody tr td:last-child').classes()).toContain('tabular-nums')
+    expect(wrapper.find('tbody tr td:last-child').classes()).toContain('whitespace-nowrap')
+  })
 })
