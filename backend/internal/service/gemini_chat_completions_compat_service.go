@@ -656,9 +656,20 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 	}
 
 	reader := newBoundedSSELineReader(resp.Body, s.cfg)
+	var eventLines []string
 	for {
-		line, err := reader.ReadLineString()
-		if len(line) > 0 && (err == nil || errors.Is(err, io.EOF)) {
+		var readErr error
+		eventLines, readErr = reader.ReadEventLines(eventLines)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			if geminiStreamAbortedWithBillableOutput(c, readErr, &usage) {
+				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during chat completions stream, billing collected usage: %v", readErr)
+				clientDisconnect = true
+				return streamResult(), nil
+			}
+			return nil, fmt.Errorf("stream read error: %w", readErr)
+		}
+
+		for _, line := range eventLines {
 			trimmed := strings.TrimRight(line, "\r\n")
 			if strings.HasPrefix(trimmed, "data:") {
 				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
@@ -814,17 +825,11 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 				}
 			}
 		}
+		clear(eventLines)
+		eventLines = eventLines[:0]
 
-		if errors.Is(err, io.EOF) {
+		if errors.Is(readErr, io.EOF) {
 			break
-		}
-		if err != nil {
-			if geminiStreamAbortedWithBillableOutput(c, err, &usage) {
-				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during chat completions stream, billing collected usage: %v", err)
-				clientDisconnect = true
-				return streamResult(), nil
-			}
-			return nil, fmt.Errorf("stream read error: %w", err)
 		}
 	}
 

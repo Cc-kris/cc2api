@@ -2803,11 +2803,13 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	var seenToolJSON geminiTextDelta
 
 	reader := newBoundedSSELineReader(resp.Body, s.cfg)
+	var eventLines []string
 	for {
-		line, err := reader.ReadLineString()
-		if err != nil && !errors.Is(err, io.EOF) {
-			if geminiStreamAbortedWithBillableOutput(c, err, &usage) {
-				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during messages stream, billing collected usage: %v", err)
+		var readErr error
+		eventLines, readErr = reader.ReadEventLines(eventLines)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			if geminiStreamAbortedWithBillableOutput(c, readErr, &usage) {
+				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during messages stream, billing collected usage: %v", readErr)
 				return &geminiStreamResult{
 					usage:            &usage,
 					firstTokenMs:     firstTokenMs,
@@ -2815,198 +2817,195 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					finished:         finishReason != "",
 				}, nil
 			}
-			return nil, fmt.Errorf("stream read error: %w", err)
+			return nil, fmt.Errorf("stream read error: %w", readErr)
 		}
 
-		if !strings.HasPrefix(line, "data:") {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			continue
-		}
-
-		unwrappedBytes, err := unwrapGeminiResponse([]byte(payload))
-		if err != nil {
-			continue
-		}
-		observeGeminiImageOutputs(c, unwrappedBytes)
-
-		var geminiResp map[string]any
-		if err := json.Unmarshal(unwrappedBytes, &geminiResp); err != nil {
-			continue
-		}
-
-		if fr := extractGeminiFinishReason(geminiResp); fr != "" {
-			finishReason = fr
-		}
-
-		parts := extractGeminiParts(geminiResp)
-		for _, part := range parts {
-			if text, ok := part["text"].(string); ok && isGeminiThoughtPart(part) {
-				delta := seenThought.next(text)
-				if delta == "" {
-					continue
-				}
-				if openToolIndex >= 0 {
-					writeSSE(c.Writer, "content_block_stop", map[string]any{"type": "content_block_stop", "index": openToolIndex})
-					openToolIndex = -1
-					openToolName = ""
-					seenToolJSON.reset()
-				}
-				if openBlockType != "thinking" {
-					if openBlockIndex >= 0 {
-						writeSSE(c.Writer, "content_block_stop", map[string]any{"type": "content_block_stop", "index": openBlockIndex})
-					}
-					openBlockType = "thinking"
-					openBlockIndex = nextBlockIndex
-					nextBlockIndex++
-					writeSSE(c.Writer, "content_block_start", map[string]any{"type": "content_block_start", "index": openBlockIndex, "content_block": map[string]any{"type": "thinking", "thinking": "", "signature": ""}})
-				}
-				if firstTokenMs == nil {
-					ms := int(time.Since(startTime).Milliseconds())
-					firstTokenMs = &ms
-				}
-				writeSSE(c.Writer, "content_block_delta", map[string]any{"type": "content_block_delta", "index": openBlockIndex, "delta": map[string]any{"type": "thinking_delta", "thinking": delta}})
-				flusher.Flush()
+		for _, line := range eventLines {
+			if !strings.HasPrefix(line, "data:") {
 				continue
 			}
-			if text, ok := part["text"].(string); ok && text != "" {
-				if openToolIndex >= 0 {
-					writeSSE(c.Writer, "content_block_stop", map[string]any{"type": "content_block_stop", "index": openToolIndex})
-					openToolIndex = -1
-					openToolName = ""
-					seenToolJSON.reset()
+			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if payload == "" || payload == "[DONE]" {
+				continue
+			}
+
+			unwrappedBytes, err := unwrapGeminiResponse([]byte(payload))
+			if err != nil {
+				continue
+			}
+			observeGeminiImageOutputs(c, unwrappedBytes)
+
+			var geminiResp map[string]any
+			if err := json.Unmarshal(unwrappedBytes, &geminiResp); err != nil {
+				continue
+			}
+
+			if fr := extractGeminiFinishReason(geminiResp); fr != "" {
+				finishReason = fr
+			}
+
+			parts := extractGeminiParts(geminiResp)
+			for _, part := range parts {
+				if text, ok := part["text"].(string); ok && isGeminiThoughtPart(part) {
+					delta := seenThought.next(text)
+					if delta == "" {
+						continue
+					}
+					if openToolIndex >= 0 {
+						writeSSE(c.Writer, "content_block_stop", map[string]any{"type": "content_block_stop", "index": openToolIndex})
+						openToolIndex = -1
+						openToolName = ""
+						seenToolJSON.reset()
+					}
+					if openBlockType != "thinking" {
+						if openBlockIndex >= 0 {
+							writeSSE(c.Writer, "content_block_stop", map[string]any{"type": "content_block_stop", "index": openBlockIndex})
+						}
+						openBlockType = "thinking"
+						openBlockIndex = nextBlockIndex
+						nextBlockIndex++
+						writeSSE(c.Writer, "content_block_start", map[string]any{"type": "content_block_start", "index": openBlockIndex, "content_block": map[string]any{"type": "thinking", "thinking": "", "signature": ""}})
+					}
+					if firstTokenMs == nil {
+						ms := int(time.Since(startTime).Milliseconds())
+						firstTokenMs = &ms
+					}
+					writeSSE(c.Writer, "content_block_delta", map[string]any{"type": "content_block_delta", "index": openBlockIndex, "delta": map[string]any{"type": "thinking_delta", "thinking": delta}})
+					flusher.Flush()
+					continue
 				}
-				delta := seenText.next(text)
-				if delta == "" {
+				if text, ok := part["text"].(string); ok && text != "" {
+					if openToolIndex >= 0 {
+						writeSSE(c.Writer, "content_block_stop", map[string]any{"type": "content_block_stop", "index": openToolIndex})
+						openToolIndex = -1
+						openToolName = ""
+						seenToolJSON.reset()
+					}
+					delta := seenText.next(text)
+					if delta == "" {
+						continue
+					}
+
+					if openBlockType != "text" {
+						if openBlockIndex >= 0 {
+							writeSSE(c.Writer, "content_block_stop", map[string]any{
+								"type":  "content_block_stop",
+								"index": openBlockIndex,
+							})
+						}
+						openBlockType = "text"
+						openBlockIndex = nextBlockIndex
+						nextBlockIndex++
+						writeSSE(c.Writer, "content_block_start", map[string]any{
+							"type":  "content_block_start",
+							"index": openBlockIndex,
+							"content_block": map[string]any{
+								"type": "text",
+								"text": "",
+							},
+						})
+					}
+
+					if firstTokenMs == nil {
+						ms := int(time.Since(startTime).Milliseconds())
+						firstTokenMs = &ms
+					}
+					writeSSE(c.Writer, "content_block_delta", map[string]any{
+						"type":  "content_block_delta",
+						"index": openBlockIndex,
+						"delta": map[string]any{
+							"type": "text_delta",
+							"text": delta,
+						},
+					})
+					flusher.Flush()
 					continue
 				}
 
-				if openBlockType != "text" {
+				if fc, ok := part["functionCall"].(map[string]any); ok && fc != nil {
+					name, _ := fc["name"].(string)
+					args := fc["args"]
+					if strings.TrimSpace(name) == "" {
+						name = "tool"
+					}
+
+					// Close any open text block before tool_use.
 					if openBlockIndex >= 0 {
 						writeSSE(c.Writer, "content_block_stop", map[string]any{
 							"type":  "content_block_stop",
 							"index": openBlockIndex,
 						})
+						openBlockIndex = -1
+						openBlockType = ""
 					}
-					openBlockType = "text"
-					openBlockIndex = nextBlockIndex
-					nextBlockIndex++
-					writeSSE(c.Writer, "content_block_start", map[string]any{
-						"type":  "content_block_start",
-						"index": openBlockIndex,
-						"content_block": map[string]any{
-							"type": "text",
-							"text": "",
-						},
-					})
-				}
 
-				if firstTokenMs == nil {
-					ms := int(time.Since(startTime).Milliseconds())
-					firstTokenMs = &ms
+					// If we receive streamed tool args in pieces, keep a single tool block open and emit deltas.
+					if openToolIndex >= 0 && openToolName != name {
+						writeSSE(c.Writer, "content_block_stop", map[string]any{
+							"type":  "content_block_stop",
+							"index": openToolIndex,
+						})
+						openToolIndex = -1
+						openToolName = ""
+						seenToolJSON.reset()
+					}
+
+					if openToolIndex < 0 {
+						openToolID = "toolu_" + randomHex(8)
+						openToolIndex = nextBlockIndex
+						openToolName = name
+						nextBlockIndex++
+						sawToolUse = true
+
+						writeSSE(c.Writer, "content_block_start", map[string]any{
+							"type":  "content_block_start",
+							"index": openToolIndex,
+							"content_block": map[string]any{
+								"type":  "tool_use",
+								"id":    openToolID,
+								"name":  name,
+								"input": map[string]any{},
+							},
+						})
+					}
+
+					argsJSONText := "{}"
+					switch v := args.(type) {
+					case nil:
+						// keep default "{}"
+					case string:
+						if strings.TrimSpace(v) != "" {
+							argsJSONText = v
+						}
+					default:
+						if b, err := json.Marshal(args); err == nil && len(b) > 0 {
+							argsJSONText = string(b)
+						}
+					}
+
+					delta := seenToolJSON.next(argsJSONText)
+					if delta != "" {
+						writeSSE(c.Writer, "content_block_delta", map[string]any{
+							"type":  "content_block_delta",
+							"index": openToolIndex,
+							"delta": map[string]any{
+								"type":         "input_json_delta",
+								"partial_json": delta,
+							},
+						})
+					}
+					flusher.Flush()
 				}
-				writeSSE(c.Writer, "content_block_delta", map[string]any{
-					"type":  "content_block_delta",
-					"index": openBlockIndex,
-					"delta": map[string]any{
-						"type": "text_delta",
-						"text": delta,
-					},
-				})
-				flusher.Flush()
-				continue
 			}
 
-			if fc, ok := part["functionCall"].(map[string]any); ok && fc != nil {
-				name, _ := fc["name"].(string)
-				args := fc["args"]
-				if strings.TrimSpace(name) == "" {
-					name = "tool"
-				}
-
-				// Close any open text block before tool_use.
-				if openBlockIndex >= 0 {
-					writeSSE(c.Writer, "content_block_stop", map[string]any{
-						"type":  "content_block_stop",
-						"index": openBlockIndex,
-					})
-					openBlockIndex = -1
-					openBlockType = ""
-				}
-
-				// If we receive streamed tool args in pieces, keep a single tool block open and emit deltas.
-				if openToolIndex >= 0 && openToolName != name {
-					writeSSE(c.Writer, "content_block_stop", map[string]any{
-						"type":  "content_block_stop",
-						"index": openToolIndex,
-					})
-					openToolIndex = -1
-					openToolName = ""
-					seenToolJSON.reset()
-				}
-
-				if openToolIndex < 0 {
-					openToolID = "toolu_" + randomHex(8)
-					openToolIndex = nextBlockIndex
-					openToolName = name
-					nextBlockIndex++
-					sawToolUse = true
-
-					writeSSE(c.Writer, "content_block_start", map[string]any{
-						"type":  "content_block_start",
-						"index": openToolIndex,
-						"content_block": map[string]any{
-							"type":  "tool_use",
-							"id":    openToolID,
-							"name":  name,
-							"input": map[string]any{},
-						},
-					})
-				}
-
-				argsJSONText := "{}"
-				switch v := args.(type) {
-				case nil:
-					// keep default "{}"
-				case string:
-					if strings.TrimSpace(v) != "" {
-						argsJSONText = v
-					}
-				default:
-					if b, err := json.Marshal(args); err == nil && len(b) > 0 {
-						argsJSONText = string(b)
-					}
-				}
-
-				delta := seenToolJSON.next(argsJSONText)
-				if delta != "" {
-					writeSSE(c.Writer, "content_block_delta", map[string]any{
-						"type":  "content_block_delta",
-						"index": openToolIndex,
-						"delta": map[string]any{
-							"type":         "input_json_delta",
-							"partial_json": delta,
-						},
-					})
-				}
-				flusher.Flush()
+			if u := extractGeminiUsage(unwrappedBytes); u != nil {
+				usage = *u
 			}
 		}
+		clear(eventLines)
+		eventLines = eventLines[:0]
 
-		if u := extractGeminiUsage(unwrappedBytes); u != nil {
-			usage = *u
-		}
-
-		// Process the final unterminated line at EOF as well.
-		if errors.Is(err, io.EOF) {
+		if errors.Is(readErr, io.EOF) {
 			break
 		}
 	}
@@ -3115,65 +3114,77 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool, 
 	var collectedTextParts []string // Collect all text parts for aggregation
 	usage := &ClaudeUsage{}
 	stats := geminiSSECollectStats{fallback: &geminiSSEFallbackBody{}}
+	var eventLines []string
 
 	for {
-		line, err := reader.ReadLineString()
-		if len(line) > 0 && (err == nil || errors.Is(err, io.EOF)) {
+		var readErr error
+		eventLines, readErr = reader.ReadEventLines(eventLines)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, nil, stats, readErr
+		}
+
+		sawDone := false
+		for _, line := range eventLines {
 			trimmed := strings.TrimRight(line, "\r\n")
 			if !strings.HasPrefix(trimmed, "data:") {
 				if stats.dataEvents == 0 {
 					stats.fallback.AddLine(trimmed)
 				}
-			} else {
-				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-				switch payload {
-				case "", "[DONE]":
-					if payload == "[DONE]" {
-						return mergeCollectedTextParts(pickGeminiCollectResult(last, lastWithParts), collectedTextParts), usage, stats, nil
+				continue
+			}
+			payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+			switch payload {
+			case "":
+				continue
+			case "[DONE]":
+				sawDone = true
+			default:
+				if sawDone {
+					continue
+				}
+				var parsed map[string]any
+				var rawBytes []byte
+				if isOAuth {
+					innerBytes, err := unwrapGeminiResponse([]byte(payload))
+					if err == nil {
+						rawBytes = innerBytes
+						_ = json.Unmarshal(innerBytes, &parsed)
 					}
-				default:
-					var parsed map[string]any
-					var rawBytes []byte
-					if isOAuth {
-						innerBytes, err := unwrapGeminiResponse([]byte(payload))
-						if err == nil {
-							rawBytes = innerBytes
-							_ = json.Unmarshal(innerBytes, &parsed)
-						}
-					} else {
-						rawBytes = []byte(payload)
-						_ = json.Unmarshal(rawBytes, &parsed)
+				} else {
+					rawBytes = []byte(payload)
+					_ = json.Unmarshal(rawBytes, &parsed)
+				}
+				if len(rawBytes) > 0 {
+					stats.dataEvents++
+					if observe != nil {
+						observe(rawBytes)
 					}
-					if len(rawBytes) > 0 {
-						stats.dataEvents++
-						if observe != nil {
-							observe(rawBytes)
-						}
+				}
+				if parsed != nil {
+					last = parsed
+					if u := extractGeminiUsage(rawBytes); u != nil {
+						usage = u
 					}
-					if parsed != nil {
-						last = parsed
-						if u := extractGeminiUsage(rawBytes); u != nil {
-							usage = u
-						}
-						if parts := extractGeminiParts(parsed); len(parts) > 0 {
-							lastWithParts = parsed
-							// Collect text from each part for aggregation
-							for _, part := range parts {
-								if text, ok := part["text"].(string); ok && text != "" {
-									collectedTextParts = append(collectedTextParts, text)
-								}
+					if parts := extractGeminiParts(parsed); len(parts) > 0 {
+						lastWithParts = parsed
+						// Collect text from each part for aggregation
+						for _, part := range parts {
+							if text, ok := part["text"].(string); ok && text != "" {
+								collectedTextParts = append(collectedTextParts, text)
 							}
 						}
 					}
 				}
 			}
 		}
+		clear(eventLines)
+		eventLines = eventLines[:0]
 
-		if errors.Is(err, io.EOF) {
-			break
+		if sawDone {
+			return mergeCollectedTextParts(pickGeminiCollectResult(last, lastWithParts), collectedTextParts), usage, stats, nil
 		}
-		if err != nil {
-			return nil, nil, stats, err
+		if errors.Is(readErr, io.EOF) {
+			break
 		}
 	}
 
@@ -3459,10 +3470,26 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 		}
 	}
 
+	var eventLines []string
 	for {
-		line, err := reader.ReadLineString()
-		// 读错误时 line 是未以换行结尾的残行，不透传也不参与用量统计；EOF 时的末行完整有效。
-		if len(line) > 0 && (err == nil || errors.Is(err, io.EOF)) {
+		var readErr error
+		eventLines, readErr = reader.ReadEventLines(eventLines)
+		// 读错误/超限时整条未闭合事件已在 ReadEventLines 中丢弃，不透传也不参与用量统计；
+		// 仅在事件空行闭合或干净 EOF 时原子提交整条事件。
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			if clientDisconnect && usage.hasObservedTokens() {
+				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Upstream read error after client disconnect, billing collected usage: %v", readErr)
+				break
+			}
+			if !geminiStreamAbortedWithBillableOutput(c, readErr, usage) {
+				return nil, readErr
+			}
+			clientDisconnect = true
+			logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during native stream, billing collected usage: %v", readErr)
+			break
+		}
+
+		for _, line := range eventLines {
 			trimmed := strings.TrimRight(line, "\r\n")
 			if strings.HasPrefix(trimmed, "data:") {
 				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
@@ -3474,7 +3501,6 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 					if err := write(line); err != nil {
 						return nil, err
 					}
-					flush()
 				} else {
 					var rawToWrite string
 					rawToWrite = payload
@@ -3518,7 +3544,6 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 							return nil, err
 						}
 					}
-					flush()
 					if !clientDisconnect {
 						markGeminiImageOutputsDelivered(c, chunkImages)
 					}
@@ -3530,23 +3555,15 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 				if err := write(line); err != nil {
 					return nil, err
 				}
-				flush()
 			}
 		}
+		if len(eventLines) > 0 {
+			flush()
+		}
+		clear(eventLines)
+		eventLines = eventLines[:0]
 
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			if clientDisconnect && usage.hasObservedTokens() {
-				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Upstream read error after client disconnect, billing collected usage: %v", err)
-				break
-			}
-			if !geminiStreamAbortedWithBillableOutput(c, err, usage) {
-				return nil, err
-			}
-			clientDisconnect = true
-			logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during native stream, billing collected usage: %v", err)
+		if errors.Is(readErr, io.EOF) {
 			break
 		}
 	}

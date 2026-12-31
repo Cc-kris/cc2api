@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync/atomic"
 	"unsafe"
 
@@ -186,6 +187,35 @@ func (r *boundedSSELineReader) ReadLine() ([]byte, error) {
 func (r *boundedSSELineReader) ReadLineString() (string, error) {
 	line, err := r.ReadLine()
 	return unsafe.String(unsafe.SliceData(line), len(line)), err
+}
+
+// ReadEventLines reads one SSE event's lines up to and including its blank-line
+// separator (or clean io.EOF for a final event without a trailing blank line).
+//
+// Because boundedSSELineReader enforces per-line and per-event byte/line limits
+// before returning each line, buffering one event is strictly bounded. On any
+// non-EOF error (including errSSETransportLimit / bufio.ErrTooLong), the entire
+// incomplete event is cleared and discarded so callers never emit a partial
+// prefix or fabricate a terminal state.
+func (r *boundedSSELineReader) ReadEventLines(dst []string) ([]string, error) {
+	clear(dst)
+	lines := dst[:0]
+	for {
+		line, err := r.ReadLineString()
+		if err != nil && !errors.Is(err, io.EOF) {
+			clear(lines)
+			return nil, err
+		}
+		if len(line) > 0 {
+			lines = append(lines, line)
+			if len(strings.TrimRight(line, "\r\n")) == 0 {
+				return lines, err
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return lines, io.EOF
+		}
+	}
 }
 
 func (s *AntigravityGatewayService) antigravitySSEConfig() *config.Config {
