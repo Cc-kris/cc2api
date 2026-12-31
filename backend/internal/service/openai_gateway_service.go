@@ -4464,7 +4464,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 				maxLineSize = s.cfg.Gateway.MaxLineSize
 			}
-			resp.Body = newGrokResponsesClientToolStreamBody(resp.Body, mapping, maxLineSize)
+			resp.Body = newGrokResponsesClientToolStreamBody(resp.Body, mapping, maxLineSize, s.cfg)
 		}
 
 		// Handle normal response
@@ -4992,7 +4992,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 				maxLineSize = s.cfg.Gateway.MaxLineSize
 			}
-			resp.Body = newGrokResponsesClientToolStreamBody(resp.Body, mapping, maxLineSize)
+			resp.Body = newGrokResponsesClientToolStreamBody(resp.Body, mapping, maxLineSize, s.cfg)
 		}
 
 		serviceTier := extractOpenAIServiceTierFromBody(body)
@@ -6066,6 +6066,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	scanner := bufio.NewScanner(resp.Body)
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 	defer putSSEScannerBuf64K(scanBuf)
 	documentScanner := newOpenAISSEJSONDocumentScanner(scanner)
 
@@ -6489,7 +6490,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 				if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 					maxLineSize = s.cfg.Gateway.MaxLineSize
 				}
-				stream := newGrokResponsesClientToolStreamBody(io.NopCloser(bytes.NewReader(body)), mapping, maxLineSize)
+				stream := newGrokResponsesClientToolStreamBody(io.NopCloser(bytes.NewReader(body)), mapping, maxLineSize, s.cfg)
 				defer func() { _ = stream.Close() }()
 				body, err = ReadUpstreamResponseBody(stream, s.cfg, c, openAITooLargeError)
 				if err != nil {
@@ -7425,6 +7426,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	scanner := bufio.NewScanner(resp.Body)
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 	documentScanner := newOpenAISSEJSONDocumentScanner(scanner)
 
 	streamInterval := time.Duration(0)
@@ -8129,11 +8131,16 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	// 独立 goroutine 读取上游，避免读取阻塞影响 keepalive/超时处理
 	events := make(chan scanEvent, 16)
 	done := make(chan struct{})
+	queueBudget := newSSEQueueBudget(s.cfg)
 	sendEvent := func(ev scanEvent) bool {
+		if !queueBudget.acquire(len(ev.line), done) {
+			return false
+		}
 		select {
 		case events <- ev:
 			return true
 		case <-done:
+			queueBudget.release(len(ev.line))
 			return false
 		}
 	}
@@ -8157,6 +8164,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	for {
 		select {
 		case ev, ok := <-events:
+			if ok {
+				queueBudget.release(len(ev.line))
+			}
 			if !ok {
 				return finalizeStream()
 			}
@@ -8173,6 +8183,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			if terminalFrameComplete() {
 				forwardTerminalTrailer(func() (string, bool) {
 					next, ok := <-events
+					if ok {
+						queueBudget.release(len(next.line))
+					}
 					return next.line, ok && next.err == nil
 				})
 				result, err := finalizeStream()

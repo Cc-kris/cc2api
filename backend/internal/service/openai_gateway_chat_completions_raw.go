@@ -420,6 +420,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 
 	var usage OpenAIUsage
 	var tierObserver openAIResponseServiceTierObserver

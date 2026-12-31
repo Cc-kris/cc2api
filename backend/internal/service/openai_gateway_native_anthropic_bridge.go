@@ -338,7 +338,12 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToResponses(
 	state := apicompat.NewAnthropicEventToResponsesState()
 	state.Model = originalModel
 	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), defaultMaxLineSize)
+	maxLineSize := defaultMaxLineSize
+	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
+		maxLineSize = s.cfg.Gateway.MaxLineSize
+	}
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 
 	var (
 		rawUsage          apicompat.AnthropicUsage
@@ -457,8 +462,13 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToResponses(
 	if streamErr == nil && !sawMessageStop {
 		if err := scanner.Err(); err != nil {
 			streamErr = fmt.Errorf("read native Anthropic stream: %w", err)
-			streamErrCode = "stream_read_error"
-			streamErrMsg = "Upstream stream read failed"
+			if errors.Is(err, bufio.ErrTooLong) {
+				streamErrCode = "response_too_large"
+				streamErrMsg = "Upstream response exceeded the size limit"
+			} else {
+				streamErrCode = "stream_read_error"
+				streamErrMsg = "Upstream stream read failed"
+			}
 		} else if ctx != nil && ctx.Err() != nil {
 			streamErr = ctx.Err()
 			streamErrCode = "request_cancelled"
@@ -640,7 +650,12 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 	ccState := apicompat.NewResponsesEventToChatState()
 	ccState.Model = originalModel
 	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), defaultMaxLineSize)
+	maxLineSize := defaultMaxLineSize
+	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
+		maxLineSize = s.cfg.Gateway.MaxLineSize
+	}
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 
 	var (
 		rawUsage          apicompat.AnthropicUsage
@@ -762,8 +777,13 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 	if streamErr == nil && !sawMessageStop {
 		if err := scanner.Err(); err != nil {
 			streamErr = fmt.Errorf("read native Anthropic stream: %w", err)
-			streamErrType = "stream_read_error"
-			streamErrMsg = "Upstream stream read failed"
+			if errors.Is(err, bufio.ErrTooLong) {
+				streamErrType = "response_too_large"
+				streamErrMsg = "Upstream response exceeded the size limit"
+			} else {
+				streamErrType = "stream_read_error"
+				streamErrMsg = "Upstream stream read failed"
+			}
 		} else if ctx != nil && ctx.Err() != nil {
 			streamErr = ctx.Err()
 			streamErrType = "request_cancelled"

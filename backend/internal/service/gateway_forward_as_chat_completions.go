@@ -256,12 +256,14 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	rawScanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
-	scanner := newAnthropicNativeLinePump(rawScanner, resp.Body, s.anthropicNativeStreamInterval())
+	rawScanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
+	scanner := newAnthropicNativeLinePump(rawScanner, resp.Body, s.anthropicNativeStreamInterval(), s.cfg)
 	defer scanner.stop()
 
 	var finalResp *apicompat.AnthropicResponse
 	var usage ClaudeUsage
 	toolInputs := make(bufferedAnthropicToolInputs)
+	streamStatus := &anthropicCompatStream{pump: scanner, body: resp.Body, maxLineSize: maxLineSize}
 
 	for scanner.Scan() {
 		if _, ok := extractOpenAISSEEventLine(scanner.Text()); !ok {
@@ -279,6 +281,11 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			continue
+		}
+
+		streamStatus.observe(&event, payload)
+		if streamStatus.upstreamErrType != "" {
+			break
 		}
 
 		// message_start carries the initial response structure and cache usage
@@ -345,6 +352,29 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 		}
+	}
+
+	streamStatus.readErr = scanner.Err()
+	if streamStatus.readErr == nil {
+		streamStatus.readErr = io.EOF
+	}
+	if failure := streamStatus.failure(); failure != nil {
+		_ = resp.Body.Close()
+		wasWritten := c.Writer.Written()
+		writeGatewayCCError(c, http.StatusBadGateway, "server_error", failure.message)
+		if !wasWritten {
+			MarkResponseCommitted(c)
+		}
+		return &ForwardResult{
+			RequestID:       requestID,
+			UpstreamHeaders: resp.Header,
+			Usage:           usage,
+			Model:           originalModel,
+			UpstreamModel:   mappedModel,
+			ReasoningEffort: reasoningEffort,
+			Stream:          false,
+			Duration:        time.Since(startTime),
+		}, failure.err
 	}
 
 	if finalResp == nil {

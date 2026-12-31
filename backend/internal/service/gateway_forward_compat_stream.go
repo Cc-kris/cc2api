@@ -71,8 +71,9 @@ func newAnthropicCompatStream(cfg *config.Config, c *gin.Context, resp *http.Res
 		maxLineSize = cfg.Gateway.MaxLineSize
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner.Split(newBoundedSSESplit(cfg, maxLineSize, nil))
 	stream := &anthropicCompatStream{
-		pump:        newAnthropicNativeLinePump(scanner, resp.Body, anthropicNativeStreamInterval(cfg)),
+		pump:        newAnthropicNativeLinePump(scanner, resp.Body, anthropicNativeStreamInterval(cfg), cfg),
 		body:        resp.Body,
 		maxLineSize: maxLineSize,
 		logPrefix:   logPrefix,
@@ -201,10 +202,14 @@ func (st *anthropicCompatStream) failure() *anthropicCompatStreamFailure {
 	case st.upstreamErrType != "":
 		return st.explicitErrorFailure()
 	case errors.Is(st.readErr, ErrAnthropicNativeStreamIdle):
+		var interval time.Duration
+		if st.pump != nil {
+			interval = st.pump.interval
+		}
 		return &anthropicCompatStreamFailure{
 			err:     ErrAnthropicNativeStreamIdle,
 			errType: "stream_timeout",
-			message: fmt.Sprintf("upstream stream idle for %s", st.pump.interval),
+			message: fmt.Sprintf("upstream stream idle for %s", interval),
 		}
 	case errors.Is(st.readErr, bufio.ErrTooLong):
 		return &anthropicCompatStreamFailure{

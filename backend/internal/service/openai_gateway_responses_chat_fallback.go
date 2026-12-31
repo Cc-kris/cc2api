@@ -476,6 +476,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 
 	finishReason := ""
 	sawInvalidOrError := false
@@ -540,6 +541,9 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms
 		}
+		if clientDisconnected {
+			continue
+		}
 		events := apicompat.ChatCompletionsChunkToResponsesEvents(&chunk, state)
 		s.cacheReasoningItemsFromEvents(events)
 		if err := writeEvents(events); err != nil {
@@ -568,12 +572,32 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		}, fmt.Errorf("stream usage incomplete: %w", err)
 	}
 
-	finalEvents := apicompat.FinalizeChatCompletionsResponsesStream(state)
-	s.cacheReasoningItemsFromEvents(finalEvents)
-	if err := writeEvents(finalEvents); err != nil {
-		return &OpenAIForwardResult{RequestID: requestID, Usage: usage, Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Stream: true, Duration: time.Since(startTime), FirstTokenMs: firstTokenMs}, err
+	if !clientDisconnected && !sawDone && finishReason == "" {
+		if headersWritten || (c != nil && c.Writer != nil && c.Writer.Written()) {
+			writeNativeAnthropicResponsesSSEError(c, nil, "stream_incomplete", "Upstream stream ended unexpectedly before completion")
+		} else {
+			writeResponsesError(c, http.StatusBadGateway, "stream_incomplete", "Upstream stream ended unexpectedly before completion")
+		}
+		return &OpenAIForwardResult{
+			RequestID:       requestID,
+			Usage:           usage,
+			Model:           originalModel,
+			BillingModel:    billingModel,
+			UpstreamModel:   upstreamModel,
+			ReasoningEffort: reasoningEffort,
+			ServiceTier:     serviceTier,
+			Stream:          true,
+			Duration:        time.Since(startTime),
+			FirstTokenMs:    firstTokenMs,
+		}, errors.New("stream usage incomplete: missing terminal event")
 	}
+
 	if !clientDisconnected {
+		finalEvents := apicompat.FinalizeChatCompletionsResponsesStream(state)
+		s.cacheReasoningItemsFromEvents(finalEvents)
+		if err := writeEvents(finalEvents); err != nil {
+			return &OpenAIForwardResult{RequestID: requestID, Usage: usage, Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Stream: true, Duration: time.Since(startTime), FirstTokenMs: firstTokenMs}, err
+		}
 		writeStreamHeaders()
 		if _, err := fmt.Fprint(c.Writer, "data: [DONE]\n\n"); err != nil {
 			clientDisconnected = true

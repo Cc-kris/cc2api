@@ -953,6 +953,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 
 	streamInterval := s.openAICompatStreamIdleTimeout(account)
 	var intervalTicker *time.Ticker
@@ -1072,46 +1073,47 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		}
 		tierObserver.ObservePayload([]byte(payload), event.Type)
 
+		if clientDisconnected {
+			return isTerminalEvent
+		}
 		chunks := apicompat.ResponsesEventToChatChunks(&event, state)
-		if !clientDisconnected {
-			for _, chunk := range chunks {
-				refusalDetector.ObserveChatChunk(chunk)
-				sse, err := apicompat.ChatChunkToSSE(chunk)
-				if err != nil {
-					logger.L().Warn("openai chat_completions stream: failed to marshal chunk",
-						zap.Error(err),
-						zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
-					)
-					continue
-				}
-				if !clientOutputStarted && !canReleasePrelude() {
-					pendingSSE = append(pendingSSE, sse)
-					continue
-				}
-				if !clientOutputStarted {
-					writeStreamHeaders()
-					for _, pending := range pendingSSE {
-						if _, err := fmt.Fprint(c.Writer, pending); err != nil {
-							clientDisconnected = true
-							logger.L().Info("openai chat_completions stream: client disconnected while flushing pending chunks",
-								zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
-							)
-							break
-						}
-					}
-					pendingSSE = pendingSSE[:0]
-					clientOutputStarted = !clientDisconnected
-					if clientDisconnected {
+		for _, chunk := range chunks {
+			refusalDetector.ObserveChatChunk(chunk)
+			sse, err := apicompat.ChatChunkToSSE(chunk)
+			if err != nil {
+				logger.L().Warn("openai chat_completions stream: failed to marshal chunk",
+					zap.Error(err),
+					zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
+				)
+				continue
+			}
+			if !clientOutputStarted && !canReleasePrelude() {
+				pendingSSE = append(pendingSSE, sse)
+				continue
+			}
+			if !clientOutputStarted {
+				writeStreamHeaders()
+				for _, pending := range pendingSSE {
+					if _, err := fmt.Fprint(c.Writer, pending); err != nil {
+						clientDisconnected = true
+						logger.L().Info("openai chat_completions stream: client disconnected while flushing pending chunks",
+							zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
+						)
 						break
 					}
 				}
-				if _, err := fmt.Fprint(c.Writer, sse); err != nil {
-					clientDisconnected = true
-					logger.L().Info("openai chat_completions stream: client disconnected, continuing to drain upstream for billing",
-						zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
-					)
+				pendingSSE = pendingSSE[:0]
+				clientOutputStarted = !clientDisconnected
+				if clientDisconnected {
 					break
 				}
+			}
+			if _, err := fmt.Fprint(c.Writer, sse); err != nil {
+				clientDisconnected = true
+				logger.L().Info("openai chat_completions stream: client disconnected, continuing to drain upstream for billing",
+					zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
+				)
+				break
 			}
 		}
 		if len(chunks) > 0 && !clientDisconnected && clientOutputStarted {
@@ -1313,11 +1315,16 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	done := make(chan struct{})
 	var lastReadAt int64
 	atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
+	queueBudget := newSSEQueueBudget(s.cfg)
 	sendEvent := func(ev scanEvent) bool {
+		if !queueBudget.acquire(len(ev.line), done) {
+			return false
+		}
 		select {
 		case events <- ev:
 			return true
 		case <-done:
+			queueBudget.release(len(ev.line))
 			return false
 		}
 	}
@@ -1350,6 +1357,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	for {
 		select {
 		case ev, ok := <-events:
+			if ok {
+				queueBudget.release(len(ev.line))
+			}
 			if !ok {
 				if frame, ok := parser.Finish(); ok {
 					if strings.TrimSpace(frame.Data) == "[DONE]" {

@@ -25,20 +25,30 @@ type anthropicNativeScanResult struct {
 // reader only advances on demand, so event processing or downstream writes
 // are never charged against the next read interval.
 type anthropicNativeLinePump struct {
-	scanner  *bufio.Scanner
-	body     io.ReadCloser
-	interval time.Duration
-	timer    *time.Timer
-	read     chan struct{}
-	results  chan anthropicNativeScanResult
-	done     chan struct{}
-	current  anthropicNativeScanResult
-	finished bool
-	pending  bool
+	scanner     *bufio.Scanner
+	body        io.ReadCloser
+	interval    time.Duration
+	timer       *time.Timer
+	read        chan struct{}
+	results     chan anthropicNativeScanResult
+	done        chan struct{}
+	queueBudget *sseQueueBudget
+	current     anthropicNativeScanResult
+	finished    bool
+	pending     bool
 }
 
-func newAnthropicNativeLinePump(scanner *bufio.Scanner, body io.ReadCloser, interval time.Duration) *anthropicNativeLinePump {
-	p := &anthropicNativeLinePump{scanner: scanner, body: body, interval: interval}
+func newAnthropicNativeLinePump(scanner *bufio.Scanner, body io.ReadCloser, interval time.Duration, configs ...*config.Config) *anthropicNativeLinePump {
+	var cfg *config.Config
+	if len(configs) > 0 {
+		cfg = configs[0]
+	}
+	p := &anthropicNativeLinePump{
+		scanner:     scanner,
+		body:        body,
+		interval:    interval,
+		queueBudget: newSSEQueueBudget(cfg),
+	}
 	return p
 }
 
@@ -53,7 +63,17 @@ func (p *anthropicNativeLinePump) start() {
 				return
 			case <-p.read:
 				result := p.readLine()
-				p.results <- result
+				if result.ok && p.queueBudget != nil && !p.queueBudget.acquire(len(result.line), p.done) {
+					return
+				}
+				select {
+				case p.results <- result:
+				case <-p.done:
+					if result.ok && p.queueBudget != nil {
+						p.queueBudget.release(len(result.line))
+					}
+					return
+				}
 				if !result.ok {
 					return
 				}
@@ -100,6 +120,9 @@ func (p *anthropicNativeLinePump) nextOrClientGone(clientGone <-chan struct{}) (
 			}
 			select {
 			case p.current = <-p.results:
+				if p.current.ok && p.queueBudget != nil {
+					p.queueBudget.release(len(p.current.line))
+				}
 				p.pending = false
 			case <-timeout:
 				p.current = anthropicNativeScanResult{err: ErrAnthropicNativeStreamIdle}

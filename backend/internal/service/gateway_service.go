@@ -33,6 +33,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/anthropicfp"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
@@ -6424,6 +6425,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 
 	type scanEvent struct {
 		line string
@@ -6431,11 +6433,16 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 	events := make(chan scanEvent, 16)
 	done := make(chan struct{})
+	queueBudget := newSSEQueueBudget(s.cfg)
 	sendEvent := func(ev scanEvent) bool {
+		if !queueBudget.acquire(len(ev.line), done) {
+			return false
+		}
 		select {
 		case events <- ev:
 			return true
 		case <-done:
+			queueBudget.release(len(ev.line))
 			return false
 		}
 	}
@@ -6499,6 +6506,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	for {
 		select {
 		case ev, ok := <-events:
+			if ok {
+				queueBudget.release(len(ev.line))
+			}
 			if !ok {
 				if !clientDisconnected {
 					// 兜底补刷，确保最后一个未以空行结尾的事件也能及时送达客户端。
@@ -8834,6 +8844,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	}
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 
 	type scanEvent struct {
 		line string
@@ -8842,11 +8853,16 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	// 独立 goroutine 读取上游，避免读取阻塞导致超时/keepalive无法处理
 	events := make(chan scanEvent, 16)
 	done := make(chan struct{})
+	queueBudget := newSSEQueueBudget(s.cfg)
 	sendEvent := func(ev scanEvent) bool {
+		if !queueBudget.acquire(len(ev.line), done) {
+			return false
+		}
 		select {
 		case events <- ev:
 			return true
 		case <-done:
+			queueBudget.release(len(ev.line))
 			return false
 		}
 	}
@@ -9112,6 +9128,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	for {
 		select {
 		case ev, ok := <-events:
+			if ok {
+				queueBudget.release(len(ev.line))
+			}
 			if !ok {
 				// 上游完成，返回结果
 				if !sawTerminalEvent {
@@ -9182,6 +9201,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				}
 
 				outputBlocks, data, usagePatch, err := processSSEEvent(pendingEventLines)
+				clear(pendingEventLines)
 				pendingEventLines = pendingEventLines[:0]
 				if err != nil {
 					if clientDisconnected {
@@ -10248,8 +10268,8 @@ func detachStreamUpstreamContext(ctx context.Context, stream bool) (context.Cont
 	return detachUpstreamContext(ctx)
 }
 
-func detachUpstreamContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return detachUpstreamContextWithTimeout(ctx, detachedUpstreamMaxLifetime)
+func detachUpstreamContext(ctx context.Context, drainTimeout ...time.Duration) (context.Context, context.CancelFunc) {
+	return detachUpstreamContextWithTimeout(ctx, detachedUpstreamMaxLifetime, drainTimeout...)
 }
 
 type detachedUpstreamLifecycle struct {
@@ -10261,7 +10281,7 @@ type detachedUpstreamLifecycle struct {
 
 type detachedUpstreamLifecycleKey struct{}
 
-func detachUpstreamContextWithTimeout(ctx context.Context, maxLifetime time.Duration) (context.Context, context.CancelFunc) {
+func detachUpstreamContextWithTimeout(ctx context.Context, maxLifetime time.Duration, drainTimeout ...time.Duration) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -10269,7 +10289,7 @@ func detachUpstreamContextWithTimeout(ctx context.Context, maxLifetime time.Dura
 		maxLifetime = detachedUpstreamMaxLifetime
 	}
 
-	detachedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), maxLifetime)
+	detachedCtx, cancel := context.WithTimeout(pkghttputil.DetachUpstreamContext(ctx, drainTimeout...), maxLifetime)
 	lifecycle := &detachedUpstreamLifecycle{cancel: cancel}
 	if ctx.Err() != nil {
 		// Before output, a canceled parent (including a request timeout or a
