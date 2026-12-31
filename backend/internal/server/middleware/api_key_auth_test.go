@@ -6,18 +6,232 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
+
+func TestAPIKeyAuthLookupFailureWhenClientGoneReturns499(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+
+	for _, tc := range []struct {
+		name    string
+		cancel  bool
+		want    int
+		wantLog bool
+	}{
+		{name: "client gone", cancel: true, want: statusClientClosedRequest, wantLog: false},
+		{name: "server failure", cancel: false, want: http.StatusInternalServerError, wantLog: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cancel context.CancelFunc
+			repo := &stubApiKeyRepo{getByKey: func(lookupCtx context.Context, _ string) (*service.APIKey, error) {
+				if tc.cancel {
+					// 查库期间客户端断开：net/http 取消请求 ctx，驱动返回 context 错误。
+					cancel()
+					return nil, lookupCtx.Err()
+				}
+				return nil, errors.New("db unavailable")
+			}}
+			svc := service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg)
+
+			for _, mw := range []gin.HandlerFunc{
+				gin.HandlerFunc(NewAPIKeyAuthMiddleware(svc, nil, cfg)),
+				APIKeyAuthWithSubscriptionGoogle(svc, nil, cfg),
+			} {
+				core, logs := observer.New(zap.WarnLevel)
+				var ctx context.Context
+				ctx, cancel = context.WithCancel(logger.IntoContext(context.Background(), zap.New(core)))
+				r := gin.New()
+				r.Use(mw)
+				r.GET("/t", func(c *gin.Context) { c.Status(http.StatusOK) })
+				w := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodGet, "/t", nil).WithContext(ctx)
+				req.Header.Set("x-api-key", "sk-test-key")
+				req.Header.Set("x-goog-api-key", "sk-test-key")
+				r.ServeHTTP(w, req)
+				require.Equal(t, tc.want, w.Code)
+				if tc.wantLog {
+					entries := logs.All()
+					require.Len(t, entries, 1)
+					require.Equal(t, "api key lookup failed", entries[0].Message)
+					fields := entries[0].ContextMap()
+					require.Equal(t, "repository_error", fields["error_kind"])
+					require.Equal(t, false, fields["timeout"])
+					require.NotContains(t, fields, "error")
+					require.NotContains(t, fields, "error_summary")
+				} else {
+					require.Empty(t, logs.All())
+				}
+				cancel()
+			}
+		})
+	}
+}
+
+type stubSQLStateError struct {
+	state string
+	msg   string
+}
+
+func (e *stubSQLStateError) Error() string    { return e.msg }
+func (e *stubSQLStateError) SQLState() string { return e.state }
+
+func TestAPIKeyAuthLookupFailureSanitizesRawIPAndCredentialsInLogs(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+
+	cases := []struct {
+		name         string
+		repoErr      error
+		wantKind     string
+		wantSQLState string
+		wantNetOp    string
+		wantTimeout  bool
+		forbidden    []string
+	}{
+		{
+			name: "ipv4_socket_address_stripped",
+			repoErr: &net.OpError{
+				Op:   "dial",
+				Net:  "tcp",
+				Addr: &net.TCPAddr{IP: net.IPv4(10, 20, 30, 40), Port: 5432},
+				Err:  syscall.ECONNREFUSED,
+			},
+			wantKind:    "net_connect",
+			wantNetOp:   "dial",
+			wantTimeout: false,
+			forbidden:   []string{"10.20.30.40", "5432"},
+		},
+		{
+			name: "typed_sqlstate_with_quoted_password_and_ips_never_logged",
+			repoErr: &stubSQLStateError{
+				state: "08006",
+				msg:   "connect failed: password='my secret with spaces' host=10.20.30.40 port=5432 [2001:db8::1]:5432",
+			},
+			wantKind:     "sql_error",
+			wantSQLState: "08006",
+			wantTimeout:  false,
+			forbidden:    []string{"secret", "spaces", "10.20.30.40", "2001:db8", "5432"},
+		},
+		{
+			name:         "plain_text_sqlstate_in_password_not_extracted",
+			repoErr:      errors.New("dial failed password='SQLSTATE AB123' host=10.20.30.40"),
+			wantKind:     "repository_error",
+			wantSQLState: "",
+			wantTimeout:  false,
+			forbidden:    []string{"AB123", "password", "10.20.30.40"},
+		},
+		{
+			name:        "deadline_exceeded_closed_set_kind",
+			repoErr:     fmt.Errorf("query host=10.20.30.40:5432 failed: %w", context.DeadlineExceeded),
+			wantKind:    "context_deadline_exceeded",
+			wantTimeout: true,
+			forbidden:   []string{"10.20.30.40", "5432"},
+		},
+	}
+
+	allowedKeys := map[string]struct{}{
+		"error_kind": {},
+		"timeout":    {},
+		"sql_state":  {},
+		"net_op":     {},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &stubApiKeyRepo{getByKey: func(context.Context, string) (*service.APIKey, error) {
+				return nil, tc.repoErr
+			}}
+			svc := service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg)
+
+			for _, mwCase := range []struct {
+				name string
+				mw   gin.HandlerFunc
+			}{
+				{name: "openai_anthropic", mw: gin.HandlerFunc(NewAPIKeyAuthMiddleware(svc, nil, cfg))},
+				{name: "google", mw: APIKeyAuthWithSubscriptionGoogle(svc, nil, cfg)},
+			} {
+				t.Run(mwCase.name, func(t *testing.T) {
+					core, logs := observer.New(zap.WarnLevel)
+					ctx := logger.IntoContext(context.Background(), zap.New(core))
+					r := gin.New()
+					r.Use(mwCase.mw)
+					r.GET("/t", func(c *gin.Context) { c.Status(http.StatusOK) })
+					w := httptest.NewRecorder()
+					req := httptest.NewRequest(http.MethodGet, "/t", nil).WithContext(ctx)
+					req.Header.Set("x-api-key", "sk-test-key")
+					req.Header.Set("x-goog-api-key", "sk-test-key")
+					r.ServeHTTP(w, req)
+
+					require.Equal(t, http.StatusInternalServerError, w.Code)
+					entries := logs.All()
+					require.Len(t, entries, 1)
+					require.Equal(t, "api key lookup failed", entries[0].Message)
+					fields := entries[0].ContextMap()
+					for k := range fields {
+						_, ok := allowedKeys[k]
+						require.True(t, ok, "unexpected non-allowlist log field %q in %v", k, fields)
+					}
+					require.Equal(t, tc.wantKind, fields["error_kind"])
+					require.Equal(t, tc.wantTimeout, fields["timeout"])
+					if tc.wantSQLState != "" {
+						require.Equal(t, tc.wantSQLState, fields["sql_state"])
+					} else {
+						require.NotContains(t, fields, "sql_state", "untyped error text must never populate sql_state")
+					}
+					if tc.wantNetOp != "" {
+						require.Equal(t, tc.wantNetOp, fields["net_op"])
+					}
+					rendered := entries[0].Message + " " + fmt.Sprint(fields)
+					for _, secret := range tc.forbidden {
+						require.NotContains(t, rendered, secret)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestAPIKeyAuthRejectsNonUTF8KeyAsInvalid(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := &stubApiKeyRepo{getByKey: func(context.Context, string) (*service.APIKey, error) {
+		// Postgres 拒绝非 UTF-8 参数（SQLSTATE 22021），不应走到这里。
+		return nil, errors.New("invalid byte sequence for encoding UTF8")
+	}}
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	svc := service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg)
+
+	for _, mw := range []gin.HandlerFunc{
+		gin.HandlerFunc(NewAPIKeyAuthMiddleware(svc, nil, cfg)),
+		APIKeyAuthWithSubscriptionGoogle(svc, nil, cfg),
+	} {
+		r := gin.New()
+		r.Use(mw)
+		r.GET("/t", func(c *gin.Context) { c.Status(http.StatusOK) })
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/t", nil)
+		req.Header.Set("x-api-key", "sk-\xff\xfe")
+		req.Header.Set("x-goog-api-key", "sk-\xff\xfe")
+		r.ServeHTTP(w, req)
+		require.Equal(t, http.StatusUnauthorized, w.Code)
+	}
+}
 
 func TestSimpleModeBypassesQuotaCheck(t *testing.T) {
 	gin.SetMode(gin.TestMode)

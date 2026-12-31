@@ -4,11 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
@@ -211,7 +209,7 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 	}
 
 	readStart := time.Now()
-	body, err := readGrokVoiceGatewayBody(c, h.effectiveGrokVoiceBodyReadIdleTimeout())
+	body, err := readGrokVoiceGatewayBody(c, h.effectiveGrokVoiceBodyReadIdleTimeout(c))
 	if err != nil {
 		if errors.Is(err, errGrokVoiceBodyRequired) {
 			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -566,11 +564,22 @@ func (h *OpenAIGatewayHandler) recordGrokVoiceUsage(
 
 var errGrokVoiceBodyRequired = errors.New("request body is required")
 
-func (h *OpenAIGatewayHandler) effectiveGrokVoiceBodyReadIdleTimeout() time.Duration {
+// effectiveGrokVoiceBodyReadIdleTimeout resolves the per-read body timeout for
+// Grok Voice endpoints. When the request is already wrapped by server-level
+// WithBodyReadTimeout it returns 0 to avoid competing deadlines; otherwise it
+// honors h.grokVoiceBodyReadIdleTimeout (test override) or
+// cfg.Gateway.RequestBodyReadTimeoutSeconds (0 disables).
+func (h *OpenAIGatewayHandler) effectiveGrokVoiceBodyReadIdleTimeout(c *gin.Context) time.Duration {
 	if h != nil && h.grokVoiceBodyReadIdleTimeout > 0 {
 		return h.grokVoiceBodyReadIdleTimeout
 	}
-	return pkghttputil.DefaultRequestBodyReadIdleTimeout
+	if c != nil && pkghttputil.HasBodyReadTimeout(c.Request) {
+		return 0
+	}
+	if h != nil && h.cfg != nil && h.cfg.Gateway.RequestBodyReadTimeoutSeconds > 0 {
+		return time.Duration(h.cfg.Gateway.RequestBodyReadTimeoutSeconds) * time.Second
+	}
+	return 0
 }
 
 // readGrokVoiceGatewayBody returns errGrokVoiceBodyRequired for a missing body;
@@ -590,36 +599,34 @@ func readGrokVoiceGatewayBody(c *gin.Context, idleTimeout time.Duration) ([]byte
 
 // classifyGrokVoiceBodyReadFailure maps body read failures from Grok Voice routes
 // to accurate HTTP status codes (413 too large, 408 timeout, 499 client disconnect,
-// 400 incomplete/malformed) while recording strictly payload-free diagnostics.
+// 400 incomplete/malformed) using the shared classifier as the single source of
+// truth for both status and payload-free diagnostics while preserving Grok Voice
+// client messages.
 func classifyGrokVoiceBodyReadFailure(c *gin.Context, reqLog *zap.Logger, err error, readDuration time.Duration) (int, string) {
 	setOpsRequestBodyDiagnostics(c, err, readDuration)
-	if maxErr, ok := extractMaxBytesError(err); ok {
-		return http.StatusRequestEntityTooLarge, buildBodyTooLargeMessage(maxErr.Limit)
+	failure := pkghttputil.DescribeRequestBodyReadFailure(c.Request, err)
+	if failure.Kind == pkghttputil.RequestBodyReadErrorMaxBytes {
+		return failure.Status, buildBodyTooLargeMessage(failure.MaxBytesLimit)
 	}
-	logRequestBodyReadFailure(reqLog, c.Request, err)
-	info, _ := pkghttputil.RequestBodyReadErrorInfo(err)
-	// Check timeout before client disconnect because an HTTP/1 read deadline
-	// can also cancel the request context.
-	if (info != nil && info.Kind == pkghttputil.RequestBodyReadTimeout) || isGrokVoiceBodyReadTimeout(err) {
-		return http.StatusRequestTimeout, requestBodyReadClientMessage(err)
-	}
-	if (info != nil && info.Kind == pkghttputil.RequestBodyReadClientDisconnected) ||
-		errors.Is(err, context.Canceled) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
-		failoverClientGone(c) {
-		return statusClientClosedRequest, requestBodyReadClientMessage(err)
-	}
-	return http.StatusBadRequest, requestBodyReadClientMessage(err)
+	logRequestBodyReadFailure(reqLog, failure)
+	return failure.Status, grokVoiceBodyReadClientMessage(failure.Kind, err)
 }
 
-func isGrokVoiceBodyReadTimeout(err error) bool {
-	if err == nil {
-		return false
+func grokVoiceBodyReadClientMessage(kind string, err error) string {
+	switch kind {
+	case pkghttputil.RequestBodyReadErrorTimeout:
+		return "Request body upload timed out"
+	case pkghttputil.RequestBodyReadErrorClientDisconnect:
+		return "Request body upload was interrupted before completion"
+	case pkghttputil.RequestBodyReadErrorTruncated:
+		return "Request body is incomplete"
+	case pkghttputil.RequestBodyReadErrorUnsupportedContentEncoding:
+		return "Unsupported request Content-Encoding"
+	case pkghttputil.RequestBodyReadErrorDecodeContentEncoding:
+		return "Failed to decode request body"
+	default:
+		return requestBodyReadClientMessage(err)
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // extractGrokTTSInputText pulls the primary spoken text from a TTS JSON body.

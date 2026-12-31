@@ -603,6 +603,22 @@ func TestAPIKeyService_GetByKeyAllowsMaximumLength(t *testing.T) {
 	require.Equal(t, int32(1), repoCalls.Load())
 }
 
+func TestAPIKeyService_GetByKeyRejectsNonUTF8BeforeLookup(t *testing.T) {
+	var cacheCalls atomic.Int32
+	cache := &authCacheStub{getAuthCache: func(context.Context, string) (*APIKeyAuthCacheEntry, error) {
+		cacheCalls.Add(1)
+		return nil, redis.Nil
+	}}
+	repo := &authRepoStub{getByKeyForAuth: func(context.Context, string) (*APIKey, error) {
+		t.Fatal("non-UTF-8 credential reached repository")
+		return nil, nil
+	}}
+	svc := NewAPIKeyService(repo, nil, nil, nil, nil, cache, &config.Config{APIKeyAuth: config.APIKeyAuthCacheConfig{L2TTLSeconds: 60}})
+	_, err := svc.GetByKey(context.Background(), "sk-\xff\xfe")
+	require.ErrorIs(t, err, ErrAPIKeyNotFound)
+	require.Zero(t, cacheCalls.Load())
+}
+
 func TestAPIKeyService_AuthLookupBulkheadRejectsExcessMisses(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})

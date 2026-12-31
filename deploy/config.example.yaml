@@ -265,6 +265,9 @@ gateway:
   # Max request body size in bytes (default: 512MB)
   # 请求体最大字节数（默认 512MB）
   max_body_size: 512000000
+  # Individual socket read deadline during request body upload (seconds); does not limit total upload or SSE lifetime; 0 disables.
+  # 请求体上传单次读取超时（秒），不限制持续有数据到达的总上传或 SSE 流时长；0 表示关闭（合法范围 0–3600）。
+  request_body_read_timeout_seconds: 120
   # Pure-text endpoint body limit (embeddings and alpha/search), default 32 MiB.
   # 纯文本端点请求体上限（embeddings、alpha/search），默认 32 MiB。
   text_max_body_size: 33554432

@@ -19,6 +19,7 @@ func TestLoadHTTPIngressSafetyDefaults(t *testing.T) {
 	// Local production default must stay 30s (not upstream 10s).
 	require.Equal(t, 30, cfg.Server.ReadHeaderTimeout)
 	require.Equal(t, 64*1024, cfg.Server.MaxHeaderBytes)
+	require.Equal(t, 120, cfg.Gateway.RequestBodyReadTimeoutSeconds)
 	require.Equal(t, int64(32*1024*1024), cfg.Gateway.TextMaxBodySize)
 	require.True(t, cfg.APIKeyAuth.InvalidAbuse.Enabled)
 	require.Equal(t, 120, cfg.APIKeyAuth.InvalidAbuse.Threshold)
@@ -93,6 +94,16 @@ func TestValidateHTTPIngressSafetyErrors(t *testing.T) {
 			mutate:  func(c *Config) { c.Gateway.TextMaxBodySize = c.Gateway.MaxBodySize + 1 },
 			wantErr: "gateway.text_max_body_size",
 		},
+		{
+			name:    "gateway request body read timeout negative",
+			mutate:  func(c *Config) { c.Gateway.RequestBodyReadTimeoutSeconds = -1 },
+			wantErr: "gateway.request_body_read_timeout_seconds",
+		},
+		{
+			name:    "gateway request body read timeout too large",
+			mutate:  func(c *Config) { c.Gateway.RequestBodyReadTimeoutSeconds = 3601 },
+			wantErr: "gateway.request_body_read_timeout_seconds",
+		},
 	}
 
 	for _, tc := range cases {
@@ -107,5 +118,17 @@ func TestValidateHTTPIngressSafetyErrors(t *testing.T) {
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tc.wantErr)
 		})
+	}
+}
+
+func TestValidateGatewayRequestBodyReadTimeoutBoundaries(t *testing.T) {
+	for _, secs := range []int{0, 3600} {
+		viper.Reset()
+		t.Setenv("JWT_SECRET", "test-secret-for-unit-tests-only-1234567890")
+		t.Setenv("TOTP_ENCRYPTION_KEY", "test-totp-key-for-unit-tests-only-1234567890")
+		cfg, err := Load()
+		require.NoError(t, err)
+		cfg.Gateway.RequestBodyReadTimeoutSeconds = secs
+		require.NoError(t, cfg.Validate(), "seconds=%d", secs)
 	}
 }
