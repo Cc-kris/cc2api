@@ -7,14 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
@@ -51,6 +54,29 @@ func isValidCustomMenuRelativeURL(raw string) bool {
 		return false
 	}
 	return customMenuRelativeURLPattern.MatchString(raw)
+}
+
+// validateDocURL validates non-empty doc_url values: rejects control characters,
+// requires an http/https scheme (case-insensitive), and requires a non-empty host.
+func validateDocURL(raw string) error {
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("doc URL must not contain control characters")
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid doc URL: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported doc URL scheme")
+	}
+	if strings.TrimSpace(parsed.Host) == "" || parsed.Hostname() == "" {
+		return fmt.Errorf("doc URL missing host")
+	}
+	return nil
 }
 
 func scopesContainOpenID(scopes string) bool {
@@ -1799,6 +1825,17 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			response.BadRequest(c, "Frontend URL must be an absolute http(s) URL")
 			return
 		}
+	}
+
+	// 文档链接验证（允许空字符串以清空文档链接；非空仅允许 http/https 绝对 URL）
+	if strings.TrimSpace(req.DocURL) != "" {
+		if err := validateDocURL(req.DocURL); err != nil {
+			response.BadRequest(c, "Doc URL must be an absolute http(s) URL")
+			return
+		}
+		req.DocURL = strings.TrimSpace(req.DocURL)
+	} else {
+		req.DocURL = ""
 	}
 
 	// 自定义菜单项验证
@@ -4061,7 +4098,7 @@ func (h *SettingHandler) SendTestEmail(c *gin.Context) {
 <body>
     <div class="container">
         <div class="header">
-            <h1>` + siteName + `</h1>
+            <h1>` + html.EscapeString(siteName) + `</h1>
         </div>
         <div class="content">
             <div class="success">✓</div>
