@@ -9655,7 +9655,7 @@ function addWebSearchProvider() {
   expandedProviders[idx] = true;
 }
 
-function formatSubscribedAt(ts: number | null): string {
+function formatSubscribedAt(ts: number | null | undefined): string {
   if (!ts) return "";
   // Use UTC to avoid timezone drift on repeated edits
   const d = new Date(ts * 1000);

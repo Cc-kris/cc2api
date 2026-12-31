@@ -1539,6 +1539,40 @@ export default {
         "oauthSchedulingRateMultiplier": "Multiplicateur de référence de sélection OAuth",
         "oauthSchedulingRateMultiplierHint": "Laisser vide pour utiliser le multiplicateur de facturation propre à chaque compte OAuth. La valeur explicite 0 est autorisée ; les valeurs négatives et NaN sont refusés. Utilisé uniquement comme référence de classement dans la planification standard et avancée, jamais comme taux de facturation réel.",
         "oauthSchedulingRateMultiplierInvalid": "Le multiplicateur de référence OAuth doit être un nombre fini non négatif (0 autorisé), ou vide pour utiliser les taux des comptes."
+      },
+      "webSearchEmulation": {
+        "title": "Émulation Web Search",
+        "description": "Émule web_search via des moteurs de recherche tiers pour les comptes clé API Anthropic et OpenAI qui ne le prennent pas en charge nativement",
+        "enabled": "Activer l'émulation Web Search",
+        "enabledHint": "Interrupteur global. Lorsqu'il est désactivé, l'émulation Web Search est inactive pour tous les canaux et comptes.",
+        "providers": "Fournisseurs de recherche",
+        "addProvider": "Ajouter un fournisseur",
+        "providerType": "Type de fournisseur",
+        "apiKey": "Clé API",
+        "apiKeyPlaceholder": "Saisir la clé API",
+        "apiKeyConfigured": "Configurée",
+        "showApiKey": "Afficher",
+        "hideApiKey": "Masquer",
+        "copyApiKey": "Copier",
+        "copied": "Copié",
+        "quotaLimit": "Limite de quota",
+        "quotaLimitHint": "Laisser vide pour illimité ; doit être > 0 si défini",
+        "quotaLimitMustBePositive": "La limite de quota doit être supérieure à 0",
+        "subscribedAt": "Date d'abonnement",
+        "subscribedAtHint": "Le quota est réinitialisé chaque mois à partir de cette date ; laisser vide pour désactiver la réinitialisation automatique",
+        "quotaUsage": "Utilisation",
+        "resetUsage": "Réinitialiser",
+        "resetUsageConfirm": "Réinitialiser le compteur d'utilisation pour ce fournisseur ?",
+        "resetUsageSuccess": "Compteur d'utilisation réinitialisé",
+        "proxy": "Proxy",
+        "removeProvider": "Supprimer",
+        "noProviders": "Aucun fournisseur de recherche configuré",
+        "test": "Tester",
+        "testDefaultQuery": "Grands événements mondiaux cette année",
+        "testing": "Recherche en cours...",
+        "testResultTitle": "Résultats de recherche",
+        "testResultProvider": "Fournisseur",
+        "testNoResults": "Aucun résultat trouvé"
       }
     },
     "ops": {
@@ -1713,6 +1747,13 @@ export default {
     },
     "accounts": {
       "vertexGeminiLabel": "Agent Platform (Vertex)",
+      "anthropic": {
+        "webSearchEmulation": "Émulation Web Search",
+        "webSearchEmulationDesc": "Choisissez comment ce compte clé API traite les requêtes Messages web_search éligibles. Lorsque l'émulation est activée, la passerelle utilise son fournisseur de recherche configuré. L'option Hériter utilise le paramètre du canal.",
+        "webSearchDefault": "Hériter du paramètre du canal",
+        "webSearchEnabled": "Activé",
+        "webSearchDisabled": "Désactivé"
+      },
       "autoPause5hThreshold": "Seuil d'utilisation 5h (%)",
       "autoPause7dThreshold": "Seuil d'utilisation 7j (%)",
       "autoPauseThresholdHint": "Laisser vide ou saisir 0 pour utiliser le seuil global par défaut (configuré dans les paramètres Ops) ; saisir une valeur pour le remplacer. Atteindre le seuil ignore uniquement le compte lors de la planification sans modifier schedulable.",
@@ -1934,6 +1975,9 @@ export default {
         "cacheReadMultiplier": "Multiplicateur de lecture de cache"
       },
       "form": {
+        "webSearchEmulation": "Émulation Web Search",
+        "webSearchEmulationHint": "⚠️ Lorsqu'elle est activée, les comptes clé API des groupes {platform} de ce canal intercepteront les requêtes web_search (hors OAuth/setup-token ; la désactivation au niveau du compte est prioritaire). À utiliser avec prudence.",
+        "webSearchEmulationGlobalDisabled": "Veuillez d'abord activer l'interrupteur global dans Paramètres → Passerelle → Émulation Web Search",
         "timePricing": "Multiplicateurs de plage horaire et de niveau de service",
         "timePricingHint": "Les intervalles sont semi-ouverts à droite ; sans correspondance, le facteur est 1."
       }

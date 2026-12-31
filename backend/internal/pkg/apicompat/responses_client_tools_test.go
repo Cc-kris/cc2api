@@ -106,6 +106,141 @@ func TestAdaptResponsesClientToolsWithInheritedMapping(t *testing.T) {
 	require.Equal(t, "custom_tool_call", requireResponsesClientToolValue[map[string]any](t, requireResponsesClientToolValue[[]any](t, explicit["input"])[0])["type"])
 }
 
+func TestAdaptResponsesClientToolsWithInheritedMapping_LowersFollowupHistoryWithoutTools(t *testing.T) {
+	req := map[string]any{
+		"input": []any{
+			map[string]any{
+				"type": "custom_tool_call", "name": "exec",
+				"call_id": "call_1", "input": "pwd",
+			},
+			map[string]any{
+				"type": "custom_tool_call_output", "call_id": "call_1",
+				"id":     "ctco_client_output_1",
+				"output": []any{map[string]any{"type": "input_text", "text": "ok"}},
+			},
+		},
+	}
+	inherited := ResponsesClientToolMapping{CustomTools: map[string]bool{"exec": true}}
+
+	mapping, changed, err := AdaptResponsesClientToolsWithInheritedMapping(req, inherited)
+
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, inherited, mapping)
+	items := requireResponsesClientToolValue[[]any](t, req["input"])
+	call := requireResponsesClientToolValue[map[string]any](t, items[0])
+	require.Equal(t, "function_call", call["type"])
+	require.JSONEq(t, `{"input":"pwd"}`, requireResponsesClientToolValue[string](t, call["arguments"]))
+	require.NotContains(t, call, "input")
+	output := requireResponsesClientToolValue[map[string]any](t, items[1])
+	require.Equal(t, "function_call_output", output["type"])
+	require.NotContains(t, output, "id")
+	require.Equal(t, []any{map[string]any{"type": "input_text", "text": "ok"}}, output["output"])
+}
+
+func TestAdaptResponsesClientToolsWithInheritedMapping_ExplicitToolsReplaceInheritedMapping(t *testing.T) {
+	inherited := ResponsesClientToolMapping{CustomTools: map[string]bool{"exec": true}}
+
+	t.Run("explicit empty tools clears inherited mapping", func(t *testing.T) {
+		req := map[string]any{
+			"tools": []any{},
+			"input": []any{map[string]any{
+				"type": "custom_tool_call", "name": "exec", "input": "pwd",
+			}},
+		}
+
+		mapping, changed, err := AdaptResponsesClientToolsWithInheritedMapping(req, inherited)
+
+		require.NoError(t, err)
+		require.False(t, changed)
+		require.Empty(t, mapping)
+		require.Equal(t, "custom_tool_call", requireResponsesClientToolValue[map[string]any](t, requireResponsesClientToolValue[[]any](t, req["input"])[0])["type"])
+	})
+
+	t.Run("explicit malformed tools replaces inherited mapping", func(t *testing.T) {
+		req := map[string]any{
+			"tools": "malformed",
+			"input": []any{map[string]any{
+				"type": "custom_tool_call", "name": "exec", "input": "pwd",
+			}},
+		}
+
+		mapping, changed, err := AdaptResponsesClientToolsWithInheritedMapping(req, inherited)
+
+		require.NoError(t, err)
+		require.False(t, changed)
+		require.Empty(t, mapping)
+		require.Equal(t, "custom_tool_call", requireResponsesClientToolValue[map[string]any](t, requireResponsesClientToolValue[[]any](t, req["input"])[0])["type"])
+	})
+
+	t.Run("explicit new tools replaces inherited mapping", func(t *testing.T) {
+		req := map[string]any{
+			"tools": []any{map[string]any{"type": "custom", "name": "other"}},
+			"input": []any{
+				map[string]any{"type": "custom_tool_call", "name": "exec", "call_id": "c1", "input": "pwd"},
+				map[string]any{"type": "custom_tool_call", "name": "other", "call_id": "c2", "input": "ls"},
+			},
+		}
+
+		mapping, changed, err := AdaptResponsesClientToolsWithInheritedMapping(req, inherited)
+
+		require.NoError(t, err)
+		require.True(t, changed)
+		require.Equal(t, ResponsesClientToolMapping{CustomTools: map[string]bool{"other": true}}, mapping)
+		items := requireResponsesClientToolValue[[]any](t, req["input"])
+		require.Equal(t, "custom_tool_call", requireResponsesClientToolValue[map[string]any](t, items[0])["type"])
+		require.Equal(t, "function_call", requireResponsesClientToolValue[map[string]any](t, items[1])["type"])
+	})
+}
+
+func TestAdaptResponsesClientTools_NormalizesCustomToolOutput(t *testing.T) {
+	tests := []struct {
+		name       string
+		output     any
+		wantOutput any
+	}{
+		{
+			name: "supported content parts remain an array",
+			output: []any{
+				map[string]any{"type": "input_text", "text": "ok"},
+				map[string]any{"type": "input_image", "image_url": "https://example.com/image.png"},
+				map[string]any{"type": "input_file", "file_id": "file_123"},
+			},
+			wantOutput: []any{
+				map[string]any{"type": "input_text", "text": "ok"},
+				map[string]any{"type": "input_image", "image_url": "https://example.com/image.png"},
+				map[string]any{"type": "input_file", "file_id": "file_123"},
+			},
+		},
+		{name: "ordinary object is stringified", output: map[string]any{"ok": true}, wantOutput: `{"ok":true}`},
+		{name: "arbitrary array is stringified", output: []any{"ok"}, wantOutput: `["ok"]`},
+		{name: "empty array is stringified", output: []any{}, wantOutput: `[]`},
+		{name: "mixed array is stringified", output: []any{map[string]any{"type": "input_text", "text": "ok"}, "bad"}, wantOutput: `[{"text":"ok","type":"input_text"},"bad"]`},
+		{name: "unknown content type is stringified", output: []any{map[string]any{"type": "output_text", "text": "bad"}}, wantOutput: `[{"text":"bad","type":"output_text"}]`},
+		{name: "whitespace-padded content type is stringified", output: []any{map[string]any{"type": " input_text ", "text": "bad"}}, wantOutput: `[{"text":"bad","type":" input_text "}]`},
+		{name: "missing content type is stringified", output: []any{map[string]any{"text": "bad"}}, wantOutput: `[{"text":"bad"}]`},
+		{name: "non-string content type is stringified", output: []any{map[string]any{"type": 1}}, wantOutput: `[{"type":1}]`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := map[string]any{
+				"tools": []any{map[string]any{"type": "custom", "name": "exec"}},
+				"input": []any{map[string]any{
+					"type": "custom_tool_call_output", "call_id": "call_1", "output": tc.output,
+				}},
+			}
+
+			_, changed, err := AdaptResponsesClientTools(req)
+			require.NoError(t, err)
+			require.True(t, changed)
+			item := requireResponsesClientToolValue[map[string]any](t, requireResponsesClientToolValue[[]any](t, req["input"])[0])
+			require.Equal(t, "function_call_output", item["type"])
+			require.Equal(t, tc.wantOutput, item["output"])
+		})
+	}
+}
+
 func TestAdaptResponsesClientTools_RemovesDeferredFlagsWhenToolSearchIsLowered(t *testing.T) {
 	req := map[string]any{
 		"tools": []any{
@@ -279,4 +414,66 @@ func TestResponsesClientToolStreamRestorer_RawEventsPreserveUnknownFieldsAndOutp
 	done := restorer.Restore(ResponsesStreamEvent{Type: "response.function_call_arguments.done", SequenceNumber: 7, OutputIndex: 9})
 	require.Len(t, done, 2)
 	require.Equal(t, "pwd", done[1].Input)
+}
+
+func TestResponsesClientToolStreamRestorer_TerminalEventsRestoreOutput(t *testing.T) {
+	mapping := ResponsesClientToolMapping{
+		CustomTools: map[string]bool{"exec": true},
+		ToolSearch:  true,
+		NamespaceTools: map[string]ResponsesNamespaceName{
+			"team__send": {Namespace: "team", Name: "send"},
+		},
+	}
+
+	for _, eventType := range []string{"response.done", "response.cancelled", "response.canceled"} {
+		t.Run(eventType+" restores custom_tool_call tool_search_call and namespace output", func(t *testing.T) {
+			restorer := NewResponsesClientToolStreamRestorer(mapping)
+			_, _, err := restorer.RestoreEvent([]byte(`{"type":"response.created","sequence_number":0,"response":{"id":"resp_term","status":"in_progress","output":[]}}`))
+			require.NoError(t, err)
+
+			payload := []byte(`{"type":"` + eventType + `","sequence_number":4,"response":{"id":"resp_term","status":"completed","output":[{"type":"function_call","id":"fc_custom_1","call_id":"call_custom_1","name":"exec","arguments":"{\"input\":\"pwd\"}","status":"completed"},{"type":"function_call","id":"fc_search_1","call_id":"call_search_1","name":"tool_search","arguments":"{\"query\":\"git\"}","status":"completed"},{"type":"function_call","id":"fc_ns_1","call_id":"call_ns_1","name":"team__send","arguments":"{\"msg\":\"hi\"}","status":"completed"}]},"future":{"large_id":9007199254740993}}`)
+			events, changed, err := restorer.RestoreEvent(payload)
+			require.NoError(t, err)
+			require.True(t, changed)
+			require.Len(t, events, 1)
+
+			restored := gjson.ParseBytes(events[0])
+			require.Equal(t, eventType, restored.Get("type").String())
+			require.Equal(t, int64(1), restored.Get("sequence_number").Int())
+			require.Equal(t, "9007199254740993", restored.Get("future.large_id").Raw)
+
+			customOut := restored.Get("response.output.0")
+			require.Equal(t, "custom_tool_call", customOut.Get("type").String())
+			require.Equal(t, "ctc_custom_1", customOut.Get("id").String())
+			require.Equal(t, "call_custom_1", customOut.Get("call_id").String())
+			require.Equal(t, "exec", customOut.Get("name").String())
+			require.Equal(t, "pwd", customOut.Get("input").String())
+			require.False(t, customOut.Get("arguments").Exists())
+
+			searchOut := restored.Get("response.output.1")
+			require.Equal(t, "tool_search_call", searchOut.Get("type").String())
+			require.Equal(t, "tsc_search_1", searchOut.Get("id").String())
+			require.Equal(t, "call_search_1", searchOut.Get("call_id").String())
+			require.Equal(t, "client", searchOut.Get("execution").String())
+			require.Equal(t, "git", searchOut.Get("arguments.query").String())
+			require.False(t, searchOut.Get("name").Exists())
+
+			nsOut := restored.Get("response.output.2")
+			require.Equal(t, "function_call", nsOut.Get("type").String())
+			require.Equal(t, "fc_ns_1", nsOut.Get("id").String())
+			require.Equal(t, "call_ns_1", nsOut.Get("call_id").String())
+			require.Equal(t, "send", nsOut.Get("name").String())
+			require.Equal(t, "team", nsOut.Get("namespace").String())
+		})
+
+		t.Run(eventType+" without client tools passes through unchanged", func(t *testing.T) {
+			restorer := NewResponsesClientToolStreamRestorer(mapping)
+			payload := []byte(`{"type":"` + eventType + `","sequence_number":0,"response":{"id":"resp_empty","output":[]}}`)
+			events, changed, err := restorer.RestoreEvent(payload)
+			require.NoError(t, err)
+			require.False(t, changed)
+			require.Len(t, events, 1)
+			require.Equal(t, string(payload), string(events[0]))
+		})
+	}
 }

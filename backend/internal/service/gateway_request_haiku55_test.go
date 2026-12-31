@@ -3,6 +3,7 @@ package service
 import (
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -88,4 +89,137 @@ func TestStripClaudeSamplingConflict_BedrockBody(t *testing.T) {
 	got := StripClaudeSamplingConflict(prepared, "global.anthropic.claude-sonnet-5-5")
 	require.True(t, gjson.GetBytes(got, "temperature").Exists())
 	require.False(t, gjson.GetBytes(got, "top_p").Exists())
+}
+
+// validateNativeAnthropicIngress mirrors gateway_handler.go ingress order:
+// ParseGatewayRequest runs first, followed immediately by ValidateHaiku55Sampling,
+// BEFORE any outbound StripClaudeSamplingConflict or OAuth normalization runs.
+func validateNativeAnthropicIngress(body []byte) (*ParsedRequest, error) {
+	parsed, err := ParseGatewayRequest(body, domain.PlatformAnthropic)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateHaiku55Sampling(parsed.Body, parsed.Model); err != nil {
+		return nil, err
+	}
+	return parsed, nil
+}
+
+func TestHaiku55StrictSamplingMatrix(t *testing.T) {
+	cases := []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{name: "top_p=0.99 passes", extra: `,"top_p":0.99`},
+		{name: "top_p=0.995 rejected", extra: `,"top_p":0.995`, wantErr: "top_p"},
+		{name: "top_p=1 rejected", extra: `,"top_p":1`, wantErr: "top_p"},
+		{name: "string top_p rejected", extra: `,"top_p":"0.99"`, wantErr: "top_p"},
+		{name: "top_p=0.5 rejected", extra: `,"top_p":0.5`, wantErr: "top_p"},
+		{name: "temperature=1 passes", extra: `,"temperature":1`},
+		{name: "temperature=0.7 rejected", extra: `,"temperature":0.7`, wantErr: "temperature"},
+		{name: "temperature and top_p together rejected", extra: `,"temperature":1,"top_p":0.99`, wantErr: "together"},
+		{name: "between_tools rejected with Haiku error", extra: `,"thinking":{"type":"between_tools"}`, wantErr: "claude-haiku-5-5 requires adaptive thinking; thinking.type=between_tools is unsupported"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"claude-haiku-5-5","messages":[]` + tc.extra + `}`)
+			_, parseErr := ParseGatewayRequest(body, domain.PlatformAnthropic)
+			directErr := ValidateHaiku55Request(body, "claude-haiku-5-5")
+			_, ingressErr := validateNativeAnthropicIngress(body)
+			if tc.wantErr == "" {
+				require.NoError(t, parseErr)
+				require.NoError(t, directErr)
+				require.NoError(t, ingressErr)
+			} else {
+				require.ErrorContains(t, parseErr, tc.wantErr)
+				require.ErrorContains(t, directErr, tc.wantErr)
+				require.ErrorContains(t, ingressErr, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestHaiku55SamplingOrderBoundary_StripConflictDoesNotBypassIngressValidation(t *testing.T) {
+	// Native Anthropic ingress (ParseGatewayRequest -> ValidateHaiku55Sampling)
+	// must reject invalid or conflicting Haiku 5.5 sampling before outbound
+	// StripClaudeSamplingConflict runs.
+	rejectedBodies := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{
+			name:    "both temperature=1 and top_p=0.99 rejected before conflict strip",
+			body:    `{"model":"claude-haiku-5-5","temperature":1,"top_p":0.99,"messages":[]}`,
+			wantErr: "together",
+		},
+		{
+			name:    "both with invalid temperature rejected",
+			body:    `{"model":"claude-haiku-5-5","temperature":0.7,"top_p":0.99,"messages":[]}`,
+			wantErr: "together",
+		},
+		{
+			name:    "both with invalid top_p=0.995 rejected",
+			body:    `{"model":"claude-haiku-5-5","temperature":1,"top_p":0.995,"messages":[]}`,
+			wantErr: "together",
+		},
+		{
+			name:    "top_p=0.995 alone rejected at ingress",
+			body:    `{"model":"claude-haiku-5-5","top_p":0.995,"messages":[]}`,
+			wantErr: "top_p",
+		},
+		{
+			name:    "top_p=1 alone rejected at ingress",
+			body:    `{"model":"claude-haiku-5-5","top_p":1,"messages":[]}`,
+			wantErr: "top_p",
+		},
+		{
+			name:    "string top_p rejected at ingress",
+			body:    `{"model":"claude-haiku-5-5","top_p":"0.99","messages":[]}`,
+			wantErr: "top_p",
+		},
+	}
+
+	for _, tc := range rejectedBodies {
+		t.Run(tc.name, func(t *testing.T) {
+			_, parseErr := ParseGatewayRequest([]byte(tc.body), domain.PlatformAnthropic)
+			require.ErrorContains(t, parseErr, tc.wantErr)
+			_, ingressErr := validateNativeAnthropicIngress([]byte(tc.body))
+			require.ErrorContains(t, ingressErr, tc.wantErr)
+		})
+	}
+
+	// Prove why order matters: if StripClaudeSamplingConflict were mistakenly
+	// called prior to ingress validation, top_p would be dropped and validation
+	// would silently accept a conflicting Haiku 5.5 request.
+	conflictBody := []byte(`{"model":"claude-haiku-5-5","temperature":1,"top_p":0.99,"messages":[]}`)
+	stripped := StripClaudeSamplingConflict(conflictBody, "claude-haiku-5-5")
+	require.True(t, gjson.GetBytes(stripped, "temperature").Exists())
+	require.False(t, gjson.GetBytes(stripped, "top_p").Exists())
+	require.NoError(t, ValidateHaiku55Sampling(stripped, "claude-haiku-5-5"))
+
+	// Valid Haiku 5.5 request with top_p=0.99 only passes ingress and OAuth
+	// normalization does NOT inject temperature (gateway_service.go:1394).
+	validTopPBody := []byte(`{"model":"claude-haiku-5-5","top_p":0.99,"messages":[]}`)
+	parsed, err := validateNativeAnthropicIngress(validTopPBody)
+	require.NoError(t, err)
+	oauthOut, _ := normalizeClaudeOAuthRequestBody(parsed.Body, parsed.Model, claudeOAuthNormalizeOptions{})
+	require.False(t, gjson.GetBytes(oauthOut, "temperature").Exists(), "OAuth normalization must not inject temperature when only top_p is sent")
+	require.Equal(t, 0.99, gjson.GetBytes(oauthOut, "top_p").Float())
+}
+
+func TestHaiku55VsSonnet55SamplingRangeAndOAuthPreserved(t *testing.T) {
+	for _, topP := range []string{"0.99", "0.995", "1"} {
+		t.Run("top_p="+topP, func(t *testing.T) {
+			body := []byte(`{"model":"claude-sonnet-5-5","top_p":` + topP + `,"messages":[]}`)
+			require.NoError(t, ValidateHaiku55Request(body, "claude-sonnet-5-5"))
+			parsed, err := validateNativeAnthropicIngress(body)
+			require.NoError(t, err)
+			oauthOut, _ := normalizeClaudeOAuthRequestBody(parsed.Body, parsed.Model, claudeOAuthNormalizeOptions{})
+			require.False(t, gjson.GetBytes(oauthOut, "temperature").Exists(), "OAuth normalization must not inject temperature for sonnet-5-5 when only top_p is sent")
+			require.True(t, gjson.GetBytes(oauthOut, "top_p").Exists())
+		})
+	}
 }

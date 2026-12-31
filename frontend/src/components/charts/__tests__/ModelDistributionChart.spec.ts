@@ -215,4 +215,40 @@ describe('ModelDistributionChart', () => {
     expect(rows[2].text()).toContain('400')
     expect(rows[2].text()).toContain('$10.00')
   })
+
+  it('stacks donut above scrollable table to prevent right-edge clipping', async () => {
+    const wrapper = mount(ModelDistributionChart, {
+      props: {
+        modelStats,
+        enableRankingView: true,
+        rankingItems: [
+          { user_id: 1, email: 'alpha@example.com', actual_cost: 12, requests: 10, tokens: 1000 },
+        ],
+        rankingTotalActualCost: 12,
+        rankingTotalRequests: 10,
+        rankingTotalTokens: 1000,
+      },
+      global: {
+        stubs: {
+          LoadingSpinner: true,
+        },
+      },
+    })
+
+    expect(wrapper.classes()).toContain('min-w-0')
+    const tableRegion = wrapper.get('[role="region"]')
+    expect(tableRegion.classes()).toContain('overflow-auto')
+    expect(tableRegion.classes()).toContain('min-w-0')
+    expect(tableRegion.classes()).toContain('w-full')
+    expect(tableRegion.element.parentElement?.className).toContain('flex-col')
+    expect(wrapper.find('tbody tr td:last-child').classes()).toContain('tabular-nums')
+    expect(wrapper.find('tbody tr td:last-child').classes()).toContain('whitespace-nowrap')
+
+    const rankingButton = wrapper.findAll('button').find((button) => button.text() === 'User Spending Ranking')!
+    await rankingButton.trigger('click')
+    const rankingRegion = wrapper.get('[role="region"]')
+    expect(rankingRegion.classes()).toContain('overflow-auto')
+    expect(rankingRegion.classes()).toContain('min-w-0')
+    expect(rankingRegion.element.parentElement?.className).toContain('flex-col')
+  })
 })

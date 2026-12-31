@@ -1,11 +1,16 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/tidwall/gjson"
 )
+
+// ErrHaiku55TopPInvalid is returned when a claude-haiku-5-5 request specifies
+// a top_p value other than the documented default 0.99.
+var ErrHaiku55TopPInvalid = errors.New("top_p must be 0.99 for claude-haiku-5-5")
 
 // ValidateHaiku55Request enforces the V05 native Haiku 5.5 contract before
 // mimicry or sampling-conflict cleanup can hide the client's original fields.
@@ -48,8 +53,8 @@ func ValidateHaiku55Request(body []byte, model string) error {
 	if temperature.Exists() && (temperature.Type != gjson.Number || temperature.Float() != 1) {
 		return fmt.Errorf("claude-haiku-5-5 does not support non-default temperature")
 	}
-	if topP.Exists() && (topP.Type != gjson.Number || topP.Float() < 0.99 || topP.Float() > 1) {
-		return fmt.Errorf("claude-haiku-5-5 does not support non-default top_p")
+	if topP.Exists() && (topP.Type != gjson.Number || topP.Float() != 0.99) {
+		return ErrHaiku55TopPInvalid
 	}
 	return nil
 }
