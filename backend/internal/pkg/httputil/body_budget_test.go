@@ -428,6 +428,34 @@ func TestReadRequestBodyWithTimerIdleTimeoutSecondChunkOverloadBeforeAlloc(t *te
 	}
 }
 
+func TestReadRequestBodyWithTimerIdleTimeoutEOFProbeOverloadBeforeAlloc(t *testing.T) {
+	// Chunk #1 fills the exact 512-byte budget; chunk #2 is the 1-byte EOF probe
+	// (remaining=0 -> nextSize=1), which must fail reserveDetachedRequestBodyMemory
+	// BEFORE allocating or calling Read a second time, and refund chunk #1 cleanly.
+	payload := bytes.Repeat([]byte{'a'}, requestBodyReadInitCap)
+	budget := NewBodyMemoryBudget(int64(len(payload)))
+	ctx, release := WithRequestBodyMemoryBudget(context.Background(), budget)
+	defer release()
+
+	body := &countingMultiChunkBody{
+		chunks: [][]byte{payload},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/stt", nil).WithContext(ctx)
+	req.Body = body
+	req.ContentLength = int64(len(payload))
+
+	got, err := ReadRequestBodyWithIdleTimeout(req, time.Second)
+	if got != nil || !errors.Is(err, ErrRequestBodyMemoryBudget) {
+		t.Fatalf("expected ErrRequestBodyMemoryBudget on EOF probe, got len=%d err=%v", len(got), err)
+	}
+	if reads := body.reads.Load(); reads != 1 {
+		t.Fatalf("EOF probe allocated/read before budget check: read calls=%d, want 1", reads)
+	}
+	if used := requestBodyBudgetUsed(budget); used != 0 {
+		t.Fatalf("EOF-probe overload leaked %d bytes", used)
+	}
+}
+
 type blockedCloseControlledBody struct {
 	readEntered chan struct{}
 	closeCalled chan struct{}
@@ -447,51 +475,107 @@ func (b *blockedCloseControlledBody) Close() error {
 }
 
 func TestReadRequestBodyWithTimerIdleTimeoutRetainsBudgetUntilBlockedReadExits(t *testing.T) {
-	budget := NewBodyMemoryBudget(4096)
-	ctx, release := WithRequestBodyMemoryBudget(context.Background(), budget)
-	defer release()
+	for _, tc := range []struct {
+		name        string
+		cancelCtx   bool
+		idleTimeout time.Duration
+		wantErr     error
+	}{
+		{
+			name:        "idle_timeout_after_middleware_release",
+			cancelCtx:   false,
+			idleTimeout: 30 * time.Millisecond,
+			wantErr:     ErrRequestBodyReadIdleTimeout,
+		},
+		{
+			name:        "context_cancel_after_middleware_release",
+			cancelCtx:   true,
+			idleTimeout: 5 * time.Second,
+			wantErr:     context.Canceled,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := NewBodyMemoryBudget(4096)
+			parentCtx, cancelParent := context.WithCancel(context.Background())
+			defer cancelParent()
+			ctx, release := WithRequestBodyMemoryBudget(parentCtx, budget)
+			defer release()
 
-	body := &blockedCloseControlledBody{
-		readEntered: make(chan struct{}),
-		closeCalled: make(chan struct{}),
-		unblockRead: make(chan struct{}),
-	}
-	defer func() {
-		select {
-		case <-body.unblockRead:
-		default:
+			body := &blockedCloseControlledBody{
+				readEntered: make(chan struct{}),
+				closeCalled: make(chan struct{}),
+				unblockRead: make(chan struct{}),
+			}
+			defer func() {
+				select {
+				case <-body.unblockRead:
+				default:
+					close(body.unblockRead)
+				}
+			}()
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/stt", nil).WithContext(ctx)
+			req.Body = body
+			req.ContentLength = -1
+
+			type readResult struct {
+				data []byte
+				err  error
+			}
+			doneCh := make(chan readResult, 1)
+			go func() {
+				got, err := ReadRequestBodyWithIdleTimeout(req, tc.idleTimeout)
+				doneCh <- readResult{data: got, err: err}
+			}()
+
+			select {
+			case <-body.readEntered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("reader goroutine did not enter body.Read")
+			}
+
+			if tc.cancelCtx {
+				cancelParent()
+			}
+
+			var res readResult
+			select {
+			case res = <-doneCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("ReadRequestBodyWithIdleTimeout did not return")
+			}
+			if res.data != nil || !errors.Is(res.err, tc.wantErr) {
+				t.Fatalf("expected %v, got len=%d err=%v", tc.wantErr, len(res.data), res.err)
+			}
+			select {
+			case <-body.closeCalled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("abortRead did not call body.Close()")
+			}
+
+			// Simulate HTTP handler returning and RequestBodyLimit middleware
+			// running defer release() while body.Read(buf) is still blocked.
+			// Detached in-flight budget must NOT be prematurely refunded.
+			release()
+			if used := requestBodyBudgetUsed(budget); used != requestBodyReadInitCap {
+				t.Fatalf("middleware release prematurely refunded blocked Read buffer: used=%d want=%d", used, requestBodyReadInitCap)
+			}
+
+			// Unblock Read so the producer exits and releases its detached reservation once.
 			close(body.unblockRead)
-		}
-	}()
-
-	req := httptest.NewRequest(http.MethodPost, "/v1/stt", nil).WithContext(ctx)
-	req.Body = body
-	req.ContentLength = -1
-
-	got, err := ReadRequestBodyWithIdleTimeout(req, 30*time.Millisecond)
-	if got != nil || !errors.Is(err, ErrRequestBodyReadIdleTimeout) {
-		t.Fatalf("expected idle timeout, got len=%d err=%v", len(got), err)
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if requestBodyBudgetUsed(budget) == 0 {
+					// Repeated release() after reader exit must remain 0 (never underflow).
+					release()
+					if used := requestBodyBudgetUsed(budget); used != 0 {
+						t.Fatalf("post-exit release corrupted budget: used=%d", used)
+					}
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatalf("producer goroutine leaked detached budget after blocked Read exited: used=%d", requestBodyBudgetUsed(budget))
+		})
 	}
-	select {
-	case <-body.closeCalled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("abortRead did not call body.Close()")
-	}
-
-	// While the background reader goroutine is still blocked in body.Read holding
-	// its allocated buffer, the budget must remain charged (no premature refund).
-	if used := requestBodyBudgetUsed(budget); used != requestBodyReadInitCap {
-		t.Fatalf("budget refunded prematurely while blocked Read still holds buffer: used=%d want=%d", used, requestBodyReadInitCap)
-	}
-
-	// Unblock Read so the producer exits and releases its owned reservation.
-	close(body.unblockRead)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if requestBodyBudgetUsed(budget) == 0 {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("producer goroutine leaked budget after blocked Read exited: used=%d", requestBodyBudgetUsed(budget))
 }

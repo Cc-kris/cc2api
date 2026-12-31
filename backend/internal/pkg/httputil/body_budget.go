@@ -104,3 +104,116 @@ func releaseRequestBodyMemory(ctx context.Context, n int64) {
 	r.budget.mu.Unlock()
 	r.bytes -= n
 }
+
+// detachedBodyMemoryReservation holds an in-flight allocation directly against
+// the shared BodyMemoryBudget, independent of the request's bodyMemoryReservation.
+// Because it is not counted in r.bytes, middleware cleanup on handler exit
+// cannot prematurely refund memory still held by a background reader goroutine
+// blocked in body.Read(buf). Ownership is either refunded directly to the
+// shared budget on reader exit (Release) or atomically adopted into the
+// request's reservation on handoff (Adopt).
+type detachedBodyMemoryReservation struct {
+	mu     sync.Mutex
+	budget *BodyMemoryBudget
+	bytes  int64
+	done   bool
+}
+
+func reserveDetachedRequestBodyMemory(ctx context.Context, n int64) (*detachedBodyMemoryReservation, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if ctx == nil || n <= 0 {
+		return nil, nil
+	}
+	r, _ := ctx.Value(bodyMemoryReservationKey{}).(*bodyMemoryReservation)
+	if r == nil {
+		return nil, nil
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, ErrRequestBodyMemoryBudget
+	}
+	budget := r.budget
+	budget.mu.Lock()
+	if n > budget.limit-budget.used {
+		budget.mu.Unlock()
+		r.mu.Unlock()
+		return nil, ErrRequestBodyMemoryBudget
+	}
+	budget.used += n
+	budget.mu.Unlock()
+	r.mu.Unlock()
+	return &detachedBodyMemoryReservation{budget: budget, bytes: n}, nil
+}
+
+// Release refunds an unadopted detached reservation directly to the shared
+// BodyMemoryBudget. Idempotent: safe to call multiple times or after Adopt.
+func (d *detachedBodyMemoryReservation) Release() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if d.done {
+		d.mu.Unlock()
+		return
+	}
+	d.done = true
+	bytes := d.bytes
+	budget := d.budget
+	d.bytes = 0
+	d.mu.Unlock()
+	if budget != nil && bytes > 0 {
+		budget.mu.Lock()
+		budget.used -= bytes
+		budget.mu.Unlock()
+	}
+}
+
+// Adopt atomically transfers an in-flight detached reservation into the
+// request's bodyMemoryReservation. If the request reservation is already closed
+// (handler middleware already ran cleanup), the bytes are refunded directly to
+// the shared budget and ErrRequestBodyMemoryBudget is returned.
+func (d *detachedBodyMemoryReservation) Adopt(ctx context.Context) (int64, error) {
+	if d == nil {
+		return 0, nil
+	}
+	d.mu.Lock()
+	if d.done {
+		d.mu.Unlock()
+		return 0, nil
+	}
+	d.done = true
+	bytes := d.bytes
+	budget := d.budget
+	d.bytes = 0
+	d.mu.Unlock()
+
+	if bytes <= 0 || budget == nil {
+		return 0, nil
+	}
+	var r *bodyMemoryReservation
+	if ctx != nil {
+		r, _ = ctx.Value(bodyMemoryReservationKey{}).(*bodyMemoryReservation)
+	}
+	if r == nil {
+		budget.mu.Lock()
+		budget.used -= bytes
+		budget.mu.Unlock()
+		return 0, nil
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		budget.mu.Lock()
+		budget.used -= bytes
+		budget.mu.Unlock()
+		return 0, ErrRequestBodyMemoryBudget
+	}
+	r.bytes += bytes
+	r.mu.Unlock()
+	return bytes, nil
+}

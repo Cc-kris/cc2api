@@ -262,9 +262,9 @@ func readRequestBodyWithBudgetAndIdleTimeout(req *http.Request, w http.ResponseW
 }
 
 type idleBodyReadChunk struct {
-	data    []byte
-	charged int64
-	err     error
+	data     []byte
+	detached *detachedBodyMemoryReservation
+	err      error
 }
 
 func isRequestBodyReadTimeoutError(err error) bool {
@@ -393,12 +393,14 @@ func readRequestBodyChunksWithTimerIdleTimeout(ctx context.Context, body io.Read
 	if contentLength >= 0 && contentLength < int64(initialChunk) {
 		initialChunk = int(contentLength) + 1
 	}
-	// Reserve the first chunk before launching the reader goroutine so an
-	// already-exhausted budget fails fast without spawning background work.
-	// Ownership of firstCharged belongs exclusively to the producer goroutine
-	// until atomically handed off across the unbuffered channel.
-	firstCharged := int64(initialChunk)
-	if err := reserveRequestBodyMemory(ctx, firstCharged); err != nil {
+	// Reserve the first chunk as a detached in-flight budget reservation before
+	// launching the reader goroutine so an already-exhausted budget fails fast
+	// without spawning background work. Detached reservations are NOT counted in
+	// the request's bodyMemoryReservation.bytes, so even if the handler and
+	// middleware exit on timeout/cancel, the shared budget remains charged until
+	// the blocked reader goroutine actually exits and releases its buffer.
+	firstDetached, err := reserveDetachedRequestBodyMemory(ctx, int64(initialChunk))
+	if err != nil {
 		return requestBodyBuffer{}, 0, err
 	}
 
@@ -406,11 +408,9 @@ func readRequestBodyChunksWithTimerIdleTimeout(ctx context.Context, body io.Read
 	done := make(chan struct{})
 
 	go func() {
-		activeCharged := firstCharged
+		activeDetached := firstDetached
 		defer func() {
-			if activeCharged > 0 {
-				releaseRequestBodyMemory(ctx, activeCharged)
-			}
+			activeDetached.Release()
 			close(ch)
 		}()
 		emptyReads := 0
@@ -420,15 +420,16 @@ func readRequestBodyChunksWithTimerIdleTimeout(ctx context.Context, body io.Read
 		var buf []byte
 		for {
 			if buf == nil {
-				if activeCharged == 0 {
-					if err := reserveRequestBodyMemory(ctx, int64(nextSize)); err != nil {
+				if activeDetached == nil {
+					detached, reserveErr := reserveDetachedRequestBodyMemory(ctx, int64(nextSize))
+					if reserveErr != nil {
 						select {
-						case ch <- idleBodyReadChunk{err: err}:
+						case ch <- idleBodyReadChunk{err: reserveErr}:
 						case <-done:
 						}
 						return
 					}
-					activeCharged = int64(nextSize)
+					activeDetached = detached
 				}
 				buf = make([]byte, nextSize)
 			}
@@ -441,7 +442,7 @@ func readRequestBodyChunksWithTimerIdleTimeout(ctx context.Context, body io.Read
 				if emptyReads >= maxConsecutiveEmptyReads {
 					err = io.ErrNoProgress
 				} else {
-					// Reuse buf and activeCharged on zero-byte non-error reads.
+					// Reuse buf and activeDetached on zero-byte non-error reads.
 					select {
 					case <-done:
 						return
@@ -451,19 +452,19 @@ func readRequestBodyChunksWithTimerIdleTimeout(ctx context.Context, body io.Read
 				}
 			}
 			if n > 0 {
-				chunk := idleBodyReadChunk{data: buf[:n], charged: activeCharged, err: err}
+				chunk := idleBodyReadChunk{data: buf[:n], detached: activeDetached, err: err}
 				select {
 				case ch <- chunk:
-					// Ownership of activeCharged transferred atomically to consumer.
-					activeCharged = 0
+					// Ownership of activeDetached transferred atomically to consumer.
+					activeDetached = nil
 					buf = nil
 				case <-done:
 					return
 				}
 			} else if err != nil {
 				// Terminal zero-byte read (e.g. EOF probe or error): refund probe buffer immediately.
-				releaseRequestBodyMemory(ctx, activeCharged)
-				activeCharged = 0
+				activeDetached.Release()
+				activeDetached = nil
 				buf = nil
 				select {
 				case ch <- idleBodyReadChunk{err: err}:
@@ -550,8 +551,13 @@ func readRequestBodyChunksWithTimerIdleTimeout(ctx context.Context, body io.Read
 			if !ok {
 				return assemble()
 			}
-			if chunk.charged > 0 {
-				reserved += chunk.charged
+			if chunk.detached != nil {
+				adopted, adoptErr := chunk.detached.Adopt(ctx)
+				if adoptErr != nil {
+					abortRead()
+					return requestBodyBuffer{}, total, adoptErr
+				}
+				reserved += adopted
 			}
 			if len(chunk.data) > 0 {
 				chunks = append(chunks, chunk.data)

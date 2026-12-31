@@ -5,8 +5,25 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
+
+func testRequestChargeProtocolConfig() *FinanceProtocolConfig {
+	return &FinanceProtocolConfig{
+		Capabilities:  []string{FinanceCapabilityRequestCharge},
+		CostMode:      FinanceCostModeRequestCharge,
+		UnitSemantics: FinanceUnitFiatCurrency,
+		Operations: map[string]FinanceProtocolOperation{
+			FinanceCapabilityRequestCharge: {
+				Mapping: map[string]string{
+					"actual_cost": "$.usage.actual_cost",
+					"currency":    "$.usage.currency",
+				},
+			},
+		},
+	}
+}
 
 func TestForwardResultCloneForUsageRecordDropsLargeBuffersAndPreservesRequestID(t *testing.T) {
 	t.Run("ordinary_account_clears_billing_payload_and_unrelated_headers", func(t *testing.T) {
@@ -49,26 +66,83 @@ func TestForwardResultCloneForUsageRecordDropsLargeBuffersAndPreservesRequestID(
 		require.Equal(t, map[string]int{"1K": 1}, snap.ImageSizeBreakdown)
 	})
 
-	t.Run("request_charge_account_clones_billing_payload", func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		costMode string
+		cfg      *FinanceProtocolConfig
+	}{
+		{
+			name:     "cumulative_actual_with_protocol_config_clears_billing_payload",
+			costMode: FinanceCostModeCumulativeActual,
+			cfg:      &FinanceProtocolConfig{CostMode: FinanceCostModeCumulativeActual},
+		},
+		{
+			name:     "cumulative_list_and_actual_with_protocol_config_clears_billing_payload",
+			costMode: FinanceCostModeCumulativeListAndActual,
+			cfg:      &FinanceProtocolConfig{CostMode: FinanceCostModeCumulativeListAndActual},
+		},
+		{
+			name:     "request_charge_without_protocol_config_clears_billing_payload",
+			costMode: FinanceCostModeRequestCharge,
+			cfg:      nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{
+				ID:                    3,
+				FinanceCostMode:       tc.costMode,
+				FinanceProtocolConfig: tc.cfg,
+			}
+			orig := &ForwardResult{
+				RequestID:              "client-cum",
+				UpstreamBillingPayload: []byte(`{"usage":{"actual_cost":"0.25","currency":"USD"}}`),
+			}
+			snap := orig.CloneForUsageRecord(account)
+			require.Nil(t, snap.UpstreamBillingPayload)
+		})
+	}
+
+	t.Run("request_charge_with_protocol_config_preserves_end_to_end_charge_extraction", func(t *testing.T) {
+		protoCfg := testRequestChargeProtocolConfig()
 		account := &Account{
-			ID:              2,
-			FinanceCostMode: FinanceCostModeRequestCharge,
+			ID:                    2,
+			FinanceCostMode:       FinanceCostModeRequestCharge,
+			FinanceProtocolConfig: protoCfg,
 		}
-		backing := []byte(`{"request_charge":0.25}`)
+		backing := []byte(`{"usage":{"actual_cost":"0.25","currency":"USD"}}`)
 		orig := &ForwardResult{
 			RequestID:              "client-2",
+			Model:                  "claude-sonnet-4-6",
 			UpstreamHeaders:        http.Header{"X-Request-Id": []string{"up-2"}, "Set-Cookie": []string{"drop"}},
 			UpstreamBillingPayload: backing,
 		}
 
 		snap := orig.CloneForUsageRecord(account)
-		require.Equal(t, `{"request_charge":0.25}`, string(snap.UpstreamBillingPayload))
+		require.Equal(t, `{"usage":{"actual_cost":"0.25","currency":"USD"}}`, string(snap.UpstreamBillingPayload))
 		require.Equal(t, "up-2", UpstreamRequestIDFromHeaders(account, snap.UpstreamHeaders))
 		require.Empty(t, snap.UpstreamHeaders.Get("Set-Cookie"))
 
 		// Snapshot must own an independent compact copy of UpstreamBillingPayload.
 		backing[0] = 'X'
-		require.Equal(t, `{"request_charge":0.25}`, string(snap.UpstreamBillingPayload))
+		require.Equal(t, `{"usage":{"actual_cost":"0.25","currency":"USD"}}`, string(snap.UpstreamBillingPayload))
+
+		// End-to-end verification through EnsureFinalUsageUpstreamAttempt.
+		usageLog := &UsageLog{
+			AccountID:              account.ID,
+			RequestID:              snap.RequestID,
+			Model:                  snap.Model,
+			InputTokens:            100,
+			OutputTokens:           50,
+			FinanceCostMode:        account.FinanceCostMode,
+			FinanceProtocolConfig:  account.FinanceProtocolConfig,
+			UpstreamBillingPayload: snap.UpstreamBillingPayload,
+		}
+		EnsureFinalUsageUpstreamAttempt(usageLog)
+		require.Len(t, usageLog.UpstreamAttempts, 1)
+		require.NotNil(t, usageLog.UpstreamAttempts[0].UpstreamActualCharge)
+		require.True(t, decimal.RequireFromString("0.25").Equal(*usageLog.UpstreamAttempts[0].UpstreamActualCharge))
+		require.NotNil(t, usageLog.UpstreamAttempts[0].UpstreamActualChargeUSD)
+		require.True(t, decimal.RequireFromString("0.25").Equal(*usageLog.UpstreamAttempts[0].UpstreamActualChargeUSD))
 	})
 }
 
@@ -110,20 +184,74 @@ func TestOpenAIForwardResultCloneForUsageRecordDropsLargeBuffersAndPreservesBill
 		require.True(t, orig.wsReplayInputExists)
 	})
 
-	t.Run("ws_mode_clears_upstream_headers_and_protocol_config_keeps_billing_payload", func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		costMode string
+		cfg      *FinanceProtocolConfig
+	}{
+		{
+			name:     "cumulative_actual_with_protocol_config_clears_billing_payload",
+			costMode: FinanceCostModeCumulativeActual,
+			cfg:      &FinanceProtocolConfig{CostMode: FinanceCostModeCumulativeActual},
+		},
+		{
+			name:     "cumulative_list_and_actual_with_protocol_config_clears_billing_payload",
+			costMode: FinanceCostModeCumulativeListAndActual,
+			cfg:      &FinanceProtocolConfig{CostMode: FinanceCostModeCumulativeListAndActual},
+		},
+		{
+			name:     "request_charge_without_protocol_config_clears_billing_payload",
+			costMode: FinanceCostModeRequestCharge,
+			cfg:      nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{
+				ID:                    12,
+				FinanceCostMode:       tc.costMode,
+				FinanceProtocolConfig: tc.cfg,
+			}
+			orig := &OpenAIForwardResult{
+				RequestID:              "req-openai-cum",
+				UpstreamBillingPayload: []byte(`{"usage":{"actual_cost":"0.12","currency":"USD"}}`),
+			}
+			snap := orig.CloneForUsageRecord(account)
+			require.Nil(t, snap.UpstreamBillingPayload)
+		})
+	}
+
+	t.Run("ws_mode_clears_upstream_headers_and_request_charge_extracts_charge", func(t *testing.T) {
+		protoCfg := testRequestChargeProtocolConfig()
 		account := &Account{
 			ID:                    11,
-			FinanceProtocolConfig: &FinanceProtocolConfig{},
+			FinanceCostMode:       FinanceCostModeRequestCharge,
+			FinanceProtocolConfig: protoCfg,
 		}
 		orig := &OpenAIForwardResult{
 			RequestID:              "req-ws-1",
+			Model:                  "gpt-5.4",
 			OpenAIWSMode:           true,
 			UpstreamHeaders:        http.Header{"X-Request-Id": []string{"ignored-in-ws"}},
-			UpstreamBillingPayload: []byte(`{"charge":"0.12"}`),
+			UpstreamBillingPayload: []byte(`{"usage":{"actual_cost":"0.12","currency":"USD"}}`),
 		}
 
 		snap := orig.CloneForUsageRecord(account)
 		require.Nil(t, snap.UpstreamHeaders)
-		require.Equal(t, `{"charge":"0.12"}`, string(snap.UpstreamBillingPayload))
+		require.Equal(t, `{"usage":{"actual_cost":"0.12","currency":"USD"}}`, string(snap.UpstreamBillingPayload))
+
+		usageLog := &UsageLog{
+			AccountID:              account.ID,
+			RequestID:              snap.RequestID,
+			Model:                  snap.Model,
+			InputTokens:            200,
+			OutputTokens:           80,
+			FinanceCostMode:        account.FinanceCostMode,
+			FinanceProtocolConfig:  account.FinanceProtocolConfig,
+			UpstreamBillingPayload: snap.UpstreamBillingPayload,
+		}
+		EnsureFinalUsageUpstreamAttempt(usageLog)
+		require.Len(t, usageLog.UpstreamAttempts, 1)
+		require.NotNil(t, usageLog.UpstreamAttempts[0].UpstreamActualCharge)
+		require.True(t, decimal.RequireFromString("0.12").Equal(*usageLog.UpstreamAttempts[0].UpstreamActualCharge))
 	})
 }

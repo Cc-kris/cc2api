@@ -8,8 +8,8 @@ import (
 	"strings"
 )
 
-func accountNeedsUpstreamBillingPayload(account *Account) bool {
-	return account != nil && (account.FinanceCostMode == FinanceCostModeRequestCharge || account.FinanceProtocolConfig != nil)
+func shouldRetainUpstreamBillingPayload(account *Account) bool {
+	return account != nil && account.FinanceCostMode == FinanceCostModeRequestCharge && account.FinanceProtocolConfig != nil
 }
 
 func cloneUsageUpstreamHeaders(account *Account, headers http.Header, wsMode bool) http.Header {
@@ -35,7 +35,7 @@ func (r *ForwardResult) CloneForUsageRecord(account *Account) *ForwardResult {
 	}
 	clone := *r
 	clone.UpstreamHeaders = cloneUsageUpstreamHeaders(account, r.UpstreamHeaders, false)
-	if accountNeedsUpstreamBillingPayload(account) {
+	if shouldRetainUpstreamBillingPayload(account) {
 		clone.UpstreamBillingPayload = bytes.Clone(r.UpstreamBillingPayload)
 	} else {
 		clone.UpstreamBillingPayload = nil
@@ -59,7 +59,7 @@ func (r *OpenAIForwardResult) CloneForUsageRecord(account *Account) *OpenAIForwa
 	clone.wsReplayInput = nil
 	clone.wsReplayInputExists = false
 	clone.UpstreamHeaders = cloneUsageUpstreamHeaders(account, r.UpstreamHeaders, r.OpenAIWSMode)
-	if accountNeedsUpstreamBillingPayload(account) {
+	if shouldRetainUpstreamBillingPayload(account) {
 		clone.UpstreamBillingPayload = bytes.Clone(r.UpstreamBillingPayload)
 	} else {
 		clone.UpstreamBillingPayload = nil
