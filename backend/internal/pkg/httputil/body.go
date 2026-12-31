@@ -74,6 +74,7 @@ type RequestBodyReadError struct {
 	BytesRead     int64
 	ContentLength int64
 	Encoding      string
+	Elapsed       time.Duration
 	Err           error
 }
 
@@ -83,6 +84,9 @@ func (e *RequestBodyReadError) Error() string {
 	}
 	if e.Err == nil {
 		return string(e.Kind)
+	}
+	if e.Kind == "" {
+		return e.Err.Error()
 	}
 	return fmt.Sprintf("%s: %v", e.Kind, e.Err)
 }
@@ -138,6 +142,7 @@ func ReadRequestBodyWithIdleTimeoutAndWriter(req *http.Request, w http.ResponseW
 		}
 	}
 
+	startedAt := time.Now()
 	var (
 		raw       []byte
 		bytesRead int64
@@ -146,14 +151,15 @@ func ReadRequestBodyWithIdleTimeoutAndWriter(req *http.Request, w http.ResponseW
 	if idleTimeout > 0 {
 		raw, bytesRead, err = readRequestBodyChunksWithIdleTimeout(req.Context(), req.Body, w, capHint, idleTimeout)
 	} else {
-		raw, bytesRead, err = readRequestBodyChunks(req.Body, capHint, req.ContentLength)
+		raw, bytesRead, err = readRequestBodyChunks(req.Context(), req.Body, capHint, req.ContentLength)
 	}
 	if err != nil {
 		return nil, &RequestBodyReadError{
-			Kind:          classifyRequestBodyReadError(err),
+			Kind:          classifyLocalRequestBodyReadErrorKind(err),
 			BytesRead:     bytesRead,
 			ContentLength: req.ContentLength,
 			Encoding:      strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding"))),
+			Elapsed:       time.Since(startedAt),
 			Err:           err,
 		}
 	}
@@ -169,6 +175,7 @@ func ReadRequestBodyWithIdleTimeoutAndWriter(req *http.Request, w http.ResponseW
 			BytesRead:     bytesRead,
 			ContentLength: req.ContentLength,
 			Encoding:      enc,
+			Elapsed:       time.Since(startedAt),
 			Err:           fmt.Errorf("decode Content-Encoding %q: %w", enc, err),
 		}
 	}
@@ -370,7 +377,7 @@ func readRequestBodyChunksWithTimerIdleTimeout(ctx context.Context, body io.Read
 // readRequestBodyChunks reads into independently sized chunks and assembles
 // them once. Content-Length is only an allocation hint; EOF and wrapped
 // readers (for example, http.MaxBytesReader) still determine the body boundary.
-func readRequestBodyChunks(reader io.Reader, capacity int, contentLength int64) ([]byte, int64, error) {
+func readRequestBodyChunks(ctx context.Context, reader io.Reader, capacity int, contentLength int64) ([]byte, int64, error) {
 	const maxConsecutiveEmptyReads = 100
 	var chunks [][]byte
 	total, emptyReads := 0, 0
@@ -384,6 +391,11 @@ func readRequestBodyChunks(reader io.Reader, capacity int, contentLength int64) 
 		used := 0
 		var err error
 		for used < len(chunk) && err == nil {
+			if ctx != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, int64(total + used), ctxErr
+				}
+			}
 			var n int
 			n, err = reader.Read(chunk[used:])
 			used += n
@@ -397,8 +409,15 @@ func readRequestBodyChunks(reader io.Reader, capacity int, contentLength int64) 
 			}
 		}
 		total += used
+		// Report the read error before the context: on HTTP/1 a read deadline
+		// also cancels the request context, which would hide the timeout.
 		if err != nil && err != io.EOF {
 			return nil, int64(total), err
+		}
+		if ctx != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, int64(total), ctxErr
+			}
 		}
 		if err == io.EOF && len(chunks) == 0 {
 			return chunk[:used], int64(total), nil
@@ -486,15 +505,15 @@ func NormalizeLenientJSONRequestBody(body []byte, maxNormalizedBytes int64) ([]b
 	return body, nil
 }
 
-func classifyRequestBodyReadError(err error) RequestBodyReadErrorKind {
+func classifyLocalRequestBodyReadErrorKind(err error) RequestBodyReadErrorKind {
 	if err == nil {
 		return RequestBodyReadFailed
 	}
+	if isRequestBodyReadTimeoutError(err) {
+		return RequestBodyReadTimeout
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) {
 		return RequestBodyReadClientDisconnected
-	}
-	if errors.Is(err, context.DeadlineExceeded) || isNetTimeout(err) {
-		return RequestBodyReadTimeout
 	}
 	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 		return RequestBodyReadIncompleteBody

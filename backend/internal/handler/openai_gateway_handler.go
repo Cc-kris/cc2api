@@ -254,12 +254,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// Read request body
 	body, err := readRequestBodyWithDiagnostics(c)
 	if err != nil {
-		writeRequestBodyReadError(c, http.StatusBadRequest, "invalid_request_error", err, func(status int, errType string, message string) {
-			if h.writeBodyTooLargePassthrough(c, status, message) {
-				return
-			}
-			h.errorResponse(c, status, errType, message)
-		})
+		if handleRequestBodyReadError(c, reqLog, err) {
+			return
+		}
+		status, message := requestBodyReadFailure(reqLog, c.Request, err)
+		if h.writeBodyTooLargePassthrough(c, status, message) {
+			return
+		}
+		h.errorResponse(c, status, "invalid_request_error", message)
 		return
 	}
 
@@ -1174,12 +1176,14 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 
 	body, err := readRequestBodyWithDiagnostics(c)
 	if err != nil {
-		writeRequestBodyReadError(c, http.StatusBadRequest, "invalid_request_error", err, func(status int, errType string, message string) {
-			if h.writeBodyTooLargePassthrough(c, status, message) {
-				return
-			}
-			h.anthropicErrorResponse(c, status, errType, message)
-		})
+		if handleRequestBodyReadError(c, reqLog, err) {
+			return
+		}
+		status, message := requestBodyReadFailure(reqLog, c.Request, err)
+		if h.writeBodyTooLargePassthrough(c, status, message) {
+			return
+		}
+		h.anthropicErrorResponse(c, status, "invalid_request_error", message)
 		return
 	}
 	if len(body) == 0 {

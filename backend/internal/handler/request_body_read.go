@@ -109,7 +109,7 @@ func setOpsRequestBodyDiagnostics(c *gin.Context, err error, readDuration time.D
 		diagnostics.BytesRead = info.BytesRead
 		diagnostics.ContentLength = info.ContentLength
 		if strings.TrimSpace(info.Encoding) != "" {
-			diagnostics.Encoding = requestContentEncodingCategory(info.Encoding)
+			diagnostics.Encoding = httputil.RequestContentEncodingCategory(info.Encoding)
 		}
 	}
 	c.Set(opsRequestBodyDiagnosticsKey, diagnostics)
@@ -131,15 +131,4 @@ func requestBodyDiagnosticsErrorBody(responseBody string, diagnostics any) strin
 		return responseBody
 	}
 	return string(out)
-}
-
-func writeRequestBodyReadError(c *gin.Context, status int, errType string, err error, write func(status int, errType string, message string)) {
-	if write == nil {
-		return
-	}
-	if maxErr, ok := extractMaxBytesError(err); ok {
-		write(http.StatusRequestEntityTooLarge, errType, buildBodyTooLargeMessage(maxErr.Limit))
-		return
-	}
-	write(status, errType, requestBodyReadClientMessage(err))
 }

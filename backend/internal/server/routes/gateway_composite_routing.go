@@ -38,13 +38,10 @@ func resolveCompositeJSON(gateway compositeGateway, endpoint string, next gin.Ha
 			_ = body.Close()
 		}
 		if err != nil {
-			status := http.StatusBadRequest
-			message := "Failed to read request body"
-			var limit *http.MaxBytesError
-			if errors.As(err, &limit) {
-				status, message = http.StatusRequestEntityTooLarge, "Request body is too large"
+			if middleware.RejectRequestBodyReadError(c, "middleware.composite_route", err) {
+				return
 			}
-			writeCompositeRoutingError(c, endpoint, status, message, "")
+			middleware.AbortWithRequestBodyReadFailure(c, "middleware.composite_route", err)
 			return
 		}
 		modelField := gjson.GetBytes(data, "model")
@@ -104,13 +101,10 @@ func resolveCompositeImages(gateway compositeGateway, next gin.HandlerFunc) gin.
 			_ = body.Close()
 		}
 		if err != nil {
-			status := http.StatusBadRequest
-			message := "Failed to read request body"
-			var limit *http.MaxBytesError
-			if errors.As(err, &limit) {
-				status, message = http.StatusRequestEntityTooLarge, "Request body is too large"
+			if middleware.RejectRequestBodyReadError(c, "middleware.composite_route", err) {
+				return
 			}
-			writeCompositeRoutingError(c, service.CompositeRouteEndpointImages, status, message, "")
+			middleware.AbortWithRequestBodyReadFailure(c, "middleware.composite_route", err)
 			return
 		}
 		model, err := compositeImagesRequestModel(data, c.GetHeader("Content-Type"))

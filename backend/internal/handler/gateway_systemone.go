@@ -52,9 +52,11 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 
 	body, err := readRequestBodyWithDiagnostics(c)
 	if err != nil {
-		writeRequestBodyReadError(c, http.StatusBadRequest, "invalid_request_error", err, func(status int, errType string, message string) {
-			h.errorResponse(c, status, errType, message)
-		})
+		if handleRequestBodyReadError(c, reqLog, err) {
+			return
+		}
+		status, message := requestBodyReadFailure(reqLog, c.Request, err)
+		h.errorResponse(c, status, "invalid_request_error", message)
 		return
 	}
 	model, err := typesafe.ValidateSystemOneRequest(body)

@@ -596,11 +596,11 @@ func classifyGrokVoiceBodyReadFailure(c *gin.Context, reqLog *zap.Logger, err er
 	if maxErr, ok := extractMaxBytesError(err); ok {
 		return http.StatusRequestEntityTooLarge, buildBodyTooLargeMessage(maxErr.Limit)
 	}
-	logRequestBodyReadFailure(reqLog, c.Request, err)
+	logRequestBodyReadFailure(reqLog, pkghttputil.DescribeRequestBodyReadFailure(c.Request, err))
 	info, _ := pkghttputil.RequestBodyReadErrorInfo(err)
 	// Check timeout before client disconnect because an HTTP/1 read deadline
 	// can also cancel the request context.
-	if (info != nil && info.Kind == pkghttputil.RequestBodyReadTimeout) || isGrokVoiceBodyReadTimeout(err) {
+	if (info != nil && info.Kind == pkghttputil.RequestBodyReadTimeout) || pkghttputil.IsRequestBodyReadTimeout(err) || isGrokVoiceBodyReadTimeout(err) {
 		return http.StatusRequestTimeout, requestBodyReadClientMessage(err)
 	}
 	if (info != nil && info.Kind == pkghttputil.RequestBodyReadClientDisconnected) ||
