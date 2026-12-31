@@ -274,8 +274,9 @@ func (h *AsyncImageHandler) failTask(taskID string, statusCode int, taskErr json
 
 func newAsyncImageContext(c *gin.Context, body []byte, timeoutDuration time.Duration) (*gin.Context, *httptest.ResponseRecorder, context.CancelFunc, error) {
 	// The task keeps body after Submit returns and the ingress reservation is
-	// released, so it holds the body, and whatever it buffers, on its own one.
-	retained, releaseBody, err := pkghttputil.DetachRequestBodyMemory(c.Request.Context(), int64(len(body)))
+	// released, so it holds the full backing capacity ReadRequestBodyWithPrealloc
+	// charged (cap(body)), and whatever it buffers, on its own reservation.
+	retained, releaseBody, err := pkghttputil.DetachRequestBodyMemory(c.Request.Context(), int64(cap(body)))
 	if err != nil {
 		return nil, nil, nil, err
 	}
