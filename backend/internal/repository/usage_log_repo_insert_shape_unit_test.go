@@ -292,7 +292,7 @@ func TestUsageLogPrepareAndInsert_BoundsOverlongRequestIDsAcrossPaths(t *testing
 
 		require.NotNil(t, log.UpstreamRequestID)
 		require.Equal(t, wantUpstreamReqID, *log.UpstreamRequestID)
-		upArg, ok := prepared.args[len(prepared.args)-3].(sql.NullString)
+		upArg, ok := usageLogInputArg(t, prepared, "upstream_request_id").(sql.NullString)
 		require.True(t, ok)
 		require.True(t, upArg.Valid)
 		require.Equal(t, wantUpstreamReqID, upArg.String)
@@ -442,7 +442,7 @@ func TestUsageLogAuditFilters_NormalizesOverlongUpstreamRequestID(t *testing.T) 
 		},
 		CreatedAt: time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC),
 	})
-	upArg, ok := prepared.args[len(prepared.args)-3].(sql.NullString)
+	upArg, ok := usageLogInputArg(t, prepared, "upstream_request_id").(sql.NullString)
 	require.True(t, ok)
 	require.True(t, upArg.Valid)
 	require.Equal(t, wantStored, upArg.String)
@@ -518,4 +518,24 @@ func TestUsageLogAuditFilters_NormalizesOverlongUpstreamRequestID(t *testing.T) 
 		}
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
+}
+
+// Resolve by the INSERT input column rather than a tail offset: audit fields
+// can be followed by new internal columns that aren't in usageLogSelectColumns.
+func usageLogInputArg(t *testing.T, prepared usageLogInsertPrepared, name string) any {
+	t.Helper()
+	query, args := buildUsageLogBestEffortInsertQuery([]usageLogInsertPrepared{prepared})
+	_, input, ok := strings.Cut(query, "WITH input (")
+	require.True(t, ok)
+	columns, _, ok := strings.Cut(input, ")")
+	require.True(t, ok)
+	names := strings.Split(columns, ",")
+	require.Len(t, args, len(names))
+	for i, column := range names {
+		if strings.TrimSpace(column) == name {
+			return args[i]
+		}
+	}
+	t.Fatalf("missing usage log input column %q", name)
+	return nil
 }
