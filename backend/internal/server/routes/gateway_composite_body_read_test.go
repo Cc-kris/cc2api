@@ -166,10 +166,14 @@ func TestCompositeRoutingClassifiesRequestBodyReadFailures(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					core, logs := observer.New(zap.WarnLevel)
+					var opsBusinessLimited bool
+					var opsBusinessLimitedReason any
 					router := gin.New()
 					router.POST(ep.path, func(c *gin.Context) {
 						c.Set(string(servermiddleware.ContextKeyAPIKey), key)
 						c.Next()
+						opsBusinessLimited = service.HasOpsClientBusinessLimited(c)
+						opsBusinessLimitedReason, _ = c.Get(service.OpsClientBusinessLimitedReasonKey)
 					}, ep.mw)
 
 					ctx, cancel := context.WithCancel(logger.IntoContext(context.Background(), zap.New(core)))
@@ -195,6 +199,12 @@ func TestCompositeRoutingClassifiesRequestBodyReadFailures(t *testing.T) {
 						require.True(t, closeBody.closed)
 					}
 					require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
+					if tc.wantStatus == pkghttputil.StatusClientClosedRequest {
+						require.False(t, opsBusinessLimited, "499 client disconnect must not be marked business-limited")
+					} else {
+						require.True(t, opsBusinessLimited, "non-499 composite read error must preserve Ops business-limited mark")
+						require.Equal(t, service.OpsClientBusinessLimitedReasonLocalPolicyDenied, opsBusinessLimitedReason)
+					}
 					if tc.wantBody == "" {
 						require.Empty(t, rec.Body.String())
 					} else {

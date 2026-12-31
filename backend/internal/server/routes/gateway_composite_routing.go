@@ -229,14 +229,18 @@ func abortCompositeBodyReadFailure(c *gin.Context, endpoint string, err error, f
 	if failure.Kind != pkghttputil.RequestBodyReadErrorMaxBytes {
 		middleware.LogRequestBodyReadFailure(c, "middleware.composite_route", failure)
 	}
-	body := gin.H{
-		"error": gin.H{
-			"type":    "invalid_request_error",
-			"message": failure.Message,
-		},
+	if failure.Status == pkghttputil.StatusClientClosedRequest {
+		body := gin.H{
+			"error": gin.H{
+				"type":    "invalid_request_error",
+				"message": failure.Message,
+			},
+		}
+		if endpoint == service.CompositeRouteEndpointMessages || endpoint == service.CompositeRouteEndpointCountTokens {
+			body["type"] = "error"
+		}
+		c.AbortWithStatusJSON(failure.Status, body)
+		return
 	}
-	if endpoint == service.CompositeRouteEndpointMessages || endpoint == service.CompositeRouteEndpointCountTokens {
-		body["type"] = "error"
-	}
-	c.AbortWithStatusJSON(failure.Status, body)
+	writeCompositeRoutingError(c, endpoint, failure.Status, failure.Message, "")
 }

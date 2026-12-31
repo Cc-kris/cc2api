@@ -71,8 +71,10 @@ func TestAPIKeyAuthLookupFailureWhenClientGoneReturns499(t *testing.T) {
 					require.Len(t, entries, 1)
 					require.Equal(t, "api key lookup failed", entries[0].Message)
 					fields := entries[0].ContextMap()
-					require.Equal(t, "lookup_error", fields["error_kind"])
-					require.Contains(t, fields["error_summary"], "db unavailable")
+					require.Equal(t, "repository_error", fields["error_kind"])
+					require.Equal(t, false, fields["timeout"])
+					require.NotContains(t, fields, "error")
+					require.NotContains(t, fields, "error_summary")
 				} else {
 					require.Empty(t, logs.All())
 				}
@@ -91,7 +93,8 @@ func TestAPIKeyAuthLookupFailureSanitizesRawIPAndCredentialsInLogs(t *testing.T)
 		repoErr      error
 		wantKind     string
 		wantSQLState string
-		wantSummary  string
+		wantNetOp    string
+		wantTimeout  bool
 		forbidden    []string
 	}{
 		{
@@ -102,18 +105,33 @@ func TestAPIKeyAuthLookupFailureSanitizesRawIPAndCredentialsInLogs(t *testing.T)
 				Addr: &net.TCPAddr{IP: net.IPv4(10, 20, 30, 40), Port: 5432},
 				Err:  syscall.ECONNREFUSED,
 			},
-			wantKind:    "connection_refused",
-			wantSummary: "connection refused",
+			wantKind:    "net_connect",
+			wantNetOp:   "dial",
+			wantTimeout: false,
 			forbidden:   []string{"10.20.30.40", "5432"},
 		},
 		{
-			name:         "dsn_ipv6_and_sqlstate_sanitized",
-			repoErr:      errors.New("connect postgres://admin:supersecret@db.internal:5432/sub2api via [2001:db8::1]:5432 failed (SQLSTATE 08006)"),
-			wantKind:     "db_error",
+			name:         "quoted_password_with_spaces_and_ipv4_ipv6_never_logged",
+			repoErr:      errors.New("connect failed: password='my secret with spaces' host=10.20.30.40 port=5432 [2001:db8::1]:5432 (SQLSTATE 08006)"),
+			wantKind:     "sql_error",
 			wantSQLState: "08006",
-			wantSummary:  "SQLSTATE 08006",
-			forbidden:    []string{"supersecret", "db.internal", "2001:db8", "5432"},
+			wantTimeout:  false,
+			forbidden:    []string{"secret", "spaces", "10.20.30.40", "2001:db8", "5432"},
 		},
+		{
+			name:        "deadline_exceeded_closed_set_kind",
+			repoErr:     fmt.Errorf("query host=10.20.30.40:5432 failed: %w", context.DeadlineExceeded),
+			wantKind:    "context_deadline_exceeded",
+			wantTimeout: true,
+			forbidden:   []string{"10.20.30.40", "5432"},
+		},
+	}
+
+	allowedKeys := map[string]struct{}{
+		"error_kind": {},
+		"timeout":    {},
+		"sql_state":  {},
+		"net_op":     {},
 	}
 
 	for _, tc := range cases {
@@ -147,12 +165,18 @@ func TestAPIKeyAuthLookupFailureSanitizesRawIPAndCredentialsInLogs(t *testing.T)
 					require.Len(t, entries, 1)
 					require.Equal(t, "api key lookup failed", entries[0].Message)
 					fields := entries[0].ContextMap()
+					for k := range fields {
+						_, ok := allowedKeys[k]
+						require.True(t, ok, "unexpected non-allowlist log field %q in %v", k, fields)
+					}
 					require.Equal(t, tc.wantKind, fields["error_kind"])
-					require.Contains(t, fields["error_summary"], tc.wantSummary)
+					require.Equal(t, tc.wantTimeout, fields["timeout"])
 					if tc.wantSQLState != "" {
 						require.Equal(t, tc.wantSQLState, fields["sql_state"])
 					}
-					require.NotContains(t, fields, "error", "raw zap.Error must not be logged")
+					if tc.wantNetOp != "" {
+						require.Equal(t, tc.wantNetOp, fields["net_op"])
+					}
 					rendered := entries[0].Message + " " + fmt.Sprint(fields)
 					for _, secret := range tc.forbidden {
 						require.NotContains(t, rendered, secret)

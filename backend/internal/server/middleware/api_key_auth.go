@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net"
@@ -9,14 +10,12 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
-	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -448,92 +447,119 @@ func validateAPIKeyGroupAvailable(apiKey *service.APIKey) (string, string, bool)
 }
 
 var (
-	reAuthLookupSQLState      = regexp.MustCompile(`(?i)\bSQLSTATE\s+([0-9A-Z]{5})\b`)
-	reAuthLookupURLWithHost   = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'(),]+`)
-	reAuthLookupBracketedIPv6 = regexp.MustCompile(`\[[0-9a-fA-F:%]+\](?::\d{1,5})?`)
-	reAuthLookupIPv4Addr      = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
-	reAuthLookupBareIPv6      = regexp.MustCompile(`(?i)\b(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}\b|::[0-9a-f]{1,4}\b`)
-	reAuthLookupHostPort      = regexp.MustCompile(`\b[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?:\d{1,5}\b`)
+	reAuthLookupSQLStateExact = regexp.MustCompile(`^[0-9A-Z]{5}$`)
+	reAuthLookupSQLStateText  = regexp.MustCompile(`(?i)\bSQLSTATE\s+([0-9A-Z]{5})\b`)
 )
 
 // abortIfAPIKeyLookupClientGone 处理 GetByKey 的非业务错误。
 // 客户端已断开（连接关闭、HTTP/2 流被取消）时请求 ctx 被取消，查 Key 拿到的只是
-// context 错误，不是服务端故障：以 499 结束并返回 true。其余错误按脱敏类别与
-// 剥离原始地址/凭据后的摘要记一行日志（不含 key 与原始 socket IP），由调用方按 500 处理。
+// context 错误，不是服务端故障：以 499 结束并返回 true。其余错误仅输出纯闭集
+// 白名单诊断字段（零自由文本、零 key、零原始 socket IP/凭据），由调用方按 500 处理。
 func abortIfAPIKeyLookupClientGone(c *gin.Context, err error) bool {
 	ctx := c.Request.Context()
 	if ctx.Err() != nil {
 		c.AbortWithStatus(statusClientClosedRequest)
 		return true
 	}
-	kind, sqlState, summary := sanitizeAPIKeyLookupError(err)
-	fields := []zap.Field{
-		zap.String("error_kind", kind),
-		zap.String("error_summary", summary),
-	}
-	if sqlState != "" {
-		fields = append(fields, zap.String("sql_state", sqlState))
-	}
-	logger.FromContext(ctx).Warn("api key lookup failed", fields...)
+	logger.FromContext(ctx).Warn("api key lookup failed", classifyAPIKeyLookupErrorFields(err)...)
 	return false
 }
 
-func sanitizeAPIKeyLookupError(err error) (kind, sqlState, summary string) {
+func classifyAPIKeyLookupErrorFields(err error) []zap.Field {
 	if err == nil {
-		return "lookup_error", "", ""
-	}
-
-	var pgState interface{ SQLState() string }
-	if errors.As(err, &pgState) && pgState != nil {
-		sqlState = strings.TrimSpace(pgState.SQLState())
-	}
-	if sqlState == "" {
-		if m := reAuthLookupSQLState.FindStringSubmatch(err.Error()); len(m) == 2 {
-			sqlState = strings.ToUpper(m[1])
+		return []zap.Field{
+			zap.String("error_kind", "repository_error"),
+			zap.Bool("timeout", false),
 		}
 	}
 
+	sqlState := extractValidatedSQLState(err)
 	var (
 		netErr net.Error
 		opErr  *net.OpError
 		dnsErr *net.DNSError
 	)
-	switch {
-	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
-		kind = "timeout"
-	case errors.As(err, &dnsErr):
-		kind = "dns_error"
-	case errors.Is(err, syscall.ECONNREFUSED):
-		kind = "connection_refused"
-	case errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE):
-		kind = "connection_reset"
-	case errors.As(err, &opErr):
-		if op := strings.TrimSpace(opErr.Op); op != "" {
-			kind = "network_" + strings.ToLower(op)
-		} else {
-			kind = "network_error"
-		}
-	case sqlState != "":
-		kind = "db_error"
-	default:
-		kind = "lookup_error"
+	isTimeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
+	netOp := ""
+	if errors.As(err, &opErr) && opErr != nil {
+		netOp = normalizeAllowedNetOp(opErr.Op)
 	}
 
-	summary = logredact.RedactText(err.Error(), "dsn", "database_url", "redis_url", "password", "user", "api_key", "apikey", "secret", "token")
-	summary = reAuthLookupURLWithHost.ReplaceAllStringFunc(summary, func(raw string) string {
-		if idx := strings.Index(raw, "://"); idx > 0 {
-			return raw[:idx+3] + "<redacted>"
+	var kind string
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		kind = "context_deadline_exceeded"
+	case isTimeout:
+		kind = "net_timeout"
+	case errors.As(err, &dnsErr):
+		kind = "net_dns"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		kind = "net_connect"
+	case errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed):
+		kind = "net_io"
+	case opErr != nil:
+		if netOp == "dial" || netOp == "connect" {
+			kind = "net_connect"
+		} else {
+			kind = "net_io"
 		}
-		return "<redacted_url>"
-	})
-	summary = reAuthLookupBracketedIPv6.ReplaceAllString(summary, "<redacted_addr>")
-	summary = reAuthLookupIPv4Addr.ReplaceAllString(summary, "<redacted_addr>")
-	summary = reAuthLookupBareIPv6.ReplaceAllString(summary, "<redacted_addr>")
-	summary = reAuthLookupHostPort.ReplaceAllString(summary, "<redacted_addr>")
-	summary = strings.TrimSpace(summary)
-	if utf8.RuneCountInString(summary) > 200 {
-		runes := []rune(summary)
-		summary = string(runes[:200])
+	case sqlState != "" || errors.Is(err, sql.ErrConnDone) || errors.Is(err, sql.ErrTxDone) || errors.Is(err, sql.ErrNoRows):
+		kind = "sql_error"
+	case strings.Contains(strings.ToLower(err.Error()), "redis"):
+		kind = "redis_error"
+	default:
+		kind = "repository_error"
 	}
-	return kind, sqlState, summary
+
+	fields := []zap.Field{
+		zap.String("error_kind", kind),
+		zap.Bool("timeout", isTimeout),
+	}
+	if sqlState != "" {
+		fields = append(fields, zap.String("sql_state", sqlState))
+	}
+	if netOp != "" {
+		fields = append(fields, zap.String("net_op", netOp))
+	}
+	return fields
+}
+
+func extractValidatedSQLState(err error) string {
+	var pgState interface{ SQLState() string }
+	if errors.As(err, &pgState) && pgState != nil {
+		candidate := strings.ToUpper(strings.TrimSpace(pgState.SQLState()))
+		if reAuthLookupSQLStateExact.MatchString(candidate) {
+			return candidate
+		}
+	}
+	if m := reAuthLookupSQLStateText.FindStringSubmatch(err.Error()); len(m) == 2 {
+		candidate := strings.ToUpper(m[1])
+		if reAuthLookupSQLStateExact.MatchString(candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func normalizeAllowedNetOp(op string) string {
+	switch strings.ToLower(strings.TrimSpace(op)) {
+	case "dial":
+		return "dial"
+	case "read":
+		return "read"
+	case "write":
+		return "write"
+	case "connect":
+		return "connect"
+	case "accept":
+		return "accept"
+	case "close":
+		return "close"
+	case "listen":
+		return "listen"
+	case "lookup":
+		return "lookup"
+	default:
+		return ""
+	}
 }
