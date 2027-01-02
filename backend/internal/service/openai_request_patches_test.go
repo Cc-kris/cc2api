@@ -752,6 +752,114 @@ func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *tes
 		require.NoError(t, httputil.ReserveRequestBodyMemory(probe2, limit))
 	})
 
+	t.Run("invalid short struct json tag falls back to Go field name without underestimating", func(t *testing.T) {
+		type invalidTagEmbedded struct {
+			VeryLongEmbeddedExportedFieldNameWithInvalidTag string `json:"\"w"`
+		}
+		type invalidTagStructPatch struct {
+			invalidTagEmbedded                      `json:"\"t"`
+			VeryLongExportedFieldNameWithInvalidTag string `json:"\"y"`
+			BackslashTagFieldNameFallbackToGoField  string `json:"\\b"`
+			SpaceQuoteTagFieldNameFallbackToGoField string `json:" !\"#"`
+		}
+
+		val := invalidTagStructPatch{
+			invalidTagEmbedded: invalidTagEmbedded{
+				VeryLongEmbeddedExportedFieldNameWithInvalidTag: "ok",
+			},
+			VeryLongExportedFieldNameWithInvalidTag: "ok",
+			BackslashTagFieldNameFallbackToGoField:  "ok",
+			SpaceQuoteTagFieldNameFallbackToGoField: "ok",
+		}
+		view := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: val}})
+		estimate, err := view.estimatePatchReservation()
+		require.NoError(t, err)
+
+		const ampleLimit = 1 << 20
+		ampleBudget := httputil.NewBodyMemoryBudget(ampleLimit)
+		ampleCtx, releaseAmple := httputil.WithRequestBodyMemoryBudget(context.Background(), ampleBudget)
+		t.Cleanup(releaseAmple)
+		got, err := view.ApplyPatches(ampleCtx)
+		require.NoError(t, err)
+		require.JSONEq(
+			t,
+			`{"model":"old","input":[],"metadata":{"VeryLongEmbeddedExportedFieldNameWithInvalidTag":"ok","VeryLongExportedFieldNameWithInvalidTag":"ok","BackslashTagFieldNameFallbackToGoField":"ok","SpaceQuoteTagFieldNameFallbackToGoField":"ok"}}`,
+			string(got),
+		)
+		require.GreaterOrEqual(t, estimate, int64(len(got)), "invalid short json tags must fall back to full Go field names in upper-bound estimate")
+
+		// Exact boundary: a budget one byte below len(got) must reject upfront and leave budget clean.
+		tightLimit := int64(len(got)) - 1
+		tightBudget := httputil.NewBodyMemoryBudget(tightLimit)
+		tightCtx, releaseTight := httputil.WithRequestBodyMemoryBudget(context.Background(), tightBudget)
+		t.Cleanup(releaseTight)
+		rejected, err := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: val}}).ApplyPatches(tightCtx)
+		require.ErrorIs(t, err, httputil.ErrRequestBodyMemoryBudget)
+		require.Nil(t, rejected)
+
+		probe, releaseProbe := httputil.WithRequestBodyMemoryBudget(context.Background(), tightBudget)
+		t.Cleanup(releaseProbe)
+		require.NoError(t, httputil.ReserveRequestBodyMemory(probe, tightLimit))
+	})
+
+	t.Run("malformed struct json tags diverging between json v1 and v2 never underestimate", func(t *testing.T) {
+		type divergingEmbedded struct {
+			VeryLongEmbeddedFieldWithLetterQuoteTag string `json:"z\"w"`
+		}
+		type divergingLongPrefixEmbedded struct {
+			Short string
+		}
+		type divergingTagStructPatch struct {
+			divergingEmbedded                       `json:"e\"t"`
+			divergingLongPrefixEmbedded             `json:"VeryLongEmbeddedPrefixBeforeQuote\"t"`
+			VeryLongExportedFieldNameWithInvalidTag string `json:"x\"y"`
+			BackslashTagFieldNameFallbackToGoField  string `json:"a\\b"`
+			A                                       string `json:"\x00\x00\x00\x00\x00"`
+			B                                       string `json:"VeryLongFieldPrefixBeforeQuote\"y"`
+			S                                       string `json:"s,string\"tail"`
+		}
+
+		val := divergingTagStructPatch{
+			divergingEmbedded: divergingEmbedded{
+				VeryLongEmbeddedFieldWithLetterQuoteTag: "ok",
+			},
+			divergingLongPrefixEmbedded: divergingLongPrefixEmbedded{
+				Short: "ok",
+			},
+			VeryLongExportedFieldNameWithInvalidTag: "ok",
+			BackslashTagFieldNameFallbackToGoField:  "ok",
+			A:                                       "ok",
+			B:                                       "ok",
+			S:                                       strings.Repeat(`"a\b"`, 64),
+		}
+		view := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: val}})
+		estimate, err := view.estimatePatchReservation()
+		require.NoError(t, err)
+
+		const ampleLimit = 1 << 20
+		ampleBudget := httputil.NewBodyMemoryBudget(ampleLimit)
+		ampleCtx, releaseAmple := httputil.WithRequestBodyMemoryBudget(context.Background(), ampleBudget)
+		t.Cleanup(releaseAmple)
+		got, err := view.ApplyPatches(ampleCtx)
+		require.NoError(t, err)
+		expectedMeta, err := json.Marshal(val)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"model":"old","input":[],"metadata":`+string(expectedMeta)+`}`, string(got))
+		require.GreaterOrEqual(t, estimate, int64(len(got)), "estimate must bound actual encoding under both encoding/json v1 and v2")
+
+		tightLimit := int64(len(got)) - 1
+		tightBudget := httputil.NewBodyMemoryBudget(tightLimit)
+		tightCtx, releaseTight := httputil.WithRequestBodyMemoryBudget(context.Background(), tightBudget)
+		t.Cleanup(releaseTight)
+		rejected, err := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: val}}).ApplyPatches(tightCtx)
+		require.ErrorIs(t, err, httputil.ErrRequestBodyMemoryBudget)
+		require.Nil(t, rejected)
+
+		probe, releaseProbe := httputil.WithRequestBodyMemoryBudget(context.Background(), tightBudget)
+		t.Cleanup(releaseProbe)
+		require.NoError(t, httputil.ReserveRequestBodyMemory(probe, tightLimit))
+	})
+
 	t.Run("base64 length upper bound rejects overflow safely", func(t *testing.T) {
 		got, kind := estimateBase64JSONStringLen(0)
 		require.Equal(t, openAIPatchBoundExact, kind)

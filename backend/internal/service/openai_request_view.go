@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 	"unsafe"
 
@@ -998,9 +999,14 @@ func (e *reflectPatchBoundEstimator) estimateStructFields(rv reflect.Value, fiel
 		if tag == "-" {
 			continue
 		}
-		name, opts, _ := strings.Cut(tag, ",")
+		rawName, opts, _ := strings.Cut(tag, ",")
+		v1Name := rawName
+		if !isValidJSONStructTagName(v1Name) {
+			v1Name = ""
+		}
+		v2Name, v2HasName, v2HasString := parseJSONStructTagV2(tag)
 		fv := rv.Field(i)
-		if sf.Anonymous && name == "" {
+		if sf.Anonymous && v1Name == "" && !v2HasName {
 			embedded := fv
 			if embedded.Kind() == reflect.Pointer {
 				if embedded.IsNil() {
@@ -1046,6 +1052,7 @@ func (e *reflectPatchBoundEstimator) estimateStructFields(rv reflect.Value, fiel
 				continue
 			}
 		}
+		name := v1Name
 		if name == "" {
 			name = sf.Name
 		}
@@ -1053,11 +1060,20 @@ func (e *reflectPatchBoundEstimator) estimateStructFields(rv reflect.Value, fiel
 		if !ok {
 			return 0, openAIPatchBoundOverflow
 		}
+		if v2HasName && v2Name != name {
+			v2KeyBound, ok := jsonStringEncodedLen(v2Name)
+			if !ok {
+				return 0, openAIPatchBoundOverflow
+			}
+			if v2KeyBound > keyBound {
+				keyBound = v2KeyBound
+			}
+		}
 		valBound, kind := e.estimateReflect(fv)
 		if kind != openAIPatchBoundExact {
 			return 0, kind
 		}
-		if hasJSONTagOption(opts, "string") {
+		if hasJSONTagOption(opts, "string") || v2HasString {
 			// ",string" wraps scalars in quotes and double-escapes string payloads.
 			valBound, ok = mulAddInt64Checked(valBound, 2, 2)
 			if !ok {
@@ -1094,6 +1110,95 @@ func hasJSONTagOption(opts, target string) bool {
 		}
 	}
 	return false
+}
+
+// isValidJSONStructTagName matches encoding/json's isValidTag rule so invalid
+// struct tag names (such as ones containing quotes or backslashes) fall back to
+// Go field names or anonymous struct flattening just like encoding/json.
+func isValidJSONStructTagName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		switch {
+		case strings.ContainsRune("!#$%&()*+-./:;<=>?@[]^_{|}~ ", c):
+			// Backslash and quote chars are reserved, but
+			// otherwise any punctuation chars are allowed
+			// in a tag name.
+		case !unicode.IsLetter(c) && !unicode.IsDigit(c):
+			return false
+		}
+	}
+	return true
+}
+
+// parseJSONStructTagV2 mirrors Go 1.27+ encoding/json/v2's parseFieldOptions
+// name and ,string option parsing under DefaultOptionsV1 (which ignores
+// malformed-tag errors). Taking the conservative upper bound across both v1
+// (isValidJSONStructTagName) and v2 ensures we never underestimate under either
+// !goexperiment.jsonv2 or goexperiment.jsonv2.
+func parseJSONStructTagV2(tag string) (name string, hasName bool, hasString bool) {
+	if len(tag) > 0 && !strings.HasPrefix(tag, ",") {
+		n := len(tag) - len(strings.TrimLeftFunc(tag, func(r rune) bool {
+			return !strings.ContainsRune(",\\'\"`", r)
+		}))
+		parsed := tag[:n]
+		ok := true
+		if !strings.HasPrefix(tag[n:], ",") && len(parsed) != len(tag) {
+			parsed, n, ok = consumeJSONv2TagOption(tag)
+		}
+		if ok {
+			hasName = true
+			name = parsed
+		}
+		tag = tag[n:]
+	}
+
+	for len(tag) > 0 {
+		if tag[0] == ',' {
+			tag = tag[1:]
+			if len(tag) == 0 {
+				break
+			}
+		}
+		opt, n, _ := consumeJSONv2TagOption(tag)
+		if n == 0 {
+			if tag[0] == ',' {
+				continue
+			}
+			break
+		}
+		tag = tag[n:]
+		switch opt {
+		case "case", "format":
+			if strings.HasPrefix(tag, ":") {
+				tag = tag[1:]
+				if _, n, ok := consumeJSONv2TagOption(tag); ok {
+					tag = tag[n:]
+				}
+			}
+		case "string":
+			hasString = true
+		}
+	}
+	return name, hasName, hasString
+}
+
+func consumeJSONv2TagOption(in string) (string, int, bool) {
+	i := strings.IndexByte(in, ',')
+	if i < 0 {
+		i = len(in)
+	}
+	r, _ := utf8.DecodeRuneInString(in)
+	if r == '_' || unicode.IsLetter(r) {
+		n := len(in) - len(strings.TrimLeftFunc(in, isJSONv2TagIdentRune))
+		return in[:n], n, true
+	}
+	return in[:i], i, false
+}
+
+func isJSONv2TagIdentRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsNumber(r)
 }
 
 func mulAddInt64Checked(a, mul, add int64) (int64, bool) {
