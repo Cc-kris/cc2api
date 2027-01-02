@@ -6110,7 +6110,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				return false
 			}
 		}
-		pendingLines = pendingLines[:0]
+		pendingLines = nil
 		return true
 	}
 
@@ -6180,7 +6180,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	saveEventCheckpoint := func() {
 		var savedPendingLines []string
 		if !clientOutputStarted && len(pendingLines) > 0 {
-			savedPendingLines = append([]string(nil), pendingLines...)
+			n := len(pendingLines)
+			savedPendingLines = pendingLines[:n:n]
 		}
 		eventCheckpoint = passthroughEventCheckpoint{
 			bufLen:                      bufferedWriter.Buffered(),
@@ -6209,7 +6210,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	restoreEventCheckpoint := func() {
 		if !eventCheckpoint.clientOutputStarted {
 			bufferedWriter.Reset()
-			pendingLines = append(pendingLines[:0], eventCheckpoint.pendingLines...)
+			pendingLines = eventCheckpoint.pendingLines
 		} else {
 			bufferedWriter.Truncate(eventCheckpoint.bufLen)
 		}
@@ -6239,7 +6240,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	}
 	discardPreOutputBufferedForCommitReturn := func() {
 		bufferedWriter.Reset()
-		pendingLines = append(pendingLines[:0], eventCheckpoint.pendingLines...)
+		pendingLines = eventCheckpoint.pendingLines
 		clientOutputStarted = eventCheckpoint.clientOutputStarted
 		firstTokenMs = eventCheckpoint.firstTokenMs
 		residualEventOpen = false
