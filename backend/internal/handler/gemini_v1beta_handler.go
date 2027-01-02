@@ -354,7 +354,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	urlModel := modelName
 	body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
 	if err != nil {
-		if handleRequestBodyReadError(c, reqLog, err) {
+		if handleGoogleRequestBodyReadError(c, reqLog, err) {
 			return
 		}
 		status, message := requestBodyReadFailure(reqLog, c.Request, err)

@@ -1076,6 +1076,9 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 	var firstTokenMs *int
 	finishReason := ""
 	sawInvalidOrError := false
+	sawClosedUsage := false
+	pendingUsageInEvent := false
+	unclosedEvent := false
 	startSize := c.Writer.Size()
 	resultWithUsage := func() *OpenAIForwardResult {
 		terminalEvent := ""
@@ -1168,6 +1171,15 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 		if !ok {
 			break
 		}
+		if strings.TrimRight(line, "\r\n") == "" {
+			if pendingUsageInEvent && !sawInvalidOrError {
+				sawClosedUsage = true
+			}
+			pendingUsageInEvent = false
+			unclosedEvent = false
+			continue
+		}
+		unclosedEvent = true
 		trimmedLine := strings.TrimSpace(line)
 		payload, ok := extractOpenAISSEDataLine(trimmedLine)
 		if !ok {
@@ -1181,6 +1193,7 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 		}
 		if payload == "[DONE]" {
 			stream.sawTerminal = true
+			unclosedEvent = false
 			break
 		}
 		if isOpenAIChatSSEErrorPayload(payload) {
@@ -1194,8 +1207,10 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 			value := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &value
 		}
+		chunkHasFinishReason := false
 		for _, choice := range chunk.Choices {
 			if choice.FinishReason != nil && strings.TrimSpace(*choice.FinishReason) != "" {
+				chunkHasFinishReason = true
 				if valid, ok := isValidOpenAIChatCompletionFinishReason(*choice.FinishReason); ok {
 					finishReason = valid
 				} else {
@@ -1212,6 +1227,17 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 				usage = next
 			}
 		}
+		if len(chunk.Choices) > 0 {
+			if !chunkHasFinishReason {
+				// Any in-progress generation delta invalidates earlier usage-only
+				// snapshots as a clean-EOF terminal marker, even when the delta
+				// itself carries an empty or cumulative running usage object.
+				sawClosedUsage = false
+				pendingUsageInEvent = false
+			}
+		} else if chunk.Usage != nil && usage.hasObservedTokens() {
+			pendingUsageInEvent = true
+		}
 		if stream.clientDisconnected {
 			// Keep billing metadata, but do not accumulate text or tool arguments
 			// during a drain when they can no longer be delivered.
@@ -1227,7 +1253,8 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 	if err := stream.readErr; err != nil && !errors.Is(err, io.EOF) {
 		return incomplete(fmt.Errorf("read chat completions stream: %w", err))
 	}
-	if !stream.clientDisconnected && !stream.sawTerminal && finishReason == "" {
+	hasClosedUsageTerminal := sawClosedUsage && !unclosedEvent && !sawInvalidOrError
+	if !stream.clientDisconnected && !stream.sawTerminal && finishReason == "" && !hasClosedUsageTerminal {
 		return incomplete(errors.New("missing terminal event"))
 	}
 	if !stream.sawTerminal {

@@ -2159,7 +2159,7 @@ func TestForwardAsChatCompletionsForGrokStreamingUsesRawXAIChatCompletions(t *te
 		"",
 		"data: [DONE]",
 		"",
-	}, "\n")
+	}, "\n") + "\n"
 	upstream := &httpUpstreamRecorder{resp: &http.Response{
 		StatusCode: http.StatusOK,
 		Header: http.Header{
@@ -2332,7 +2332,7 @@ func TestForwardAsChatCompletionsForGrokStreamingStopFallsBackToRawXAIChatComple
 		"",
 		"data: [DONE]",
 		"",
-	}, "\n")
+	}, "\n") + "\n"
 	upstream := &httpUpstreamRecorder{resp: &http.Response{
 		StatusCode: http.StatusOK,
 		Header: http.Header{

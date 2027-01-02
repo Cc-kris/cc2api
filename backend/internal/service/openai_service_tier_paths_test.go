@@ -90,7 +90,7 @@ func tierPathChatSSE(declared string) string {
 		"",
 		"data: [DONE]",
 		"",
-	}, "\n")
+	}, "\n") + "\n"
 }
 
 func tierPathChatJSON(declared string) string {
@@ -234,7 +234,7 @@ func TestServiceTierPath_RawChatCompletions(t *testing.T) {
 			"",
 			"data: [DONE]",
 			"",
-		}, "\n")
+		}, "\n") + "\n"
 		svc := &OpenAIGatewayService{cfg: tierPathConfig(), httpUpstream: tierPathHTTPUpstream("text/event-stream", upstreamBody)}
 
 		result, err := svc.forwardAsRawChatCompletions(context.Background(), c, account, body, "")

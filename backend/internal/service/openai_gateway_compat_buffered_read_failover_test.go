@@ -242,7 +242,9 @@ func TestRawStreamTruncation_PreOutputFailoverPostOutputTypedAndBoundaries(t *te
 
 		rec2 := httptest.NewRecorder()
 		c2, _ := gin.CreateTestContext(rec2)
-		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody))
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		cancel2()
+		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody)).WithContext(ctx2)
 		svc2 := newSvc(&http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": {"text/event-stream"}},
@@ -251,7 +253,7 @@ func TestRawStreamTruncation_PreOutputFailoverPostOutputTypedAndBoundaries(t *te
 				err:     context.Canceled,
 			},
 		})
-		res2, err2 := svc2.forwardAsRawChatCompletions(context.Background(), c2, account, reqBody, "")
+		res2, err2 := svc2.forwardAsRawChatCompletions(ctx2, c2, account, reqBody, "")
 		require.NoError(t, err2)
 		require.NotNil(t, res2)
 	})

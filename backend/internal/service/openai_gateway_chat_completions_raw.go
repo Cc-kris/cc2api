@@ -420,7 +420,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
-	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, scanSSELinesPreservingEndings))
 
 	var usage OpenAIUsage
 	var tierObserver openAIResponseServiceTierObserver
@@ -428,9 +428,18 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	clientDisconnected := false
 	clientOutputStarted := false
 	pendingLines := make([]string, 0, 8)
+	eventLines := make([]string, 0, 8)
 	refusalDetector := newOpenAIChatSilentRefusalDetector()
 	requireUsage := requiresBillableGrokChatUsage(account, originalModel, billingModel, upstreamModel, channelRequestedModelFromGin(c))
 	var terminal openAIRawStreamTerminalState
+	mode := openAIRawStreamModeUndecided
+	if isOpenAIRawSSEContentType(resp.Header.Get("Content-Type")) {
+		mode = openAIRawStreamModeSSE
+	}
+	docRawBytes := int64(0)
+	docMaxBytes := resolveUpstreamResponseReadLimit(s.cfg)
+	docTooLarge := false
+	unclosedSSEEvent := false
 
 	writeLine := func(line string) {
 		if clientDisconnected {
@@ -470,52 +479,117 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	lacksUsage := func() bool {
 		return requireUsage && !refusalDetector.sawError && !hasBillableGrokChatUsage(usage)
 	}
-	for scanner.Scan() {
-		line := scanner.Text()
-		if payload, ok := extractOpenAISSEDataLine(line); ok {
-			trimmedPayload := strings.TrimSpace(payload)
-			terminal.ObserveDataLine(trimmedPayload)
-			if trimmedPayload == "[DONE]" {
-				if lacksUsage() {
-					return nil, missingUsage()
-				}
-			} else {
-				requireUsage = requireUsage || requiresBillableGrokChatUsage(nil, gjson.Get(payload, "model").String())
-				if u := extractCCStreamUsage(payload); u != nil {
-					if requireUsage {
-						u.CacheCreationInputTokens = int(gjson.Get(payload, "usage.cache_creation_input_tokens").Int())
+	commitEvent := func(lines []string, includeBlankLine bool, allowNonSSEContent bool) error {
+		sawDoneInEvent := false
+		for _, line := range lines {
+			if payload, ok := extractOpenAISSEDataLine(line); ok {
+				trimmedPayload := strings.TrimSpace(payload)
+				terminal.ObserveDataLine(trimmedPayload)
+				if trimmedPayload == "[DONE]" {
+					sawDoneInEvent = true
+				} else {
+					requireUsage = requireUsage || requiresBillableGrokChatUsage(nil, gjson.Get(payload, "model").String())
+					if u := extractCCStreamUsage(payload); u != nil {
+						if requireUsage {
+							u.CacheCreationInputTokens = int(gjson.Get(payload, "usage.cache_creation_input_tokens").Int())
+						}
+						// An empty trailing usage object cannot erase an already-observed snapshot.
+						if (!usage.hasObservedTokens() || u.hasObservedTokens()) &&
+							(!requireUsage || !hasBillableGrokChatUsage(usage) || hasBillableGrokChatUsage(*u)) {
+							usage = *u
+						}
 					}
-					// An empty trailing usage object cannot erase a billable snapshot.
-					if !requireUsage || !hasBillableGrokChatUsage(usage) || hasBillableGrokChatUsage(*u) {
-						usage = *u
+					eventType := gjson.Get(payload, "type").String()
+					tierObserver.ObservePayload([]byte(payload), eventType)
+					// V06-T16：审计观测不再依赖"客户端模型被映射改写"。
+					// 未映射（原样透传）的 Grok 模型同样要记录上游实际返回的模型。
+					if strings.Contains(payload, `"model"`) {
+						observeOpenAIResponseModel(c, []byte(payload), eventType)
+					}
+					if firstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) {
+						elapsed := int(time.Since(startTime).Milliseconds())
+						firstTokenMs = &elapsed
 					}
 				}
-				eventType := gjson.Get(payload, "type").String()
-				tierObserver.ObservePayload([]byte(payload), eventType)
-				// V06-T16：审计观测不再依赖"客户端模型被映射改写"。
-				// 未映射（原样透传）的 Grok 模型同样要记录上游实际返回的模型。
-				if strings.Contains(payload, `"model"`) {
-					observeOpenAIResponseModel(c, []byte(payload), eventType)
-				}
-				if firstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) {
-					elapsed := int(time.Since(startTime).Milliseconds())
-					firstTokenMs = &elapsed
-				}
+			} else if allowNonSSEContent {
+				terminal.ObserveNonDataLine(line)
+			} else if isOpenAIChatSSEErrorEventLine(line) {
+				terminal.sawInvalidOrError = true
 			}
-		} else {
-			terminal.ObserveNonDataLine(line)
+			refusalDetector.ObserveSSELine(line)
 		}
-		refusalDetector.ObserveSSELine(line)
-
-		writeLine(s.replaceModelInSSELine(line, upstreamModel, originalModel))
-		if line == "" {
-			if !clientDisconnected && clientOutputStarted {
-				c.Writer.Flush()
-			}
-			continue
+		if sawDoneInEvent && lacksUsage() {
+			return missingUsage()
+		}
+		for _, line := range lines {
+			writeLine(s.replaceModelInSSELine(line, upstreamModel, originalModel))
+		}
+		if includeBlankLine {
+			writeLine("")
 		}
 		if !clientDisconnected && clientOutputStarted {
 			c.Writer.Flush()
+		}
+		return nil
+	}
+
+	firstLine := true
+	for scanner.Scan() {
+		rawLine := scanner.Text()
+		rawLineBytes := int64(len(rawLine))
+		line := strings.TrimRight(rawLine, "\r\n")
+		if firstLine {
+			firstLine = false
+			line = strings.TrimPrefix(line, "\xef\xbb\xbf")
+		}
+		switch mode {
+		case openAIRawStreamModeUndecided:
+			if strings.Trim(line, " \t\r\n") == "" {
+				docRawBytes += rawLineBytes
+				if docRawBytes > docMaxBytes {
+					docTooLarge = true
+					break
+				}
+				eventLines = append(eventLines, line)
+				continue
+			}
+			if isOpenAIRawSSEFieldLine(line) {
+				mode = openAIRawStreamModeSSE
+				clear(eventLines)
+				eventLines = eventLines[:0]
+				eventLines = append(eventLines, line)
+				continue
+			}
+			mode = openAIRawStreamModeBareJSON
+			docRawBytes += rawLineBytes
+			if docRawBytes > docMaxBytes {
+				docTooLarge = true
+				break
+			}
+			eventLines = append(eventLines, line)
+			continue
+		case openAIRawStreamModeBareJSON:
+			docRawBytes += rawLineBytes
+			if docRawBytes > docMaxBytes {
+				docTooLarge = true
+				break
+			}
+			eventLines = append(eventLines, line)
+			continue
+		case openAIRawStreamModeSSE:
+			if line == "" {
+				if err := commitEvent(eventLines, true, false); err != nil {
+					clear(eventLines)
+					return nil, err
+				}
+				clear(eventLines)
+				eventLines = eventLines[:0]
+				continue
+			}
+			eventLines = append(eventLines, line)
+		}
+		if docTooLarge {
+			break
 		}
 	}
 
@@ -543,40 +617,65 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	}
 
 	scanErr := scanner.Err()
-	if lacksUsage() && scanErr == nil {
-		return nil, missingUsage()
+	if docTooLarge && scanErr == nil {
+		scanErr = ErrUpstreamResponseBodyTooLarge
 	}
-	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
-		logger.L().Warn("openai chat_completions raw: stream read error",
-			zap.Error(scanErr),
-			zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
-		)
-	}
-	if scanErr == nil && !clientDisconnected && !clientOutputStarted && refusalDetector.IsSilentRefusal() {
-		return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
+	if len(eventLines) > 0 {
+		// Buffer trailing lines without a closing blank line (\n\n):
+		// - In bare-JSON document mode (non-text/event-stream, non-SSE first
+		//   non-whitespace line), validate the entire accumulated document on
+		//   clean EOF before committing; any invalid/truncated JSON fragment is
+		//   discarded and marked truncated.
+		// - In SSE/undecided mode (or on any scan error), discard unclosed lines
+		//   so neither partial/oversized frames nor unclosed `data: [DONE]` leak.
+		if mode == openAIRawStreamModeBareJSON && scanErr == nil && isOpenAIRawValidJSONPayload(eventLines) {
+			if err := commitEvent(eventLines, false, true); err != nil {
+				clear(eventLines)
+				return nil, err
+			}
+		} else if scanErr == nil {
+			unclosedSSEEvent = true
+		}
+		clear(eventLines)
+		eventLines = eventLines[:0]
 	}
 
 	var reqCtx context.Context
 	if c != nil && c.Request != nil {
 		reqCtx = c.Request.Context()
 	}
-	clientAborted := clientDisconnected ||
-		errors.Is(scanErr, context.Canceled) ||
-		errors.Is(scanErr, context.DeadlineExceeded) ||
-		(reqCtx != nil && reqCtx.Err() != nil)
+	clientAborted := clientDisconnected || (reqCtx != nil && reqCtx.Err() != nil)
 
-	if !clientAborted && (terminal.IsTruncated() || (scanErr != nil && !terminal.Terminated())) {
+	if lacksUsage() && scanErr == nil && !unclosedSSEEvent {
+		return nil, missingUsage()
+	}
+	if scanErr != nil && !clientAborted {
+		logger.L().Warn("openai chat_completions raw: stream read error",
+			zap.Error(scanErr),
+			zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
+		)
+	}
+	if scanErr == nil && !unclosedSSEEvent && !clientDisconnected && !clientOutputStarted && refusalDetector.IsSilentRefusal() {
+		return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
+	}
+
+	if !clientAborted && (terminal.IsTruncated() || (!terminal.sawDone && (unclosedSSEEvent || scanErr != nil))) {
 		cause := scanErr
 		if cause == nil {
 			cause = ErrOpenAIUpstreamStreamTruncated
 		}
+		accountID := int64(0)
+		if account != nil {
+			accountID = account.ID
+		}
 		logger.L().Warn("openai chat_completions raw: upstream stream truncated before terminal chunk",
 			zap.Error(cause),
 			zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
-			zap.Int64("account_id", account.ID),
+			zap.Int64("account_id", accountID),
 			zap.String("upstream_model", upstreamModel),
 			zap.Bool("saw_sse_data", terminal.sawDataLine),
 			zap.Bool("saw_non_sse_content", terminal.sawNonSSEContent),
+			zap.Bool("unclosed_sse_event", unclosedSSEEvent),
 			zap.Bool("client_output_started", clientOutputStarted),
 		)
 		if !clientOutputStarted {
@@ -613,6 +712,48 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	}
 
 	return resultWithUsage(), nil
+}
+
+type openAIRawStreamMode uint8
+
+const (
+	openAIRawStreamModeUndecided openAIRawStreamMode = iota
+	openAIRawStreamModeSSE
+	openAIRawStreamModeBareJSON
+)
+
+func isOpenAIRawSSEFieldLine(line string) bool {
+	if _, ok := extractOpenAISSEDataLine(line); ok {
+		return true
+	}
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, ":") {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.HasPrefix(lower, "event:") ||
+		strings.HasPrefix(lower, "id:") ||
+		strings.HasPrefix(lower, "retry:")
+}
+
+func isOpenAIRawSSEContentType(contentType string) bool {
+	mediaType := strings.ToLower(strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0]))
+	return mediaType == "text/event-stream"
+}
+
+func isOpenAIRawValidJSONPayload(lines []string) bool {
+	joined := strings.Join(lines, "\n")
+	trimmed := strings.Trim(joined, " \t\r\n")
+	if len(trimmed) == 0 {
+		return false
+	}
+	if trimmed[0] != '{' && trimmed[0] != '[' {
+		return false
+	}
+	return json.Valid([]byte(joined))
 }
 
 // ensureOpenAIChatStreamUsage 确保 raw Chat Completions 流式请求会让上游返回 usage。

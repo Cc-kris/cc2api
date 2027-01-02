@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
@@ -26,6 +27,25 @@ func handleRequestBodyReadError(c *gin.Context, reqLog *zap.Logger, err error) b
 		return true
 	}
 	return middleware2.RejectRequestBodyMemoryOverload(c, err)
+}
+
+// handleGoogleRequestBodyReadError mirrors handleRequestBodyReadError for
+// Gemini v1beta endpoints, preserving Google's 499 CANCELLED JSON envelope when
+// the request context was already canceled before any body bytes were read
+// (consistent with googleConcurrencyError) while keeping empty-body 499 for
+// mid-upload client disconnects and 503 for memory-budget overload.
+func handleGoogleRequestBodyReadError(c *gin.Context, reqLog *zap.Logger, err error) bool {
+	if err != nil && !pkghttputil.IsDeterministicRequestBodyReadError(err) && failoverClientGone(c) && errors.Is(err, context.Canceled) {
+		if info, ok := pkghttputil.RequestBodyReadErrorInfo(err); ok && info != nil && info.BytesRead == 0 {
+			logRequestBodyReadFailure(reqLog, pkghttputil.DescribeRequestBodyReadFailure(c.Request, err))
+			if c != nil && c.Writer != nil && !c.Writer.Written() {
+				googleConcurrencyError(c, context.Canceled, "user")
+			}
+			c.Abort()
+			return true
+		}
+	}
+	return handleRequestBodyReadError(c, reqLog, err)
 }
 
 func extractMaxBytesError(err error) (*http.MaxBytesError, bool) {
