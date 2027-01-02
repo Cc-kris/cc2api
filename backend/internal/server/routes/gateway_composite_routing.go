@@ -34,18 +34,19 @@ func resolveCompositeJSON(gateway compositeGateway, endpoint string, next gin.Ha
 		}
 		body := c.Request.Body
 		data, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
+		if err != nil {
+			// Classify before closing body so any unread-body drain cancellation
+			// triggered during Close() cannot mask a 413/400/408 as 499.
+			failure := pkghttputil.DescribeRequestBodyReadFailure(c.Request, err)
+			ctxErr := c.Request.Context().Err()
+			if body != nil {
+				_ = body.Close()
+			}
+			abortCompositeBodyReadFailure(c, endpoint, err, failure, ctxErr)
+			return
+		}
 		if body != nil {
 			_ = body.Close()
-		}
-		if err != nil {
-			status := http.StatusBadRequest
-			message := "Failed to read request body"
-			var limit *http.MaxBytesError
-			if errors.As(err, &limit) {
-				status, message = http.StatusRequestEntityTooLarge, "Request body is too large"
-			}
-			writeCompositeRoutingError(c, endpoint, status, message, "")
-			return
 		}
 		modelField := gjson.GetBytes(data, "model")
 		model := strings.TrimSpace(modelField.String())
@@ -74,7 +75,7 @@ func resolveCompositeJSON(gateway compositeGateway, endpoint string, next gin.Ha
 			return
 		}
 		c.Request = c.Request.WithContext(ctx)
-		c.Request.Body = io.NopCloser(bytes.NewReader(data))
+		c.Request.Body = pkghttputil.NewPrereadBody(data)
 		c.Request.ContentLength = int64(len(data))
 		next(c)
 	}
@@ -100,18 +101,19 @@ func resolveCompositeImages(gateway compositeGateway, next gin.HandlerFunc) gin.
 
 		body := c.Request.Body
 		data, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
+		if err != nil {
+			// Classify before closing body so any unread-body drain cancellation
+			// triggered during Close() cannot mask a 413/400/408 as 499.
+			failure := pkghttputil.DescribeRequestBodyReadFailure(c.Request, err)
+			ctxErr := c.Request.Context().Err()
+			if body != nil {
+				_ = body.Close()
+			}
+			abortCompositeBodyReadFailure(c, service.CompositeRouteEndpointImages, err, failure, ctxErr)
+			return
+		}
 		if body != nil {
 			_ = body.Close()
-		}
-		if err != nil {
-			status := http.StatusBadRequest
-			message := "Failed to read request body"
-			var limit *http.MaxBytesError
-			if errors.As(err, &limit) {
-				status, message = http.StatusRequestEntityTooLarge, "Request body is too large"
-			}
-			writeCompositeRoutingError(c, service.CompositeRouteEndpointImages, status, message, "")
-			return
 		}
 		model, err := compositeImagesRequestModel(data, c.GetHeader("Content-Type"))
 		if err != nil {
@@ -129,7 +131,7 @@ func resolveCompositeImages(gateway compositeGateway, next gin.HandlerFunc) gin.
 			return
 		}
 		c.Request = c.Request.WithContext(ctx)
-		c.Request.Body = io.NopCloser(bytes.NewReader(data))
+		c.Request.Body = pkghttputil.NewPrereadBody(data)
 		c.Request.ContentLength = int64(len(data))
 		next(c)
 	}
@@ -213,4 +215,35 @@ func writeCompositeRoutingError(c *gin.Context, endpoint string, status int, mes
 		body["type"] = "error"
 	}
 	c.AbortWithStatusJSON(status, body)
+}
+
+func abortCompositeBodyReadFailure(c *gin.Context, endpoint string, err error, failure pkghttputil.RequestBodyReadFailure, ctxErr error) {
+	if err != nil && ctxErr != nil && !pkghttputil.IsDeterministicRequestBodyReadError(err) {
+		middleware.LogRequestBodyReadFailure(c, "middleware.composite_route", failure)
+		if c.Writer != nil && !c.Writer.Written() {
+			c.Status(pkghttputil.StatusClientClosedRequest)
+		}
+		c.Abort()
+		return
+	}
+	if middleware.RejectRequestBodyMemoryOverload(c, err) {
+		return
+	}
+	if failure.Kind != pkghttputil.RequestBodyReadErrorMaxBytes {
+		middleware.LogRequestBodyReadFailure(c, "middleware.composite_route", failure)
+	}
+	if failure.Status == pkghttputil.StatusClientClosedRequest {
+		body := gin.H{
+			"error": gin.H{
+				"type":    "invalid_request_error",
+				"message": failure.Message,
+			},
+		}
+		if endpoint == service.CompositeRouteEndpointMessages || endpoint == service.CompositeRouteEndpointCountTokens {
+			body["type"] = "error"
+		}
+		c.AbortWithStatusJSON(failure.Status, body)
+		return
+	}
+	writeCompositeRoutingError(c, endpoint, failure.Status, failure.Message, "")
 }

@@ -190,7 +190,7 @@ func readStreamPrefix(body io.ReadCloser, anthropic bool, replayFailure streamPr
 		if strings.HasPrefix(text, "data:") {
 			data = append(data, strings.TrimSpace(strings.TrimPrefix(text, "data:")))
 		}
-		if text == "" && len(data) > 0 {
+		if (len(line) > 0 || readErr == io.EOF) && text == "" && len(data) > 0 {
 			payload := []byte(strings.Join(data, "\n"))
 			data = nil
 			if string(payload) == "[DONE]" {

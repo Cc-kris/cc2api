@@ -17,6 +17,7 @@ type sessionBindingTestRefreshCache struct {
 	tokens          map[string]*RefreshTokenData
 	familyTokens    map[string]map[string]struct{}
 	revokedFamilies []string
+	consumeErr      error
 }
 
 func newSessionBindingTestRefreshCache() *sessionBindingTestRefreshCache {
@@ -49,7 +50,28 @@ func (c *sessionBindingTestRefreshCache) DeleteRefreshToken(_ context.Context, t
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.tokens, tokenHash)
+	for _, tokenSet := range c.familyTokens {
+		delete(tokenSet, tokenHash)
+	}
 	return nil
+}
+
+func (c *sessionBindingTestRefreshCache) ConsumeRefreshToken(_ context.Context, tokenHash string) (*RefreshTokenData, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.consumeErr != nil {
+		return nil, c.consumeErr
+	}
+	data, ok := c.tokens[tokenHash]
+	if !ok {
+		return nil, ErrRefreshTokenNotFound
+	}
+	delete(c.tokens, tokenHash)
+	for _, tokenSet := range c.familyTokens {
+		delete(tokenSet, tokenHash)
+	}
+	clone := *data
+	return &clone, nil
 }
 
 func (c *sessionBindingTestRefreshCache) DeleteUserRefreshTokens(_ context.Context, _ int64) error {

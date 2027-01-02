@@ -55,12 +55,14 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 
 	body, err := readRequestBodyWithDiagnostics(c)
 	if err != nil {
-		writeRequestBodyReadError(c, http.StatusBadRequest, "invalid_request_error", err, func(status int, errType string, message string) {
-			if h.writeBodyTooLargePassthrough(c, status, message) {
-				return
-			}
-			h.errorResponse(c, status, errType, message)
-		})
+		if handleRequestBodyReadError(c, reqLog, err) {
+			return
+		}
+		status, message := requestBodyReadFailure(reqLog, c.Request, err)
+		if h.writeBodyTooLargePassthrough(c, status, message) {
+			return
+		}
+		h.errorResponse(c, status, "invalid_request_error", message)
 		return
 	}
 	if len(body) == 0 {
@@ -302,11 +304,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
 		}
 		if err != nil {
-			if account.IsGrokOAuth() && c.Request.Context().Err() != nil {
+			if account.IsGrokOAuth() && c.Request != nil && c.Request.Context().Err() != nil {
 				markGatewayClientCanceledStatus(c)
-				return
-			}
-			if result != nil && result.ImageCount > 0 {
+				if !result.HasObservedBillableUsage() {
+					return
+				}
+			} else if result != nil && result.ImageCount > 0 {
 				reqLog.Warn("openai_chat_completions.forward_partial_error_with_image_result",
 					zap.Int64("account_id", account.ID),
 					zap.Int("image_count", result.ImageCount),
@@ -372,34 +375,42 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					reqLog.Warn("openai_chat_completions.upstream_failover_switching", failoverSwitchFields...)
 					continue
 				}
-				if isGatewayClientCanceled(c, err) {
+				_, _, isClassifiedStreamErr := service.OpenAIUpstreamStreamReadErrorDetails(err)
+				clientCanceled := c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled)
+				if (!isClassifiedStreamErr && isGatewayClientCanceled(c, err)) || (isClassifiedStreamErr && clientCanceled) {
 					markGatewayClientCanceledStatus(c)
-					return
+					if !result.HasObservedBillableUsage() {
+						return
+					}
+				} else {
+					if !service.ShouldSkipOpenAISchedulerFailureReport(err) {
+						h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, forwardModel, result), false, nil)
+					}
+					if streamCode, wroteStreamFallback, handled := h.handleOpenAIUpstreamStreamReadError(c, err, streamStarted); handled {
+						reqLog.Warn("openai_chat_completions.forward_failed",
+							zap.Int64("account_id", account.ID),
+							zap.String("error_code", streamCode),
+							zap.Bool("fallback_error_response_written", wroteStreamFallback),
+							zap.Error(err),
+						)
+						if !result.HasObservedBillableUsage() {
+							return
+						}
+					} else {
+						upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+						wroteFallback := false
+						if !upstreamErrorAlreadyCommunicated {
+							wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
+						}
+						reqLog.Warn("openai_chat_completions.forward_failed",
+							zap.Int64("account_id", account.ID),
+							zap.Bool("fallback_error_response_written", wroteFallback),
+							zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
+							zap.Error(err),
+						)
+						return
+					}
 				}
-				if !service.ShouldSkipOpenAISchedulerFailureReport(err) {
-					h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, forwardModel, result), false, nil)
-				}
-				if streamCode, wroteStreamFallback, handled := h.handleOpenAIUpstreamStreamReadError(c, err, streamStarted); handled {
-					reqLog.Warn("openai_chat_completions.forward_failed",
-						zap.Int64("account_id", account.ID),
-						zap.String("error_code", streamCode),
-						zap.Bool("fallback_error_response_written", wroteStreamFallback),
-						zap.Error(err),
-					)
-					return
-				}
-				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
-				wroteFallback := false
-				if !upstreamErrorAlreadyCommunicated {
-					wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
-				}
-				reqLog.Warn("openai_chat_completions.forward_failed",
-					zap.Int64("account_id", account.ID),
-					zap.Bool("fallback_error_response_written", wroteFallback),
-					zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
-					zap.Error(err),
-				)
-				return
 			}
 		}
 		if err == nil && result != nil && result.SucceededForScheduling() {
@@ -415,13 +426,18 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		stampOpenAIUsageAudit(c, result)
 		usageSessionID := service.ExtractClientSessionID(c)
 		cyberBlocked := service.GetOpsCyberPolicy(c) != nil
-		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(ctx context.Context) {
+		usageResult := result.CloneForUsageRecord(account)
+		upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+		channelUsageFields := channelMapping.ToUsageFields(reqModel, usageResult.UpstreamModel)
+		requestedPublicModel := compositeRequestedPublicModel(apiKey, reqModel)
+		clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
+		h.submitOpenAIUsageRecordTask(c.Request.Context(), usageResult, func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-				Result:                 result,
+				Result:                 usageResult,
 				APIKey:                 apiKey,
 				User:                   apiKey.User,
 				Account:                account,
-				UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
+				UpstreamCostMultiplier: upstreamCostMultiplier,
 				Subscription:           subscription,
 				InboundEndpoint:        inboundEndpoint,
 				UpstreamEndpoint:       upstreamEndpoint,
@@ -429,9 +445,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				IPAddress:              clientIP,
 				SessionID:              usageSessionID,
 				APIKeyService:          h.apiKeyService,
-				ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
-				RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
-				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+				ChannelUsageFields:     channelUsageFields,
+				RequestedPublicModel:   requestedPublicModel,
+				UpstreamAttempts:       clonedAttempts,
 				CyberBlocked:           cyberBlocked,
 			}); err != nil {
 				logger.L().With(
@@ -444,10 +460,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				).Error("openai_chat_completions.record_usage_failed", zap.Error(err))
 			}
 		})
-		reqLog.Debug("openai_chat_completions.request_completed",
-			zap.Int64("account_id", account.ID),
-			zap.Int("switch_count", switchCount),
-		)
+		if err == nil {
+			reqLog.Debug("openai_chat_completions.request_completed",
+				zap.Int64("account_id", account.ID),
+				zap.Int("switch_count", switchCount),
+			)
+		}
 		return
 	}
 }

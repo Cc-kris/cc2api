@@ -132,6 +132,7 @@ type sessionBindingRefreshCacheStub struct {
 	tokens          map[string]*service.RefreshTokenData
 	familyTokens    map[string]map[string]struct{}
 	revokedFamilies []string
+	consumeErr      error
 }
 
 func newSessionBindingRefreshCacheStub() *sessionBindingRefreshCacheStub {
@@ -164,7 +165,28 @@ func (s *sessionBindingRefreshCacheStub) DeleteRefreshToken(_ context.Context, t
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.tokens, tokenHash)
+	for _, tokenSet := range s.familyTokens {
+		delete(tokenSet, tokenHash)
+	}
 	return nil
+}
+
+func (s *sessionBindingRefreshCacheStub) ConsumeRefreshToken(_ context.Context, tokenHash string) (*service.RefreshTokenData, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.consumeErr != nil {
+		return nil, s.consumeErr
+	}
+	data, ok := s.tokens[tokenHash]
+	if !ok {
+		return nil, service.ErrRefreshTokenNotFound
+	}
+	delete(s.tokens, tokenHash)
+	for _, tokenSet := range s.familyTokens {
+		delete(tokenSet, tokenHash)
+	}
+	clone := *data
+	return &clone, nil
 }
 
 func (s *sessionBindingRefreshCacheStub) DeleteUserRefreshTokens(_ context.Context, _ int64) error {

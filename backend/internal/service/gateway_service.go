@@ -33,6 +33,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/anthropicfp"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
@@ -155,7 +156,7 @@ var (
 	modelsListCacheMissTotal  atomic.Int64
 	modelsListCacheStoreTotal atomic.Int64
 
-	// userPlatformQuotaDBIncrErrorTotal 统计 finalizePostUsageBilling 异步 goroutine
+	// userPlatformQuotaDBIncrErrorTotal 统计 finalizePostUsageBilling 内联路径
 	// 中 IncrementUsageWithReset 失败次数。Redis 已成功累加 + DB 写失败意味着
 	// Redis cache TTL 过期或被清后该笔 cost 会丢失（与实际消费偏差）。
 	// oncall 通过 GatewayUserPlatformQuotaIncrStats() 暴露给 ops 面板做阈值告警。
@@ -190,7 +191,7 @@ func GatewayModelsListCacheStats() (cacheHit, cacheMiss, store int64) {
 }
 
 // GatewayUserPlatformQuotaIncrStats 返回 (mainPathErr, legacyPathErr, sentinelSetErr)。
-// mainPathErr：finalizePostUsageBilling 异步 goroutine 写 DB 失败累计次数；
+// mainPathErr：finalizePostUsageBilling 内联写 DB 失败累计次数；
 // legacyPathErr：postUsageBilling fallback 路径写 DB 失败累计次数；
 // sentinelSetErr：DB 无行时回填 sentinel cache entry 写 Redis 失败累计次数。
 // ops 监控面板可以按"持续上升斜率"做告警阈值。
@@ -4941,7 +4942,10 @@ type cacheControlPath struct {
 }
 
 func collectCacheControlPaths(body []byte) (invalidThinking []cacheControlPath, messagePaths []string, toolPaths []string, systemPaths []string) {
-	system := gjson.GetBytes(body, "system")
+	// Borrow only during this synchronous scan. Returned paths/logs own their
+	// strings; no result may retain the request body after this function returns.
+	view := openAIWSPayloadStringView(body)
+	system := gjson.Get(view, "system")
 	if system.IsArray() {
 		sysIndex := 0
 		system.ForEach(func(_, item gjson.Result) bool {
@@ -4961,7 +4965,7 @@ func collectCacheControlPaths(body []byte) (invalidThinking []cacheControlPath, 
 		})
 	}
 
-	messages := gjson.GetBytes(body, "messages")
+	messages := gjson.Get(view, "messages")
 	if messages.IsArray() {
 		msgIndex := 0
 		messages.ForEach(func(_, msg gjson.Result) bool {
@@ -4989,7 +4993,7 @@ func collectCacheControlPaths(body []byte) (invalidThinking []cacheControlPath, 
 		})
 	}
 
-	tools := gjson.GetBytes(body, "tools")
+	tools := gjson.Get(view, "tools")
 	if tools.IsArray() {
 		toolIndex := 0
 		tools.ForEach(func(_, tool gjson.Result) bool {
@@ -5917,7 +5921,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 
 	// Commit attempt-local wire bytes only after receiving a successful upstream response.
-	parsed.Body = acceptedWireBody
+	// SyncRawBody keeps parsed.Body, bodyRef, and raw field offsets aligned without
+	// overwriting inbound scalar fields (parsed.Model, OutputEffort, Speed) or
+	// re-materializing System/Messages right before ReleaseParsedObjectGraph drops them.
+	parsed.SyncRawBody(acceptedWireBody)
 
 	// 处理正常响应
 
@@ -6424,6 +6431,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 
 	type scanEvent struct {
 		line string
@@ -6431,11 +6439,16 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 	events := make(chan scanEvent, 16)
 	done := make(chan struct{})
+	queueBudget := newSSEQueueBudget(s.cfg)
 	sendEvent := func(ev scanEvent) bool {
+		if !queueBudget.acquire(len(ev.line), done) {
+			return false
+		}
 		select {
 		case events <- ev:
 			return true
 		case <-done:
+			queueBudget.release(len(ev.line))
 			return false
 		}
 	}
@@ -6499,6 +6512,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	for {
 		select {
 		case ev, ok := <-events:
+			if ok {
+				queueBudget.release(len(ev.line))
+			}
 			if !ok {
 				if !clientDisconnected {
 					// 兜底补刷，确保最后一个未以空行结尾的事件也能及时送达客户端。
@@ -8834,6 +8850,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	}
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 
 	type scanEvent struct {
 		line string
@@ -8842,11 +8859,16 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	// 独立 goroutine 读取上游，避免读取阻塞导致超时/keepalive无法处理
 	events := make(chan scanEvent, 16)
 	done := make(chan struct{})
+	queueBudget := newSSEQueueBudget(s.cfg)
 	sendEvent := func(ev scanEvent) bool {
+		if !queueBudget.acquire(len(ev.line), done) {
+			return false
+		}
 		select {
 		case events <- ev:
 			return true
 		case <-done:
+			queueBudget.release(len(ev.line))
 			return false
 		}
 	}
@@ -9112,6 +9134,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	for {
 		select {
 		case ev, ok := <-events:
+			if ok {
+				queueBudget.release(len(ev.line))
+			}
 			if !ok {
 				// 上游完成，返回结果
 				if !sawTerminalEvent {
@@ -9182,6 +9207,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				}
 
 				outputBlocks, data, usagePatch, err := processSSEEvent(pendingEventLines)
+				clear(pendingEventLines)
 				pendingEventLines = pendingEventLines[:0]
 				if err != nil {
 					if clientDisconnected {
@@ -10118,36 +10144,44 @@ func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, de
 
 	deps.deferredService.ScheduleLastUsedUpdate(p.Account.ID)
 
-	// Platform quota 累加：仅在 standard（余额）模式生效；订阅模式豁免
-	// Redis 同步写 + DB 异步持久化:
-	//   - Redis 同步:确保下次 preflight 立即看到最新 usage,把 TOCTOU 超支窗口
-	//     限制在并发 in-flight 请求数量内（旧实现的异步入队会让超支无限累积直到 worker 处理）
-	//   - DB 异步:在独立 goroutine 中走 detached context,失败用 ALERT log 触发 oncall 对账
+	// Redis is updated before returning so subsequent preflight checks observe the
+	// charge. Without the batch flusher, persist inline with the usage task (in a
+	// worker or its synchronous overflow caller), without spawning detached work.
+	// Synchronous overflow remains backpressure, not a global DB concurrency cap.
 	if !p.IsSubscriptionBill && p.Platform != "" && p.Cost.ActualCost > 0 && p.User != nil && deps.userPlatformQuotaRepo != nil &&
 		!deps.billingCacheService.captureQuotaUsage(p.User.ID, p.Platform, p.Cost.ActualCost) {
 		if deps.billingCacheService != nil {
 			deps.billingCacheService.IncrementUserPlatformQuotaUsage(p.User.ID, p.Platform, p.Cost.ActualCost)
 		}
-		dbCtx, dbCancel := detachedBillingContext(ctx)
-		userID, platform, cost := p.User.ID, p.Platform, p.Cost.ActualCost
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					logger.LegacyPrintf("service.gateway", "ALERT: panic in user platform quota incr goroutine user=%d platform=%s: %v", userID, platform, r)
-				}
-			}()
-			defer dbCancel()
-			if err := deps.userPlatformQuotaRepo.IncrementUsageWithReset(dbCtx, userID, platform, cost, time.Now().UTC()); err != nil {
-				// 失败计数器:暴露给 GatewayUserPlatformQuotaIncrStats(),由 ops 面板做斜率告警。
-				userPlatformQuotaDBIncrErrorTotal.Add(1)
-				// ALERT 级别:DB 持久化失败意味着 Redis cache 失效后该笔 cost 永久丢失,
-				// 用户配额视图与实际消费会偏差,oncall 需要据此对账或人工补录。
-				logger.LegacyPrintf("service.gateway", "ALERT: incr user platform quota DB failed user=%d platform=%s cost=%f: %v", userID, platform, cost, err)
-			}
-		}()
+		persistPostUsagePlatformQuota(ctx, deps.userPlatformQuotaRepo, p.User.ID, p.Platform, p.Cost.ActualCost)
 	}
 
 	queueAccountQuotaNotification(p, deps.balanceNotifyService, result)
+}
+
+// A committed charge must still attempt quota persistence if the request/worker
+// context expired. Bound that independent attempt, and keep failures observable;
+// this path has no durable retry queue.
+func persistPostUsagePlatformQuota(ctx context.Context, repo UserPlatformQuotaRepository, userID int64, platform string, cost float64) {
+	base := context.Background()
+	if ctx != nil {
+		base = context.WithoutCancel(ctx)
+	}
+	dbCtx, cancel := context.WithTimeout(base, 5*time.Second)
+	defer cancel()
+	defer func() {
+		if r := recover(); r != nil {
+			userPlatformQuotaDBIncrErrorTotal.Add(1)
+			logger.LegacyPrintf("service.gateway", "ALERT: panic persisting user platform quota user=%d platform=%s: %v", userID, platform, r)
+		}
+	}()
+	if err := repo.IncrementUsageWithReset(dbCtx, userID, platform, cost, time.Now().UTC()); err != nil {
+		// 失败计数器:暴露给 GatewayUserPlatformQuotaIncrStats(),由 ops 面板做斜率告警。
+		userPlatformQuotaDBIncrErrorTotal.Add(1)
+		// ALERT 级别:DB 持久化失败意味着 Redis cache 失效后该笔 cost 永久丢失,
+		// 用户配额视图与实际消费会偏差,oncall 需要据此对账或人工补录。
+		logger.LegacyPrintf("service.gateway", "ALERT: incr user platform quota DB failed user=%d platform=%s cost=%f: %v", userID, platform, cost, err)
+	}
 }
 
 // syncBalanceCacheAfterDeduction 把本次扣费反映到余额缓存（上游 52c123e6f）。
@@ -10168,12 +10202,12 @@ func syncBalanceCacheAfterDeduction(ctx context.Context, p *postUsageBillingPara
 	deps.billingCacheService.QueueDeductBalance(p.User.ID, p.Cost.ActualCost)
 }
 
-// queueAccountQuotaNotification projects request-derived values before launching
-// the detached check. A slow settings read must not retain the billing graph.
+// queueAccountQuotaNotification projects request-derived values before submitting
+// the bounded notification check. A slow settings read must not retain the billing graph.
 func queueAccountQuotaNotification(p *postUsageBillingParams, notifier *BalanceNotifyService, result *UsageBillingApplyResult) {
 	defer recoverAccountQuotaNotification()
 	if snapshot, ok := prepareAccountQuotaNotification(p, notifier, result); ok {
-		go notifyAccountQuota(notifier, snapshot)
+		notifier.submitAccountQuotaNotification(snapshot)
 	}
 }
 
@@ -10203,14 +10237,17 @@ func prepareAccountQuotaNotification(p *postUsageBillingParams, notifier *Balanc
 	return snapshotAccountQuotaNotify(p.Account, accountCost, quotaState), true
 }
 
-func notifyAccountQuota(notifier *BalanceNotifyService, snapshot accountQuotaNotifySnapshot) {
+func notifyAccountQuota(ctx context.Context, notifier *BalanceNotifyService, snapshot accountQuotaNotifySnapshot) {
 	defer recoverAccountQuotaNotification()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	slog.Debug("notifyAccountQuota: calling quota notification check",
 		"account_id", snapshot.identity.id,
 		"account_cost", snapshot.cost,
 		"has_quota_state", !snapshot.useFresh,
 	)
-	notifier.checkAccountQuotaNotification(context.Background(), snapshot, notifier.asyncSendQuotaAlert)
+	notifier.checkAccountQuotaNotification(ctx, snapshot, notifier.quotaAlertSenderForContext(ctx))
 }
 
 func recoverAccountQuotaNotification() {
@@ -10237,8 +10274,8 @@ func detachStreamUpstreamContext(ctx context.Context, stream bool) (context.Cont
 	return detachUpstreamContext(ctx)
 }
 
-func detachUpstreamContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return detachUpstreamContextWithTimeout(ctx, detachedUpstreamMaxLifetime)
+func detachUpstreamContext(ctx context.Context, drainTimeout ...time.Duration) (context.Context, context.CancelFunc) {
+	return detachUpstreamContextWithTimeout(ctx, detachedUpstreamMaxLifetime, drainTimeout...)
 }
 
 type detachedUpstreamLifecycle struct {
@@ -10250,7 +10287,7 @@ type detachedUpstreamLifecycle struct {
 
 type detachedUpstreamLifecycleKey struct{}
 
-func detachUpstreamContextWithTimeout(ctx context.Context, maxLifetime time.Duration) (context.Context, context.CancelFunc) {
+func detachUpstreamContextWithTimeout(ctx context.Context, maxLifetime time.Duration, drainTimeout ...time.Duration) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -10258,7 +10295,7 @@ func detachUpstreamContextWithTimeout(ctx context.Context, maxLifetime time.Dura
 		maxLifetime = detachedUpstreamMaxLifetime
 	}
 
-	detachedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), maxLifetime)
+	detachedCtx, cancel := context.WithTimeout(pkghttputil.DetachUpstreamContext(ctx, drainTimeout...), maxLifetime)
 	lifecycle := &detachedUpstreamLifecycle{cancel: cancel}
 	if ctx.Err() != nil {
 		// Before output, a canceled parent (including a request timeout or a

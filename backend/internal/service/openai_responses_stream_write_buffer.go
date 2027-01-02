@@ -69,6 +69,19 @@ func (b *responsesStreamWriteBuffer) Reset() {
 	}
 }
 
+func (b *responsesStreamWriteBuffer) Truncate(n int) {
+	if n <= 0 {
+		b.Reset()
+		return
+	}
+	if n < b.buf.Len() {
+		b.buf.Truncate(n)
+	}
+	if b.buf.Len() <= b.limit {
+		b.err = nil
+	}
+}
+
 func (b *responsesStreamWriteBuffer) Flush() error {
 	if b.err != nil {
 		return b.err

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
@@ -101,6 +102,12 @@ func TestGrokVoiceRequestBodyReadFailures(t *testing.T) {
 			{
 				name:       "disconnect_econnreset",
 				body:       io.MultiReader(strings.NewReader(audioSecretMarker), iotest.ErrReader(syscall.ECONNRESET)),
+				wantStatus: 499,
+				wantText:   "Request body upload was interrupted before completion",
+			},
+			{
+				name:       "disconnect_net_err_closed",
+				body:       io.MultiReader(strings.NewReader(audioSecretMarker), iotest.ErrReader(net.ErrClosed)),
 				wantStatus: 499,
 				wantText:   "Request body upload was interrupted before completion",
 			},
@@ -513,4 +520,105 @@ func TestGrokVoiceRequestBodyRealIdleTimeout(t *testing.T) {
 			upstream.mu.Unlock()
 		})
 	})
+}
+
+func TestGrokVoiceBodyReadUnifiedClassificationAndTimeoutConfig(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("net_err_closed_matches_shared_classifier_status_and_log", func(t *testing.T) {
+		core, logs := observer.New(zap.WarnLevel)
+		cfg := &config.Config{RunMode: config.RunModeSimple}
+		billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+		t.Cleanup(billing.Stop)
+		h := &OpenAIGatewayHandler{
+			gatewayService:      &service.OpenAIGatewayService{},
+			billingCacheService: billing,
+			apiKeyService:       &service.APIKeyService{},
+			concurrencyHelper:   &ConcurrencyHelper{concurrencyService: service.NewConcurrencyService(nil)},
+			cfg:                 cfg,
+		}
+		router := gin.New()
+		router.Use(func(c *gin.Context) {
+			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+				Group: &service.Group{Platform: service.PlatformGrok},
+				User:  &service.User{ID: 1},
+			})
+			c.Next()
+		})
+		router.POST("/v1/tts", func(c *gin.Context) { h.GrokVoice(c, "tts") })
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/tts", iotest.ErrReader(net.ErrClosed)).
+			WithContext(logger.IntoContext(context.Background(), zap.New(core)))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, statusClientClosedRequest, rec.Code)
+		entries := logs.All()
+		require.Len(t, entries, 1)
+		fields := entries[0].ContextMap()
+		require.Equal(t, pkghttputil.RequestBodyReadErrorClientDisconnect, fields["error_kind"])
+		require.EqualValues(t, statusClientClosedRequest, fields["status"])
+	})
+
+	t.Run("effective_timeout_follows_gateway_config_and_skips_when_server_wrapped", func(t *testing.T) {
+		hDisabled := &OpenAIGatewayHandler{cfg: &config.Config{Gateway: config.GatewayConfig{RequestBodyReadTimeoutSeconds: 0}}}
+		cDisabled, _ := gin.CreateTestContext(httptest.NewRecorder())
+		cDisabled.Request = httptest.NewRequest(http.MethodPost, "/v1/tts", strings.NewReader("{}"))
+		require.Equal(t, time.Duration(0), hDisabled.effectiveGrokVoiceBodyReadIdleTimeout(cDisabled), "0 must disable timeout without falling back to 30s")
+
+		hConfigured := &OpenAIGatewayHandler{cfg: &config.Config{Gateway: config.GatewayConfig{RequestBodyReadTimeoutSeconds: 120}}}
+		cUnwrapped, _ := gin.CreateTestContext(httptest.NewRecorder())
+		cUnwrapped.Request = httptest.NewRequest(http.MethodPost, "/v1/tts", strings.NewReader("{}"))
+		require.Equal(t, 120*time.Second, hConfigured.effectiveGrokVoiceBodyReadIdleTimeout(cUnwrapped))
+
+		var wrappedTimeout time.Duration = -1
+		pkghttputil.WithBodyReadTimeout(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cWrapped, _ := gin.CreateTestContext(httptest.NewRecorder())
+			cWrapped.Request = r
+			wrappedTimeout = hConfigured.effectiveGrokVoiceBodyReadIdleTimeout(cWrapped)
+			w.WriteHeader(http.StatusOK)
+		}), 120*time.Second).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/tts", strings.NewReader("{}")))
+		require.Equal(t, time.Duration(0), wrappedTimeout, "server-wrapped request must not apply a competing inner deadline")
+	})
+}
+
+func TestGrokVoiceRequestBodyMemoryOverload(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, readTimeoutSec := range []int{0, 120} {
+		cfg := &config.Config{
+			RunMode: config.RunModeSimple,
+			Gateway: config.GatewayConfig{RequestBodyReadTimeoutSeconds: readTimeoutSec},
+		}
+		billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+		t.Cleanup(billing.Stop)
+		h := &OpenAIGatewayHandler{
+			gatewayService:      &service.OpenAIGatewayService{},
+			billingCacheService: billing,
+			apiKeyService:       &service.APIKeyService{},
+			concurrencyHelper:   &ConcurrencyHelper{concurrencyService: service.NewConcurrencyService(nil)},
+			cfg:                 cfg,
+		}
+		for _, endpoint := range []string{"tts", "stt", "custom-voices"} {
+			t.Run(fmt.Sprintf("timeout=%d/%s", readTimeoutSec, endpoint), func(t *testing.T) {
+				router := gin.New()
+				router.Use(middleware.RequestBodyLimit(1024, pkghttputil.NewBodyMemoryBudget(1)))
+				router.Use(func(c *gin.Context) {
+					c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+						Group: &service.Group{Platform: service.PlatformGrok},
+						User:  &service.User{ID: 1},
+					})
+					c.Next()
+				})
+				router.POST("/v1/"+endpoint, func(c *gin.Context) { h.GrokVoice(c, endpoint) })
+				req := httptest.NewRequest(http.MethodPost, "/v1/"+endpoint, strings.NewReader(`{"input":"hello"}`))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+
+				require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+				require.Equal(t, "1", rec.Header().Get("Retry-After"))
+				require.Contains(t, rec.Body.String(), "Request body buffering capacity is exhausted")
+			})
+		}
+	}
 }

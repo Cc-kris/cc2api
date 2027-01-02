@@ -1,20 +1,16 @@
 package service
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/config"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/gin-gonic/gin"
 )
 
@@ -134,12 +130,7 @@ func openAIImagesDetachUpstreamContext(ctx context.Context, timeout time.Duratio
 	if timeout <= 0 {
 		timeout = 900 * time.Second
 	}
-	detachedCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	// The timer owns the hard lifetime. The returned release only stops the timer;
-	// it must not cancel detachedCtx, because ForwardImages' defer runs while the
-	// upstream transport (and tests) still observe that request context.
-	timer := time.AfterFunc(timeout, cancel)
-	return detachedCtx, func() { timer.Stop() }
+	return pkghttputil.DetachUpstreamContext(ctx, timeout), func() {}
 }
 
 // 8. opsUpstreamProxyID / opsUpstreamProxyName 的真实实现在 ops_upstream_context.go（V08-T39）。
@@ -161,129 +152,6 @@ func observedUpstreamResponseModel(c *gin.Context) string {
 // 本地 V03-R11 观测器只记录模型，不跟踪冲突标记；Images 路径当前也不消费该标记。
 func observedUpstreamResponseModelConflict(c *gin.Context) bool {
 	return false
-}
-
-// 14. 上游 SSE 流处理所需的有界行读取与队列预算（本地缺失）。
-const (
-	defaultSSEQueueMaxBytes = 8 << 20
-	defaultSSEEventMaxLines = 4096
-)
-
-var errSSETransportLimit = errors.New("upstream SSE transport limit exceeded")
-
-// sseQueueBudget bounds queued payload bytes in addition to the queue's event
-// count. One producer and one consumer; release on dequeue so cancellation
-// never depends on draining an abandoned queue.
-type sseQueueBudget struct {
-	limit     int64
-	used      atomic.Int64
-	available chan struct{}
-}
-
-func newSSEQueueBudget(_ *config.Config) *sseQueueBudget {
-	return &sseQueueBudget{limit: defaultSSEQueueMaxBytes, available: make(chan struct{}, 1)}
-}
-
-func (b *sseQueueBudget) weight(size int) int64 {
-	return min(int64(size), b.limit)
-}
-
-func (b *sseQueueBudget) acquire(size int, done <-chan struct{}) bool {
-	weight := b.weight(size)
-	for {
-		select {
-		case <-done:
-			return false
-		default:
-		}
-		used := b.used.Load()
-		if weight <= b.limit-used && b.used.CompareAndSwap(used, used+weight) {
-			return true
-		}
-		select {
-		case <-done:
-			return false
-		case <-b.available:
-		}
-	}
-}
-
-func (b *sseQueueBudget) release(size int) {
-	if size == 0 {
-		return
-	}
-	b.used.Add(-b.weight(size))
-	select {
-	case b.available <- struct{}{}:
-	default:
-	}
-}
-
-type sseEventLimits struct {
-	maxBytes int64
-	maxLines int
-	bytes    int64
-	lines    int
-}
-
-func newSSEEventLimits(cfg *config.Config, maxLineSize int) *sseEventLimits {
-	if maxLineSize <= 0 {
-		maxLineSize = defaultMaxLineSize
-	}
-	return &sseEventLimits{maxBytes: int64(maxLineSize), maxLines: defaultSSEEventMaxLines}
-}
-
-func (l *sseEventLimits) observe(line []byte, wireBytes int) error {
-	if len(bytes.TrimRight(line, "\r\n")) == 0 {
-		l.bytes, l.lines = 0, 0
-		return nil
-	}
-	if int64(wireBytes) > l.maxBytes-l.bytes || l.lines >= l.maxLines {
-		return l.exceeded()
-	}
-	l.bytes += int64(wireBytes)
-	l.lines++
-	return nil
-}
-
-func (l *sseEventLimits) exceeded() error {
-	return fmt.Errorf("%w: %w: SSE event exceeds %d bytes or %d lines", errSSETransportLimit, bufio.ErrTooLong, l.maxBytes, l.maxLines)
-}
-
-// boundedSSELineReader preserves original bytes (including CRLF and the final
-// unterminated line) used by image passthrough, while bounding allocations.
-type boundedSSELineReader struct {
-	reader      *bufio.Reader
-	maxLineSize int
-	limits      *sseEventLimits
-}
-
-func newBoundedSSELineReader(reader io.Reader, cfg *config.Config) *boundedSSELineReader {
-	maxLineSize := defaultMaxLineSize
-	if cfg != nil && cfg.Gateway.MaxLineSize > 0 {
-		maxLineSize = cfg.Gateway.MaxLineSize
-	}
-	return &boundedSSELineReader{reader: bufio.NewReader(reader), maxLineSize: maxLineSize, limits: newSSEEventLimits(cfg, maxLineSize)}
-}
-
-func (r *boundedSSELineReader) ReadLine() ([]byte, error) {
-	var line []byte
-	for {
-		part, err := r.reader.ReadSlice('\n')
-		if len(part) > r.maxLineSize-len(line) || (len(bytes.TrimRight(part, "\r\n")) != 0 || len(line) != 0) && int64(len(line)+len(part)) > r.limits.maxBytes-r.limits.bytes {
-			return nil, r.limits.exceeded()
-		}
-		line = append(line, part...)
-		if err == bufio.ErrBufferFull {
-			continue
-		}
-		if len(line) > 0 {
-			if limitErr := r.limits.observe(line, len(line)); limitErr != nil {
-				return nil, limitErr
-			}
-		}
-		return line, err
-	}
 }
 
 // 17. normalizeCodexImagesResponse 保留本地 Codex 图片响应规范化：

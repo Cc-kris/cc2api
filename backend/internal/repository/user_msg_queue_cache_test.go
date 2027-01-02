@@ -214,3 +214,69 @@ func TestUserMsgQueueCache_ReconcileRespectsMaxCount(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 3, remaining)
 }
+
+func TestUserMsgQueueCache_ReconcileExpiredLockCandidates_UsesZRangeArgsAndSkipsFutureMembers(t *testing.T) {
+	ctx := context.Background()
+	cache, _, rdb := newUMQUnitTestCache(t)
+
+	hook := &recordRedisZRangeHook{}
+	rdb.AddHook(hook)
+
+	nowMs, err := cache.GetCurrentTimeMs(ctx)
+	require.NoError(t, err)
+
+	futureScore := float64(nowMs + 60_000)
+	require.NoError(t, rdb.ZAdd(ctx, umqLockIndexKey,
+		redis.Z{Score: float64(nowMs - 30), Member: "901"},
+		redis.Z{Score: float64(nowMs - 20), Member: "902"},
+		redis.Z{Score: float64(nowMs - 10), Member: "903"},
+		redis.Z{Score: futureScore, Member: "999"},
+	).Err())
+
+	beforePass1Ms, err := cache.GetCurrentTimeMs(ctx)
+	require.NoError(t, err)
+	hook.reset()
+	cleaned, err := cache.ReconcileExpiredLockCandidates(ctx, 2)
+	require.NoError(t, err)
+	require.Equal(t, 0, cleaned)
+	pass1Cmds := hook.snapshot()
+	afterPass1Ms, err := cache.GetCurrentTimeMs(ctx)
+	require.NoError(t, err)
+
+	requireZRangeArgsScoreCmd(t, pass1Cmds, umqLockIndexKey, beforePass1Ms, afterPass1Ms, 2)
+	requireRedisCmdArg(t, pass1Cmds, umqLockKey(901))
+	requireNoRedisCmdArg(t, pass1Cmds, umqLockKey(999))
+	requireNoRedisCmdArg(t, pass1Cmds, "999")
+
+	remaining, err := rdb.ZCard(ctx, umqLockIndexKey).Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 2, remaining)
+
+	gotFutureScore, err := rdb.ZScore(ctx, umqLockIndexKey, "999").Result()
+	require.NoError(t, err)
+	require.Equal(t, futureScore, gotFutureScore, "future-score lock member must remain untouched")
+
+	// Second pass clears the last expired candidate and keeps only the future member
+	// without issuing any reconcile command for the future-score lock.
+	beforePass2Ms, err := cache.GetCurrentTimeMs(ctx)
+	require.NoError(t, err)
+	hook.reset()
+	cleaned, err = cache.ReconcileExpiredLockCandidates(ctx, 2)
+	require.NoError(t, err)
+	require.Equal(t, 0, cleaned)
+	pass2Cmds := hook.snapshot()
+	afterPass2Ms, err := cache.GetCurrentTimeMs(ctx)
+	require.NoError(t, err)
+
+	requireZRangeArgsScoreCmd(t, pass2Cmds, umqLockIndexKey, beforePass2Ms, afterPass2Ms, 2)
+	requireRedisCmdArg(t, pass2Cmds, umqLockKey(903))
+	requireNoRedisCmdArg(t, pass2Cmds, umqLockKey(999))
+	requireNoRedisCmdArg(t, pass2Cmds, "999")
+
+	remaining, err = rdb.ZCard(ctx, umqLockIndexKey).Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, remaining)
+	gotFutureScore, err = rdb.ZScore(ctx, umqLockIndexKey, "999").Result()
+	require.NoError(t, err)
+	require.Equal(t, futureScore, gotFutureScore)
+}

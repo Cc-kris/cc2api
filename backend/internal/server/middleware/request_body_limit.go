@@ -15,8 +15,8 @@ func GatewayRequestBodyLimit(c *gin.Context) int64 {
 	return c.GetInt64(requestBodyLimitKey)
 }
 
-// RequestBodyLimit 使用 MaxBytesReader 限制请求体大小。
-func RequestBodyLimit(maxBytes int64) gin.HandlerFunc {
+// RequestBodyLimit 使用 MaxBytesReader 限制请求体大小，并按需挂载实例级请求体内存预算。
+func RequestBodyLimit(maxBytes int64, budgets ...*pkghttputil.BodyMemoryBudget) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request != nil && maxBytes > 0 && c.Request.ContentLength > maxBytes {
 			c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{
@@ -26,6 +26,11 @@ func RequestBodyLimit(maxBytes int64) gin.HandlerFunc {
 				},
 			})
 			return
+		}
+		if len(budgets) > 0 && budgets[0] != nil && c.Request != nil {
+			ctx, release := pkghttputil.WithRequestBodyMemoryBudget(c.Request.Context(), budgets[0])
+			defer release()
+			c.Request = c.Request.WithContext(ctx)
 		}
 		if limit := GatewayRequestBodyLimit(c); limit == 0 || maxBytes < limit {
 			c.Set(requestBodyLimitKey, maxBytes)

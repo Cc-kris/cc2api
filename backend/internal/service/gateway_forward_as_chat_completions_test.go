@@ -76,7 +76,7 @@ func TestHandleCCBufferedFromAnthropic_PreservesMessageStartCacheUsageAndReasoni
 			`event: message_delta`,
 			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}`,
 			``,
-		}, "\n"))),
+		}, "\n") + "\n")),
 	}
 
 	svc := &GatewayService{}
@@ -113,7 +113,7 @@ func TestHandleCCStreamingFromAnthropic_PreservesMessageStartCacheUsageAndReason
 			`event: message_stop`,
 			`data: {"type":"message_stop"}`,
 			``,
-		}, "\n"))),
+		}, "\n") + "\n")),
 	}
 
 	svc := &GatewayService{}
@@ -151,7 +151,7 @@ func TestHandleCCStreamingFromAnthropic_LateCacheBucketDoesNotReduceInput(t *tes
 			`event: message_stop`,
 			`data: {"type":"message_stop"}`,
 			``,
-		}, "\n"))),
+		}, "\n") + "\n")),
 	}
 
 	svc := &GatewayService{}
@@ -191,7 +191,7 @@ func TestHandleCCStreamingFromAnthropic_ToolArgumentDeltaOmitsEmptyName(t *testi
 			`event: message_stop`,
 			`data: {"type":"message_stop"}`,
 			``,
-		}, "\n"))),
+		}, "\n") + "\n")),
 	}
 
 	svc := &GatewayService{}

@@ -783,7 +783,12 @@ func (s *OpenAIGatewayService) forwardNativeAnthropicStream(resp *http.Response,
 	// Native Messages events are already the client contract; keep their wire
 	// form while capturing terminal usage for billing.
 	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), defaultMaxLineSize)
+	maxLineSize := defaultMaxLineSize
+	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
+		maxLineSize = s.cfg.Gateway.MaxLineSize
+	}
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 	var rawUsage apicompat.AnthropicUsage
 	var responseID string
 	var firstTokenMs *int
@@ -1071,6 +1076,9 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 	var firstTokenMs *int
 	finishReason := ""
 	sawInvalidOrError := false
+	sawClosedUsage := false
+	pendingUsageInEvent := false
+	unclosedEvent := false
 	startSize := c.Writer.Size()
 	resultWithUsage := func() *OpenAIForwardResult {
 		terminalEvent := ""
@@ -1163,6 +1171,15 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 		if !ok {
 			break
 		}
+		if strings.TrimRight(line, "\r\n") == "" {
+			if pendingUsageInEvent && !sawInvalidOrError {
+				sawClosedUsage = true
+			}
+			pendingUsageInEvent = false
+			unclosedEvent = false
+			continue
+		}
+		unclosedEvent = true
 		trimmedLine := strings.TrimSpace(line)
 		payload, ok := extractOpenAISSEDataLine(trimmedLine)
 		if !ok {
@@ -1176,6 +1193,7 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 		}
 		if payload == "[DONE]" {
 			stream.sawTerminal = true
+			unclosedEvent = false
 			break
 		}
 		if isOpenAIChatSSEErrorPayload(payload) {
@@ -1189,8 +1207,10 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 			value := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &value
 		}
+		chunkHasFinishReason := false
 		for _, choice := range chunk.Choices {
 			if choice.FinishReason != nil && strings.TrimSpace(*choice.FinishReason) != "" {
+				chunkHasFinishReason = true
 				if valid, ok := isValidOpenAIChatCompletionFinishReason(*choice.FinishReason); ok {
 					finishReason = valid
 				} else {
@@ -1207,6 +1227,17 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 				usage = next
 			}
 		}
+		if len(chunk.Choices) > 0 {
+			if !chunkHasFinishReason {
+				// Any in-progress generation delta invalidates earlier usage-only
+				// snapshots as a clean-EOF terminal marker, even when the delta
+				// itself carries an empty or cumulative running usage object.
+				sawClosedUsage = false
+				pendingUsageInEvent = false
+			}
+		} else if chunk.Usage != nil && usage.hasObservedTokens() {
+			pendingUsageInEvent = true
+		}
 		if stream.clientDisconnected {
 			// Keep billing metadata, but do not accumulate text or tool arguments
 			// during a drain when they can no longer be delivered.
@@ -1221,6 +1252,10 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 	}
 	if err := stream.readErr; err != nil && !errors.Is(err, io.EOF) {
 		return incomplete(fmt.Errorf("read chat completions stream: %w", err))
+	}
+	hasClosedUsageTerminal := sawClosedUsage && !unclosedEvent && !sawInvalidOrError
+	if !stream.clientDisconnected && !stream.sawTerminal && finishReason == "" && !hasClosedUsageTerminal {
+		return incomplete(errors.New("missing terminal event"))
 	}
 	if !stream.sawTerminal {
 		logger.L().Debug("openai messages chat fallback: upstream stream ended without done sentinel", zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)))
@@ -1408,6 +1443,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 
 	streamInterval := s.openAICompatStreamIdleTimeout(account)
 	var timeoutCh <-chan time.Time
@@ -1449,12 +1485,17 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	}
 	events := make(chan scanEvent, 16)
 	done := make(chan struct{})
+	queueBudget := newSSEQueueBudget(s.cfg)
 	go func() {
 		defer close(events)
 		for scanner.Scan() {
+			if !queueBudget.acquire(len(scanner.Bytes()), done) {
+				return
+			}
 			select {
 			case events <- scanEvent{line: scanner.Text()}:
 			case <-done:
+				queueBudget.release(len(scanner.Bytes()))
 				return
 			}
 		}
@@ -1472,6 +1513,9 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	for {
 		select {
 		case ev, ok := <-events:
+			if ok {
+				queueBudget.release(len(ev.line))
+			}
 			if !ok {
 				if frame, ok := parser.Finish(); ok {
 					payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
@@ -1615,6 +1659,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 
 	streamInterval := s.openAICompatStreamIdleTimeout(account)
 	var intervalTicker *time.Ticker
@@ -1715,48 +1760,49 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			return true
 		}
 
+		if clientDisconnected {
+			return isTerminalEvent
+		}
 		// Convert to Anthropic events
 		events := apicompat.ResponsesEventToAnthropicEvents(&event, state)
-		if !clientDisconnected {
-			for _, evt := range events {
-				sse, err := apicompat.ResponsesAnthropicEventToSSE(evt)
-				if err != nil {
-					logger.L().Warn("openai messages stream: failed to marshal event",
-						zap.Error(err),
-						zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
-					)
-					continue
-				}
-				// Hold the initial message_start prelude until actual content or a
-				// normal terminal arrives so pre-output response.failed can fail over.
-				if !clientOutputStarted && evt.Type == "message_start" {
-					pendingSSE = append(pendingSSE, sse)
-					continue
-				}
-				if !clientOutputStarted {
-					writeStreamHeaders()
-					for _, pending := range pendingSSE {
-						if _, err := fmt.Fprint(c.Writer, pending); err != nil {
-							clientDisconnected = true
-							logger.L().Info("openai messages stream: client disconnected while flushing pending events",
-								zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
-							)
-							break
-						}
-					}
-					pendingSSE = pendingSSE[:0]
-					clientOutputStarted = !clientDisconnected
-					if clientDisconnected {
+		for _, evt := range events {
+			sse, err := apicompat.ResponsesAnthropicEventToSSE(evt)
+			if err != nil {
+				logger.L().Warn("openai messages stream: failed to marshal event",
+					zap.Error(err),
+					zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
+				)
+				continue
+			}
+			// Hold the initial message_start prelude until actual content or a
+			// normal terminal arrives so pre-output response.failed can fail over.
+			if !clientOutputStarted && evt.Type == "message_start" {
+				pendingSSE = append(pendingSSE, sse)
+				continue
+			}
+			if !clientOutputStarted {
+				writeStreamHeaders()
+				for _, pending := range pendingSSE {
+					if _, err := fmt.Fprint(c.Writer, pending); err != nil {
+						clientDisconnected = true
+						logger.L().Info("openai messages stream: client disconnected while flushing pending events",
+							zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
+						)
 						break
 					}
 				}
-				if _, err := fmt.Fprint(c.Writer, sse); err != nil {
-					clientDisconnected = true
-					logger.L().Info("openai messages stream: client disconnected, continuing to drain upstream for billing",
-						zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
-					)
+				pendingSSE = pendingSSE[:0]
+				clientOutputStarted = !clientDisconnected
+				if clientDisconnected {
 					break
 				}
+			}
+			if _, err := fmt.Fprint(c.Writer, sse); err != nil {
+				clientDisconnected = true
+				logger.L().Info("openai messages stream: client disconnected, continuing to drain upstream for billing",
+					zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
+				)
+				break
 			}
 		}
 		if len(events) > 0 && !clientDisconnected && clientOutputStarted {
@@ -1888,11 +1934,16 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	done := make(chan struct{})
 	var lastReadAt int64
 	atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
+	queueBudget := newSSEQueueBudget(s.cfg)
 	sendEvent := func(ev scanEvent) bool {
+		if !queueBudget.acquire(len(ev.line), done) {
+			return false
+		}
 		select {
 		case events <- ev:
 			return true
 		case <-done:
+			queueBudget.release(len(ev.line))
 			return false
 		}
 	}
@@ -1925,6 +1976,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	for {
 		select {
 		case ev, ok := <-events:
+			if ok {
+				queueBudget.release(len(ev.line))
+			}
 			if !ok {
 				// Upstream closed
 				if frame, ok := parser.Finish(); ok {

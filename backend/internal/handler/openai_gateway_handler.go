@@ -20,6 +20,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -254,12 +255,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// Read request body
 	body, err := readRequestBodyWithDiagnostics(c)
 	if err != nil {
-		writeRequestBodyReadError(c, http.StatusBadRequest, "invalid_request_error", err, func(status int, errType string, message string) {
-			if h.writeBodyTooLargePassthrough(c, status, message) {
-				return
-			}
-			h.errorResponse(c, status, errType, message)
-		})
+		if handleRequestBodyReadError(c, reqLog, err) {
+			return
+		}
+		status, message := requestBodyReadFailure(reqLog, c.Request, err)
+		if h.writeBodyTooLargePassthrough(c, status, message) {
+			return
+		}
+		h.errorResponse(c, status, "invalid_request_error", message)
 		return
 	}
 
@@ -637,13 +640,18 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		usageSessionID := service.ExtractClientSessionID(c)
 		cyberBlocked := service.GetOpsCyberPolicy(c) != nil
 		nativeCompactionV2 := service.IsOpenAINativeCompactionV2(c)
-		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(ctx context.Context) {
+		usageResult := result.CloneForUsageRecord(account)
+		upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+		channelUsageFields := usageChannelMapping.ToUsageFields(reqModel, usageResult.UpstreamModel)
+		requestedPublicModel := compositeRequestedPublicModel(apiKey, reqModel)
+		clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
+		h.submitOpenAIUsageRecordTask(c.Request.Context(), usageResult, func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-				Result:                 result,
+				Result:                 usageResult,
 				APIKey:                 apiKey,
 				User:                   apiKey.User,
 				Account:                account,
-				UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
+				UpstreamCostMultiplier: upstreamCostMultiplier,
 				Subscription:           subscription,
 				InboundEndpoint:        inboundEndpoint,
 				UpstreamEndpoint:       upstreamEndpoint,
@@ -652,9 +660,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				SessionID:              usageSessionID,
 				RequestPayloadHash:     requestPayloadHash,
 				APIKeyService:          h.apiKeyService,
-				ChannelUsageFields:     usageChannelMapping.ToUsageFields(reqModel, result.UpstreamModel),
-				RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
-				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+				ChannelUsageFields:     channelUsageFields,
+				RequestedPublicModel:   requestedPublicModel,
+				UpstreamAttempts:       clonedAttempts,
 				StandaloneSearchQuote:  standaloneSearchQuote,
 				CyberBlocked:           cyberBlocked,
 				NativeCompactionV2:     nativeCompactionV2,
@@ -844,20 +852,21 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}()
 			return h.gatewayService.Forward(c.Request.Context(), c, account, attemptBody)
 		}()
-		var cyberBlockBodyHTTP []byte
-		if service.GetOpsCyberPolicy(c) != nil {
-			cyberBlockBodyHTTP = sessionHashBody
-		}
-		h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, cyberBlockBodyHTTP, channelMapping.ToUsageFields(reqModel, ""), service.HashUsageRequestPayload(body))
-		forwardDurationMs := time.Since(forwardStart).Milliseconds()
-		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
-		responseLatencyMs := forwardDurationMs
-		if upstreamLatencyMs > 0 && forwardDurationMs > upstreamLatencyMs {
-			responseLatencyMs = forwardDurationMs - upstreamLatencyMs
-		}
-		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, responseLatencyMs)
-		if err == nil && result != nil && result.FirstTokenMs != nil {
-			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
+		if h.finalizeResponsesForwardAttempt(
+			c,
+			apiKey,
+			account,
+			subscription,
+			reqModel,
+			sessionHashBody,
+			body,
+			channelMapping.ToUsageFields(reqModel, ""),
+			forwardStart,
+			result,
+			err,
+			streamStarted,
+		) {
+			return
 		}
 		if err != nil {
 			if account.IsGrokOAuth() && c.Request.Context().Err() != nil {
@@ -1174,12 +1183,14 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 
 	body, err := readRequestBodyWithDiagnostics(c)
 	if err != nil {
-		writeRequestBodyReadError(c, http.StatusBadRequest, "invalid_request_error", err, func(status int, errType string, message string) {
-			if h.writeBodyTooLargePassthrough(c, status, message) {
-				return
-			}
-			h.anthropicErrorResponse(c, status, errType, message)
-		})
+		if handleRequestBodyReadError(c, reqLog, err) {
+			return
+		}
+		status, message := requestBodyReadFailure(reqLog, c.Request, err)
+		if h.writeBodyTooLargePassthrough(c, status, message) {
+			return
+		}
+		h.anthropicErrorResponse(c, status, "invalid_request_error", message)
 		return
 	}
 	if len(body) == 0 {
@@ -1387,6 +1398,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		if err == nil && result != nil && result.FirstTokenMs != nil {
 			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
 		}
+		if h.handleForwardRequestBodyMemoryOverload(c, err, streamStarted) {
+			return
+		}
 		var chatStreamFailure *service.MessagesChatStreamIncompleteError
 		if err != nil {
 			if account.IsGrokOAuth() && c.Request.Context().Err() != nil {
@@ -1526,13 +1540,18 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		stampOpenAIUsageAudit(c, result)
 		usageSessionID := service.ExtractClientSessionID(c)
 		cyberBlocked := service.GetOpsCyberPolicy(c) != nil
+		usageResult := result.CloneForUsageRecord(account)
+		upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+		channelUsageFields := channelMappingMsg.ToUsageFields(reqModel, usageResult.UpstreamModel)
+		requestedPublicModel := compositeRequestedPublicModel(apiKey, reqModel)
+		clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
 		recordUsage := func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-				Result:                 result,
+				Result:                 usageResult,
 				APIKey:                 apiKey,
 				User:                   apiKey.User,
 				Account:                account,
-				UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
+				UpstreamCostMultiplier: upstreamCostMultiplier,
 				Subscription:           subscription,
 				InboundEndpoint:        inboundEndpoint,
 				UpstreamEndpoint:       upstreamEndpoint,
@@ -1541,9 +1560,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				SessionID:              usageSessionID,
 				RequestPayloadHash:     requestPayloadHash,
 				APIKeyService:          h.apiKeyService,
-				ChannelUsageFields:     channelMappingMsg.ToUsageFields(reqModel, result.UpstreamModel),
-				RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
-				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+				ChannelUsageFields:     channelUsageFields,
+				RequestedPublicModel:   requestedPublicModel,
+				UpstreamAttempts:       clonedAttempts,
 				CyberBlocked:           cyberBlocked,
 			}); err != nil {
 				logger.L().With(
@@ -1560,7 +1579,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			h.submitMandatoryUsageRecordTask(c.Request.Context(), recordUsage)
 			return
 		}
-		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, recordUsage)
+		h.submitOpenAIUsageRecordTask(c.Request.Context(), usageResult, recordUsage)
 		reqLog.Debug("openai_messages.request_completed",
 			zap.Int64("account_id", account.ID),
 			zap.Int("switch_count", switchCount),
@@ -3465,13 +3484,17 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 					turnPayloadHashSource = cyberBlockBody
 				}
 				turnPayloadHash := service.HashUsageRequestPayload(turnPayloadHashSource)
-				h.submitOpenAIUsageRecordTask(ctx, result, func(taskCtx context.Context) {
+				usageResult := result.CloneForUsageRecord(usageAccount)
+				clonedCostMultiplier := service.CloneDecimalSnapshot(usageCostMultiplier)
+				requestedPublicModel := compositeRequestedPublicModel(apiKey, turnRequestedModel)
+				clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
+				h.submitOpenAIUsageRecordTask(ctx, usageResult, func(taskCtx context.Context) {
 					if err := h.gatewayService.RecordUsage(taskCtx, &service.OpenAIRecordUsageInput{
-						Result:                 result,
+						Result:                 usageResult,
 						APIKey:                 apiKey,
 						User:                   apiKey.User,
 						Account:                usageAccount,
-						UpstreamCostMultiplier: service.CloneDecimalSnapshot(usageCostMultiplier),
+						UpstreamCostMultiplier: clonedCostMultiplier,
 						Subscription:           subscription,
 						InboundEndpoint:        inboundEndpoint,
 						UpstreamEndpoint:       upstreamEndpoint,
@@ -3481,13 +3504,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 						RequestPayloadHash:     turnPayloadHash,
 						APIKeyService:          h.apiKeyService,
 						ChannelUsageFields:     turnUsageFields,
-						RequestedPublicModel:   compositeRequestedPublicModel(apiKey, turnRequestedModel),
-						UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+						RequestedPublicModel:   requestedPublicModel,
+						UpstreamAttempts:       clonedAttempts,
 						CyberBlocked:           cyberBlocked,
 					}); err != nil {
 						reqLog.Error("openai.websocket_record_usage_failed",
 							zap.Int64("account_id", usageAccount.ID),
-							zap.String("request_id", result.RequestID),
+							zap.String("request_id", usageResult.RequestID),
 							zap.Error(err),
 						)
 					}
@@ -3744,6 +3767,9 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 		bridgeCyberBlockBody = body
 	}
 	h.recordCyberPolicyIfMarked(c, apiKey, account, bridgeSubscription, requestedModel, err != nil, bridgeCyberBlockBody, channelMappingWS.ToUsageFields(requestedModel, ""), service.HashUsageRequestPayload(body))
+	if errors.Is(err, pkghttputil.ErrRequestBodyMemoryBudget) {
+		h.handleForwardRequestBodyMemoryOverload(fallbackCtx, err, false)
+	}
 	if err != nil {
 		// Check BOTH original err AND context.Cause(ctx) BEFORE relaying any
 		// error body or mutating failover state so the handler remains the
@@ -3853,13 +3879,18 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 		usageClientIP := middleware2.SecurityClientIP(c)
 		usageRequestPayloadHash := service.HashUsageRequestPayload(body)
 		cyberBlocked := service.GetOpsCyberPolicy(c) != nil
-		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(taskCtx context.Context) {
+		usageResult := result.CloneForUsageRecord(account)
+		upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+		channelUsageFields := usageChannelMapping.ToUsageFields(requestedModel, usageResult.UpstreamModel)
+		requestedPublicModel := compositeRequestedPublicModel(apiKey, requestedModel)
+		clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
+		h.submitOpenAIUsageRecordTask(c.Request.Context(), usageResult, func(taskCtx context.Context) {
 			if err := h.gatewayService.RecordUsage(taskCtx, &service.OpenAIRecordUsageInput{
-				Result:                 result,
+				Result:                 usageResult,
 				APIKey:                 apiKey,
 				User:                   apiKey.User,
 				Account:                account,
-				UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
+				UpstreamCostMultiplier: upstreamCostMultiplier,
 				InboundEndpoint:        inboundEndpoint,
 				UpstreamEndpoint:       upstreamEndpoint,
 				UserAgent:              usageUserAgent,
@@ -3867,9 +3898,9 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 				SessionID:              usageSessionID,
 				RequestPayloadHash:     usageRequestPayloadHash,
 				APIKeyService:          h.apiKeyService,
-				ChannelUsageFields:     usageChannelMapping.ToUsageFields(requestedModel, result.UpstreamModel),
-				RequestedPublicModel:   compositeRequestedPublicModel(apiKey, requestedModel),
-				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+				ChannelUsageFields:     channelUsageFields,
+				RequestedPublicModel:   requestedPublicModel,
+				UpstreamAttempts:       clonedAttempts,
 				CyberBlocked:           cyberBlocked,
 			}); err != nil && reqLog != nil {
 				reqLog.Error("openai.websocket_http_fallback_record_usage_failed", zap.Int64("account_id", account.ID), zap.Error(err))
@@ -4505,6 +4536,61 @@ func (h *OpenAIGatewayHandler) mapUpstreamError(statusCode int) (int, string, st
 	default:
 		return http.StatusBadGateway, "upstream_error", "Upstream request failed"
 	}
+}
+
+// finalizeResponsesForwardAttempt runs common post-attempt audit and latency
+// bookkeeping before checking for local request-body memory overload, so cyber
+// policy marks and response latency are never dropped on 503 early exit.
+func (h *OpenAIGatewayHandler) finalizeResponsesForwardAttempt(
+	c *gin.Context,
+	apiKey *service.APIKey,
+	account *service.Account,
+	subscription *service.UserSubscription,
+	reqModel string,
+	sessionHashBody []byte,
+	body []byte,
+	channelFields service.ChannelUsageFields,
+	forwardStart time.Time,
+	result *service.OpenAIForwardResult,
+	err error,
+	streamStarted bool,
+) bool {
+	var cyberBlockBodyHTTP []byte
+	if service.GetOpsCyberPolicy(c) != nil {
+		cyberBlockBodyHTTP = sessionHashBody
+	}
+	h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, cyberBlockBodyHTTP, channelFields, service.HashUsageRequestPayload(body))
+	forwardDurationMs := time.Since(forwardStart).Milliseconds()
+	upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
+	responseLatencyMs := forwardDurationMs
+	if upstreamLatencyMs > 0 && forwardDurationMs > upstreamLatencyMs {
+		responseLatencyMs = forwardDurationMs - upstreamLatencyMs
+	}
+	service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, responseLatencyMs)
+	if err == nil && result != nil && result.FirstTokenMs != nil {
+		service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
+	}
+	return h.handleForwardRequestBodyMemoryOverload(c, err, streamStarted)
+}
+
+// handleForwardRequestBodyMemoryOverload ends a request when rewriting exhausts
+// local buffering capacity, without retrying or penalizing the upstream account.
+func (h *OpenAIGatewayHandler) handleForwardRequestBodyMemoryOverload(c *gin.Context, err error, streamStarted bool) bool {
+	if !errors.Is(err, pkghttputil.ErrRequestBodyMemoryBudget) {
+		return false
+	}
+	// Stop compact heartbeats before inspecting or writing the response headers.
+	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
+		streamStarted = true
+	}
+	streamStarted = streamStarted || c.Writer.Written()
+	if !c.Writer.Written() {
+		c.Header("Retry-After", "1")
+	}
+	h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "service_unavailable",
+		"Request body buffering capacity is exhausted; retry later", streamStarted)
+	c.Abort()
+	return true
 }
 
 // handleStreamingAwareError handles errors that may occur after streaming has started

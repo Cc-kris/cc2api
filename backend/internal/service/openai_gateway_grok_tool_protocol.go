@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -101,10 +103,11 @@ func newGrokResponsesClientToolStreamBody(
 	source io.ReadCloser,
 	mapping apicompat.ResponsesClientToolMapping,
 	maxLineSize int,
+	cfg *config.Config,
 ) io.ReadCloser {
 	reader, writer := io.Pipe()
 	body := &grokResponsesClientToolStreamBody{PipeReader: reader, source: source}
-	go transformGrokResponsesClientToolStream(source, writer, mapping, maxLineSize)
+	go transformGrokResponsesClientToolStream(source, writer, mapping, maxLineSize, cfg)
 	return body
 }
 
@@ -113,6 +116,7 @@ func transformGrokResponsesClientToolStream(
 	destination *io.PipeWriter,
 	mapping apicompat.ResponsesClientToolMapping,
 	maxLineSize int,
+	cfg *config.Config,
 ) {
 	defer func() { _ = source.Close() }()
 	if maxLineSize <= 0 {
@@ -123,6 +127,7 @@ func transformGrokResponsesClientToolStream(
 	scanBuf := getSSEScannerBuf64K()
 	defer putSSEScannerBuf64K(scanBuf)
 	scanner.Buffer(scanBuf[:0], maxLineSize)
+	scanner.Split(newBoundedSSESplit(cfg, maxLineSize, nil))
 	documents := newOpenAISSEJSONDocumentScanner(scanner)
 	restorer := apicompat.NewResponsesClientToolStreamRestorer(mapping)
 	buffered := bufio.NewWriterSize(destination, 4*1024)
@@ -237,6 +242,23 @@ func transformGrokResponsesClientToolStream(
 		pendingFields = append(pendingFields, line)
 	}
 
+	if err := documents.Err(); err != nil {
+		if errors.Is(err, errSSETransportLimit) || errors.Is(err, bufio.ErrTooLong) {
+			clear(pendingFields)
+			pendingFields = pendingFields[:0]
+			_ = destination.CloseWithError(err)
+			return
+		}
+		for _, field := range pendingFields {
+			if writeErr := writeLine(field); writeErr != nil {
+				_ = destination.CloseWithError(writeErr)
+				return
+			}
+		}
+		_ = buffered.Flush()
+		_ = destination.CloseWithError(err)
+		return
+	}
 	for _, field := range pendingFields {
 		if err := writeLine(field); err != nil {
 			_ = destination.CloseWithError(err)
@@ -244,10 +266,6 @@ func transformGrokResponsesClientToolStream(
 		}
 	}
 	if err := buffered.Flush(); err != nil {
-		_ = destination.CloseWithError(err)
-		return
-	}
-	if err := documents.Err(); err != nil {
 		_ = destination.CloseWithError(err)
 		return
 	}

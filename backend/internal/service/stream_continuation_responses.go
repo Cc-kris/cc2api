@@ -32,6 +32,12 @@ type responsesOpenMessage struct {
 	text         strings.Builder
 }
 
+type responsesOutputMapUndo struct {
+	key     int
+	prevVal int
+	existed bool
+}
+
 type responsesContState struct {
 	responseID      string
 	lastSeq         int64
@@ -40,6 +46,7 @@ type responsesContState struct {
 
 	// 当前续写尝试
 	outputMap      map[int]int
+	outputUndo     []responsesOutputMapUndo
 	merged         bool
 	mergedUpItemID string
 	partMerged     bool
@@ -47,6 +54,19 @@ type responsesContState struct {
 	// 被合并的 message 项结束后保留的最终正文与 id（用于修正终止事件里的 response.output）
 	lastMergedText   string
 	lastMergedItemID string
+}
+
+func (st *responsesContState) setOutputMap(key, val int) {
+	if st.outputMap == nil {
+		st.outputMap = make(map[int]int)
+	}
+	prevVal, existed := st.outputMap[key]
+	st.outputUndo = append(st.outputUndo, responsesOutputMapUndo{
+		key:     key,
+		prevVal: prevVal,
+		existed: existed,
+	})
+	st.outputMap[key] = val
 }
 
 func (sc *StreamContinuation) responses() *responsesContState {
@@ -66,9 +86,115 @@ func (sc *StreamContinuation) beginResponsesAttempt() {
 		return
 	}
 	sc.resp.outputMap = make(map[int]int)
+	sc.resp.outputUndo = sc.resp.outputUndo[:0]
 	sc.resp.merged = false
 	sc.resp.mergedUpItemID = ""
 	sc.resp.partMerged = false
+}
+
+type responsesContCheckpoint struct {
+	valid            bool
+	wroteContent     bool
+	sawStopReason    bool
+	sawToolUse       bool
+	firstDeltaDone   bool
+	textLen          int
+	hasResp          bool
+	responseID       string
+	lastSeq          int64
+	nextOutputIndex  int
+	openMsg          *responsesOpenMessage
+	openMsgItemID    string
+	openMsgOutputIdx int
+	openMsgContIdx   int
+	openMsgTextLen   int
+	merged           bool
+	mergedUpItemID   string
+	partMerged       bool
+	lastMergedText   string
+	lastMergedItemID string
+}
+
+func (sc *StreamContinuation) checkpointResponses() responsesContCheckpoint {
+	if sc == nil {
+		return responsesContCheckpoint{}
+	}
+	cp := responsesContCheckpoint{
+		valid:          true,
+		wroteContent:   sc.wroteContent,
+		sawStopReason:  sc.sawStopReason,
+		sawToolUse:     sc.sawToolUse,
+		firstDeltaDone: sc.firstDeltaDone,
+		textLen:        sc.text.Len(),
+	}
+	if st := sc.resp; st != nil {
+		cp.hasResp = true
+		cp.responseID = st.responseID
+		cp.lastSeq = st.lastSeq
+		cp.nextOutputIndex = st.nextOutputIndex
+		cp.merged = st.merged
+		cp.mergedUpItemID = st.mergedUpItemID
+		cp.partMerged = st.partMerged
+		cp.lastMergedText = st.lastMergedText
+		cp.lastMergedItemID = st.lastMergedItemID
+		if st.openMsg != nil {
+			cp.openMsg = st.openMsg
+			cp.openMsgItemID = st.openMsg.itemID
+			cp.openMsgOutputIdx = st.openMsg.outputIndex
+			cp.openMsgContIdx = st.openMsg.contentIndex
+			cp.openMsgTextLen = st.openMsg.text.Len()
+		}
+		st.outputUndo = st.outputUndo[:0]
+	}
+	return cp
+}
+
+func (sc *StreamContinuation) restoreResponses(cp responsesContCheckpoint) {
+	if sc == nil || !cp.valid {
+		return
+	}
+	sc.wroteContent = cp.wroteContent
+	sc.sawStopReason = cp.sawStopReason
+	sc.sawToolUse = cp.sawToolUse
+	sc.firstDeltaDone = cp.firstDeltaDone
+	if sc.text.Len() > cp.textLen {
+		prefix := sc.text.String()[:cp.textLen]
+		sc.text.Reset()
+		sc.text.WriteString(prefix)
+	}
+	if !cp.hasResp {
+		sc.resp = nil
+		return
+	}
+	st := sc.responses()
+	st.responseID = cp.responseID
+	st.lastSeq = cp.lastSeq
+	st.nextOutputIndex = cp.nextOutputIndex
+	st.merged = cp.merged
+	st.mergedUpItemID = cp.mergedUpItemID
+	st.partMerged = cp.partMerged
+	st.lastMergedText = cp.lastMergedText
+	st.lastMergedItemID = cp.lastMergedItemID
+	st.openMsg = cp.openMsg
+	if st.openMsg != nil {
+		st.openMsg.itemID = cp.openMsgItemID
+		st.openMsg.outputIndex = cp.openMsgOutputIdx
+		st.openMsg.contentIndex = cp.openMsgContIdx
+		if st.openMsg.text.Len() > cp.openMsgTextLen {
+			prefix := st.openMsg.text.String()[:cp.openMsgTextLen]
+			st.openMsg.text.Reset()
+			st.openMsg.text.WriteString(prefix)
+		}
+	}
+	for i := len(st.outputUndo) - 1; i >= 0; i-- {
+		u := st.outputUndo[i]
+		if u.existed {
+			st.outputMap[u.key] = u.prevVal
+		} else {
+			delete(st.outputMap, u.key)
+		}
+	}
+	st.outputUndo = st.outputUndo[:0]
 }
 
 // BuildResponsesContinuationBody 在已有输出时，把已输出正文作为 assistant 消息追加到 input，
@@ -157,12 +283,12 @@ func (sc *StreamContinuation) RewriteResponsesData(data string, startsOutput boo
 		if itemType == "message" && st.openMsg != nil && !st.merged {
 			st.merged = true
 			st.mergedUpItemID = gjson.Get(out, "item.id").String()
-			st.outputMap[upIdx] = st.openMsg.outputIndex
+			st.setOutputMap(upIdx, st.openMsg.outputIndex)
 			return "", false
 		}
 		newIdx := st.nextOutputIndex
 		st.nextOutputIndex++
-		st.outputMap[upIdx] = newIdx
+		st.setOutputMap(upIdx, newIdx)
 		out = setJSONInt(out, "output_index", newIdx)
 		if isResponsesToolItemType(itemType) {
 			sc.sawToolUse = true

@@ -146,9 +146,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	// 读取请求体
 	body, err := readRequestBodyWithDiagnostics(c)
 	if err != nil {
-		writeRequestBodyReadError(c, http.StatusBadRequest, "invalid_request_error", err, func(status int, errType string, message string) {
-			h.errorResponse(c, status, errType, message)
-		})
+		if handleRequestBodyReadError(c, reqLog, err) {
+			return
+		}
+		status, message := requestBodyReadFailure(reqLog, c.Request, err)
+		h.errorResponse(c, status, "invalid_request_error", message)
 		return
 	}
 
@@ -553,14 +555,19 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
 			stampForwardUsageAudit(c, result)
 			usageSessionID := service.ExtractClientSessionID(c)
+			usageResult := result.CloneForUsageRecord(account)
+			upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+			channelUsageFields := channelMapping.ToUsageFields(reqModel, usageResult.UpstreamModel)
+			requestedPublicModel := compositeRequestedPublicModel(apiKey, reqModel)
+			clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
 			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
-					Result:                 result,
+					Result:                 usageResult,
 					QuotaPlatform:          quotaPlatform,
 					APIKey:                 apiKey,
 					User:                   apiKey.User,
 					Account:                account,
-					UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
+					UpstreamCostMultiplier: upstreamCostMultiplier,
 					Subscription:           subscription,
 					InboundEndpoint:        inboundEndpoint,
 					UpstreamEndpoint:       upstreamEndpoint,
@@ -570,9 +577,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					RequestPayloadHash:     requestPayloadHash,
 					ForceCacheBilling:      forceCacheBilling,
 					APIKeyService:          h.apiKeyService,
-					ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
-					RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
-					UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+					ChannelUsageFields:     channelUsageFields,
+					RequestedPublicModel:   requestedPublicModel,
+					UpstreamAttempts:       clonedAttempts,
 				}); err != nil {
 					logger.L().With(
 						zap.String("component", "handler.gateway.messages"),
@@ -634,14 +641,19 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
 			stampForwardUsageAudit(c, result)
 			usageSessionID := service.ExtractClientSessionID(c)
+			usageResult := result.CloneForUsageRecord(account)
+			upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+			channelUsageFields := channelMapping.ToUsageFields(reqModel, usageResult.UpstreamModel)
+			requestedPublicModel := compositeRequestedPublicModel(apiKey, reqModel)
+			clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
 			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
-					Result:                 result,
+					Result:                 usageResult,
 					QuotaPlatform:          quotaPlatform,
 					APIKey:                 currentAPIKey,
 					User:                   currentAPIKey.User,
 					Account:                account,
-					UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
+					UpstreamCostMultiplier: upstreamCostMultiplier,
 					Subscription:           currentSubscription,
 					InboundEndpoint:        inboundEndpoint,
 					UpstreamEndpoint:       upstreamEndpoint,
@@ -651,9 +663,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					RequestPayloadHash:     requestPayloadHash,
 					ForceCacheBilling:      forceCacheBilling,
 					APIKeyService:          h.apiKeyService,
-					ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
-					RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
-					UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+					ChannelUsageFields:     channelUsageFields,
+					RequestedPublicModel:   requestedPublicModel,
+					UpstreamAttempts:       clonedAttempts,
 				}); err != nil {
 					logger.L().With(
 						zap.String("component", "handler.gateway.messages"),
@@ -687,7 +699,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// AC153：每次尝试都从客户端原始请求重建正文、模型与入站 beta 头。
 			// 渠道映射与 Bedrock CC 变换都是「这一次尝试 + 这个账号」的产物，
 			// 不能被下一次尝试复用（含 2xx 后被接受提交的 wire body）。
-			parsedReq.Body = append([]byte(nil), clientRequestBody...)
+			attemptBody := append([]byte(nil), clientRequestBody...)
+			if err := parsedReq.ReplaceBody(attemptBody); err != nil {
+				parsedReq.SyncRawBody(attemptBody)
+			}
 			parsedReq.Model = reqModel
 			if len(clientBetaValues) > 0 {
 				c.Request.Header[betaHeaderKey] = clientBetaValues
@@ -889,12 +904,20 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// ===== 用户消息串行队列 END =====
 
 			// 应用渠道模型映射到请求
+			nextBody := parsedReq.Body
 			if channelMapping.Mapped {
 				parsedReq.Model = channelMapping.MappedModel
-				parsedReq.Body = h.gatewayService.ReplaceModelInBody(parsedReq.Body, channelMapping.MappedModel)
+				nextBody = h.gatewayService.ReplaceModelInBody(nextBody, channelMapping.MappedModel)
 			}
 			// Bedrock CC 兼容：按当前分组与账号清理 Bedrock 方言请求。
-			parsedReq.Body = h.gatewayService.ApplyBedrockCCCompat(c, parsedReq.Body, parsedReq.Model, account, currentAPIKey.GroupID)
+			nextBody = h.gatewayService.ApplyBedrockCCCompat(c, nextBody, parsedReq.Model, account, currentAPIKey.GroupID)
+			if len(nextBody) != len(parsedReq.Body) || (len(nextBody) > 0 && &nextBody[0] != &parsedReq.Body[0]) {
+				if channelMapping.Mapped {
+					parsedReq.SyncRawBody(nextBody)
+				} else if err := parsedReq.ReplaceBody(nextBody); err != nil {
+					parsedReq.SyncRawBody(nextBody)
+				}
+			}
 			body = parsedReq.Body
 
 			// 转发请求 - 根据账号平台分流
@@ -2110,9 +2133,11 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	// 读取请求体
 	body, err := readRequestBodyWithDiagnostics(c)
 	if err != nil {
-		writeRequestBodyReadError(c, http.StatusBadRequest, "invalid_request_error", err, func(status int, errType string, message string) {
-			h.errorResponse(c, status, errType, message)
-		})
+		if handleRequestBodyReadError(c, reqLog, err) {
+			return
+		}
+		status, message := requestBodyReadFailure(reqLog, c.Request, err)
+		h.errorResponse(c, status, "invalid_request_error", message)
 		return
 	}
 
@@ -2189,7 +2214,7 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	setOpsSelectedAccount(c, account.ID, account.Platform)
 	if channelMapping.Mapped {
 		parsedReq.Model = channelMapping.MappedModel
-		parsedReq.Body = h.gatewayService.ReplaceModelInBody(parsedReq.Body, channelMapping.MappedModel)
+		parsedReq.SyncRawBody(h.gatewayService.ReplaceModelInBody(parsedReq.Body, channelMapping.MappedModel))
 	}
 
 	// 转发请求（不记录使用量）

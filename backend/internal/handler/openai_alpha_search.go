@@ -42,11 +42,11 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 	}
 	body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
 	if err != nil {
-		if maxErr, limited := extractMaxBytesError(err); limited {
-			h.errorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", buildBodyTooLargeMessage(maxErr.Limit))
+		if handleRequestBodyReadError(c, reqLog, err) {
 			return
 		}
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to read request body")
+		status, message := requestBodyReadFailure(reqLog, c.Request, err)
+		h.errorResponse(c, status, "invalid_request_error", message)
 		return
 	}
 	if !gjson.ValidBytes(body) || !gjson.ParseBytes(body).IsObject() {
@@ -160,12 +160,13 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 					upstreamEndpoint = "/backend-api/codex/alpha/search"
 				}
 			}
+			usageResult := result.CloneForUsageRecord(account)
 			input := &service.OpenAIRecordUsageInput{
-				Result: result, APIKey: apiKey, User: apiKey.User, Account: account, Subscription: subscription,
+				Result: usageResult, APIKey: apiKey, User: apiKey.User, Account: account, Subscription: subscription,
 				InboundEndpoint: GetInboundEndpoint(c), UpstreamEndpoint: upstreamEndpoint,
 				UserAgent: c.GetHeader("User-Agent"), IPAddress: middleware.SecurityClientIP(c),
 				SessionID: service.ExtractClientSessionID(c), RequestPayloadHash: service.HashUsageRequestPayload(body),
-				APIKeyService: h.apiKeyService, ChannelUsageFields: mapping.ToUsageFields(model, result.UpstreamModel),
+				APIKeyService: h.apiKeyService, ChannelUsageFields: mapping.ToUsageFields(model, usageResult.UpstreamModel),
 				RequestedPublicModel: compositeRequestedPublicModel(apiKey, model),
 				AlphaSearchQuote:     quote,
 			}

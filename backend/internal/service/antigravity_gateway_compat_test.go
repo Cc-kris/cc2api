@@ -586,7 +586,7 @@ func TestAntigravityCompatClientDisconnectDrainsUsage(t *testing.T) {
 		"",
 		`data: {"response":{"responseId":"resp_3757","candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":15}}}`,
 		"",
-	}, "\n")
+	}, "\n") + "\n"
 	resp := &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -644,9 +644,230 @@ func TestAntigravityCompatKeepaliveAfterFirstEvent(t *testing.T) {
 	)
 	require.NoError(t, err)
 	time.Sleep(1200 * time.Millisecond)
+	_, err = io.WriteString(
+		writer,
+		`data: {"response":{"responseId":"resp_3757","candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":2}}}`+"\n\n",
+	)
+	require.NoError(t, err)
 	require.NoError(t, writer.Close())
 	require.NoError(t, <-done)
 	require.Contains(t, recorder.Body.String(), ": ping\n\n")
 	require.Contains(t, recorder.Header().Get("Content-Type"), "text/event-stream")
 	require.NoError(t, reader.Close())
+}
+
+func TestAntigravityCompatStreamTruncatedEOFNeverSynthesizesTerminal(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := []struct {
+		name string
+		path string
+		run  func(*AntigravityGatewayService, *gin.Context, *http.Response) (*antigravityStreamResult, error)
+		chat bool
+	}{
+		{
+			name: "chat completions",
+			path: "/v1/chat/completions",
+			run: func(svc *AntigravityGatewayService, c *gin.Context, resp *http.Response) (*antigravityStreamResult, error) {
+				return svc.handleChatCompletionsStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high", true)
+			},
+			chat: true,
+		},
+		{
+			name: "responses",
+			path: "/v1/responses",
+			run: func(svc *AntigravityGatewayService, c *gin.Context, resp *http.Response) (*antigravityStreamResult, error) {
+				return svc.handleResponsesStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name+"/truncated_eof", func(t *testing.T) {
+			svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, nil)
+			c, recorder := newAntigravityGatewayCompatContext(http.MethodPost, tt.path, nil)
+			// Partial content delta with usage, followed by premature EOF without finishReason.
+			body := `data: {"response":{"responseId":"resp_trunc","candidates":[{"content":{"parts":[{"text":"partial"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":1}}}` + "\n\n"
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}
+
+			result, err := tt.run(svc, c, resp)
+
+			require.Error(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, 8, result.usage.InputTokens)
+			require.Equal(t, 1, result.usage.OutputTokens)
+			require.True(t, IsResponseCommitted(c))
+			wire := recorder.Body.String()
+			require.Contains(t, wire, "stream_incomplete")
+			require.NotContains(t, wire, "response.completed")
+			require.NotContains(t, wire, "data: [DONE]")
+			if tt.chat {
+				require.NotContains(t, wire, `"finish_reason":"stop"`)
+			}
+		})
+
+		t.Run(tt.name+"/event_limit", func(t *testing.T) {
+			svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: 1 << 20, SSEEventMaxLines: 4, SSEQueueMaxBytes: 128}, nil)
+			c, recorder := newAntigravityGatewayCompatContext(http.MethodPost, tt.path, nil)
+			body := `data: {"response":{"responseId":"resp_lim","candidates":[{"content":{"parts":[{"text":"partial"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":1}}}` + "\n\n" +
+				strings.Repeat(": undelimited\n", 5) + "\n"
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}
+
+			result, err := tt.run(svc, c, resp)
+
+			require.ErrorIs(t, err, errSSETransportLimit)
+			require.NotNil(t, result)
+			require.True(t, IsResponseCommitted(c))
+			wire := recorder.Body.String()
+			require.Contains(t, wire, "response_too_large")
+			require.NotContains(t, wire, "response.completed")
+			require.NotContains(t, wire, "data: [DONE]")
+		})
+	}
+}
+
+func TestAntigravityCompatTerminalFrameRequiresBlankLineDelimiter(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	partialFrame := `data: {"response":{"responseId":"resp_p1","candidates":[{"content":{"parts":[{"text":"partial"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":1}}}` + "\n\n"
+	terminalJSON := `data: {"response":{"responseId":"resp_p1","candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":2}}}`
+
+	routes := []struct {
+		name string
+		path string
+		chat bool
+		run  func(*AntigravityGatewayService, *gin.Context, *http.Response) (*antigravityStreamResult, error)
+	}{
+		{
+			name: "chat_completions",
+			path: "/v1/chat/completions",
+			chat: true,
+			run: func(svc *AntigravityGatewayService, c *gin.Context, resp *http.Response) (*antigravityStreamResult, error) {
+				return svc.handleChatCompletionsStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high", true)
+			},
+		},
+		{
+			name: "responses",
+			path: "/v1/responses",
+			run: func(svc *AntigravityGatewayService, c *gin.Context, resp *http.Response) (*antigravityStreamResult, error) {
+				return svc.handleResponsesStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high")
+			},
+		},
+	}
+
+	cases := []struct {
+		name string
+		tail string
+	}{
+		{
+			name: "half_truncated_terminal_json_eof",
+			tail: `data: {"response":{"responseId":"resp_p1","candidates":[{"finishReason":"ST`,
+		},
+		{
+			name: "complete_terminal_json_single_newline_no_blank_line",
+			tail: terminalJSON + "\n",
+		},
+		{
+			name: "complete_terminal_json_no_newline_eof",
+			tail: terminalJSON,
+		},
+	}
+
+	for _, route := range routes {
+		for _, tc := range cases {
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, nil)
+				c, recorder := newAntigravityGatewayCompatContext(http.MethodPost, route.path, nil)
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(partialFrame + tc.tail)),
+				}
+
+				result, err := route.run(svc, c, resp)
+
+				require.Error(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, 8, result.usage.InputTokens)
+				require.Equal(t, 1, result.usage.OutputTokens)
+				require.True(t, IsResponseCommitted(c))
+				wire := recorder.Body.String()
+				require.Contains(t, wire, "stream_incomplete")
+				require.NotContains(t, wire, "response.completed")
+				require.NotContains(t, wire, "data: [DONE]")
+				if route.chat {
+					require.NotContains(t, wire, `"finish_reason":"stop"`)
+				}
+			})
+		}
+	}
+}
+
+func TestAntigravityCompatClientDisconnectDiscardsUnclosedTrailingFrame(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	closedFrames := "" +
+		`data: {"response":{"responseId":"resp_disc","candidates":[{"content":{"parts":[{"text":"partial"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":1}}}` + "\n\n" +
+		`data: {"response":{"responseId":"resp_disc","candidates":[{"content":{"parts":[{"text":"more"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":9}}}` + "\n\n"
+	unclosedTerminal := `data: {"response":{"responseId":"resp_disc","candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":99}}}`
+
+	routes := []struct {
+		name string
+		path string
+		run  func(*AntigravityGatewayService, *gin.Context, *http.Response) (*antigravityStreamResult, error)
+	}{
+		{
+			name: "chat_completions",
+			path: "/v1/chat/completions",
+			run: func(svc *AntigravityGatewayService, c *gin.Context, resp *http.Response) (*antigravityStreamResult, error) {
+				return svc.handleChatCompletionsStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high", false)
+			},
+		},
+		{
+			name: "responses",
+			path: "/v1/responses",
+			run: func(svc *AntigravityGatewayService, c *gin.Context, resp *http.Response) (*antigravityStreamResult, error) {
+				return svc.handleResponsesStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high")
+			},
+		},
+	}
+
+	tails := []struct {
+		name string
+		tail string
+	}{
+		{name: "single_newline_no_blank_line", tail: unclosedTerminal + "\n"},
+		{name: "no_newline_eof", tail: unclosedTerminal},
+	}
+
+	for _, route := range routes {
+		for _, tc := range tails {
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, nil)
+				c, _ := newAntigravityGatewayCompatContext(http.MethodPost, route.path, nil)
+				c.Writer = &antigravityFailingWriter{ResponseWriter: c.Writer, failAfter: 0}
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(closedFrames + tc.tail)),
+				}
+
+				result, err := route.run(svc, c, resp)
+
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.True(t, result.clientDisconnect)
+				require.Equal(t, 8, result.usage.InputTokens)
+				require.Equal(t, 9, result.usage.OutputTokens, "unclosed trailing frame usage must be discarded on client disconnect EOF")
+			})
+		}
+	}
 }

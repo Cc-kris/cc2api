@@ -52,9 +52,11 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 
 	body, err := readRequestBodyWithDiagnostics(c)
 	if err != nil {
-		writeRequestBodyReadError(c, http.StatusBadRequest, "invalid_request_error", err, func(status int, errType string, message string) {
-			h.errorResponse(c, status, errType, message)
-		})
+		if handleRequestBodyReadError(c, reqLog, err) {
+			return
+		}
+		status, message := requestBodyReadFailure(reqLog, c.Request, err)
+		h.errorResponse(c, status, "invalid_request_error", message)
 		return
 	}
 	model, err := typesafe.ValidateSystemOneRequest(body)
@@ -261,13 +263,22 @@ func (h *GatewayHandler) recordSystemOneUsage(c *gin.Context, apiKey *service.AP
 	requestPayloadHash := service.HashUsageRequestPayload(body)
 	upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
 
+	// An interior pointer into SystemOneForwardResult would also retain its
+	// response body and full upstream headers while usage waits in the queue.
+	// Snapshot only the minimal billing metadata.
+	usageResult := result.ForwardResult.CloneForUsageRecord(account)
+	upstreamCostMultiplier := service.CloneDecimalSnapshot(account.UpstreamCostMultiplier)
+	channelUsageFields := mapping.ToUsageFields(model, usageResult.UpstreamModel)
+	requestedPublicModel := compositeRequestedPublicModel(apiKey, model)
+	clonedAttempts := service.CloneUsageUpstreamAttempts(upstreamAttempts)
+
 	h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 		if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
-			Result:                 &result.ForwardResult,
+			Result:                 usageResult,
 			APIKey:                 apiKey,
 			User:                   apiKey.User,
 			Account:                account,
-			UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
+			UpstreamCostMultiplier: upstreamCostMultiplier,
 			Subscription:           subscription,
 			InboundEndpoint:        inboundEndpoint,
 			UpstreamEndpoint:       upstreamEndpoint,
@@ -277,9 +288,9 @@ func (h *GatewayHandler) recordSystemOneUsage(c *gin.Context, apiKey *service.AP
 			RequestPayloadHash:     requestPayloadHash,
 			APIKeyService:          h.apiKeyService,
 			QuotaPlatform:          quotaPlatform,
-			ChannelUsageFields:     mapping.ToUsageFields(model, result.UpstreamModel),
-			RequestedPublicModel:   compositeRequestedPublicModel(apiKey, model),
-			UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+			ChannelUsageFields:     channelUsageFields,
+			RequestedPublicModel:   requestedPublicModel,
+			UpstreamAttempts:       clonedAttempts,
 		}); err != nil {
 			logger.L().With(
 				zap.String("component", "handler.gateway.systemone"),

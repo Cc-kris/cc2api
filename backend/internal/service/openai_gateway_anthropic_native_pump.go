@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -16,29 +17,42 @@ var ErrAnthropicNativeStreamIdle = errors.New("upstream stream data interval tim
 var errAnthropicNativeClientGone = errors.New("client gone")
 
 type anthropicNativeScanResult struct {
-	line string
-	ok   bool
-	err  error
+	line        string
+	budgetBytes int
+	ok          bool
+	err         error
 }
 
 // anthropicNativeLinePump applies a fresh timeout to each Scan call. The
 // reader only advances on demand, so event processing or downstream writes
 // are never charged against the next read interval.
 type anthropicNativeLinePump struct {
-	scanner  *bufio.Scanner
-	body     io.ReadCloser
-	interval time.Duration
-	timer    *time.Timer
-	read     chan struct{}
-	results  chan anthropicNativeScanResult
-	done     chan struct{}
-	current  anthropicNativeScanResult
-	finished bool
-	pending  bool
+	scanner     *bufio.Scanner
+	body        io.ReadCloser
+	interval    time.Duration
+	timer       *time.Timer
+	read        chan struct{}
+	results     chan anthropicNativeScanResult
+	done        chan struct{}
+	exited      chan struct{}
+	stopOnce    sync.Once
+	queueBudget *sseQueueBudget
+	current     anthropicNativeScanResult
+	finished    bool
+	pending     bool
 }
 
-func newAnthropicNativeLinePump(scanner *bufio.Scanner, body io.ReadCloser, interval time.Duration) *anthropicNativeLinePump {
-	p := &anthropicNativeLinePump{scanner: scanner, body: body, interval: interval}
+func newAnthropicNativeLinePump(scanner *bufio.Scanner, body io.ReadCloser, interval time.Duration, configs ...*config.Config) *anthropicNativeLinePump {
+	var cfg *config.Config
+	if len(configs) > 0 {
+		cfg = configs[0]
+	}
+	p := &anthropicNativeLinePump{
+		scanner:     scanner,
+		body:        body,
+		interval:    interval,
+		queueBudget: newSSEQueueBudget(cfg),
+	}
 	return p
 }
 
@@ -46,14 +60,30 @@ func (p *anthropicNativeLinePump) start() {
 	p.read = make(chan struct{}, 1)
 	p.results = make(chan anthropicNativeScanResult, 1)
 	p.done = make(chan struct{})
+	p.exited = make(chan struct{})
 	go func() {
+		defer close(p.exited)
 		for {
 			select {
 			case <-p.done:
 				return
 			case <-p.read:
 				result := p.readLine()
-				p.results <- result
+				if result.ok && len(result.line) > 0 && p.queueBudget != nil {
+					budgetBytes := len(result.line)
+					if !p.queueBudget.acquire(budgetBytes, p.done) {
+						return
+					}
+					result.budgetBytes = budgetBytes
+				}
+				select {
+				case p.results <- result:
+				case <-p.done:
+					if result.budgetBytes > 0 && p.queueBudget != nil {
+						p.queueBudget.release(result.budgetBytes)
+					}
+					return
+				}
 				if !result.ok {
 					return
 				}
@@ -100,6 +130,10 @@ func (p *anthropicNativeLinePump) nextOrClientGone(clientGone <-chan struct{}) (
 			}
 			select {
 			case p.current = <-p.results:
+				if p.current.budgetBytes > 0 && p.queueBudget != nil {
+					p.queueBudget.release(p.current.budgetBytes)
+					p.current.budgetBytes = 0
+				}
 				p.pending = false
 			case <-timeout:
 				p.current = anthropicNativeScanResult{err: ErrAnthropicNativeStreamIdle}
@@ -130,12 +164,26 @@ func (p *anthropicNativeLinePump) Text() string { return p.current.line }
 func (p *anthropicNativeLinePump) Err() error   { return p.current.err }
 
 func (p *anthropicNativeLinePump) stop() {
-	if p.done != nil {
-		if p.pending {
+	p.stopOnce.Do(func() {
+		if p.done == nil {
+			return
+		}
+		if p.body != nil {
 			_ = p.body.Close()
 		}
 		close(p.done)
-	}
+		<-p.exited
+		for {
+			select {
+			case res := <-p.results:
+				if res.budgetBytes > 0 && p.queueBudget != nil {
+					p.queueBudget.release(res.budgetBytes)
+				}
+			default:
+				return
+			}
+		}
+	})
 }
 
 func (s *GatewayService) anthropicNativeStreamInterval() time.Duration {
