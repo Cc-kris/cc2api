@@ -263,6 +263,16 @@ func (u *OpenAIUsage) hasObservedTokens() bool {
 		u.ImageCacheReadTokens > 0
 }
 
+// HasObservedBillableUsage reports whether the forward result observed any
+// billable token, image, or auxiliary usage (e.g. before a mid-stream read or
+// truncation error).
+func (r *OpenAIForwardResult) HasObservedBillableUsage() bool {
+	if r == nil {
+		return false
+	}
+	return r.Usage.hasObservedTokens() || r.ImageCount > 0 || len(r.AuxiliaryUsages) > 0
+}
+
 // claudeUsageFromOpenAIUsage 把 OpenAI 用量换算成 Claude 口径（input 不含缓存读），
 // 与 RecordUsage 里 actualInputTokens 的口径一致，用于财务上游尝试记录。
 func claudeUsageFromOpenAIUsage(u *OpenAIUsage) *ClaudeUsage {

@@ -382,6 +382,61 @@ func TestStreamRawChatCompletions_V14_TruncSSEAfterFinishReasonOrUsage(t *testin
 		require.Equal(t, "[DONE]", res.UpstreamTerminalEvent)
 		require.Contains(t, rec.Body.String(), "data: [DONE]\n\n")
 	})
+
+	t.Run("upstream_context_timeout_or_cancel_with_live_client_surfaces_read_error", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			readErr error
+		}{
+			{name: "upstream_deadline_exceeded", readErr: context.DeadlineExceeded},
+			{name: "upstream_context_canceled", readErr: context.Canceled},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody))
+
+				svc := newV14RawChatTestService(nil, &v14RawChatErrReadCloser{
+					reader: strings.NewReader(deltaChunk + "\n\n"),
+					err:    tc.readErr,
+				}, "text/event-stream")
+
+				res, err := svc.forwardAsRawChatCompletions(context.Background(), c, newV14RawChatTestAccount(), reqBody, "")
+				require.NotNil(t, res)
+				require.Error(t, err)
+				require.False(t, res.ClientDisconnect)
+				code, _, ok := OpenAIUpstreamStreamReadErrorDetails(err)
+				require.True(t, ok)
+				require.Equal(t, OpenAIUpstreamStreamReadErrorCode, code)
+
+				opsErr, hasOps := GetOpsStreamError(c)
+				require.True(t, hasOps)
+				require.True(t, opsErr.CountTowardsSLA)
+				require.Equal(t, http.StatusBadGateway, opsErr.IntendedStatus)
+				require.Equal(t, OpenAIUpstreamStreamReadErrorCode, opsErr.Code)
+			})
+		}
+	})
+
+	t.Run("genuine_client_cancel_marks_disconnect_without_ops_502", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody)).WithContext(ctx)
+
+		svc := newV14RawChatTestService(nil, &v14RawChatErrReadCloser{
+			reader: strings.NewReader(deltaChunk + "\n\n"),
+			err:    context.Canceled,
+		}, "text/event-stream")
+
+		res, err := svc.forwardAsRawChatCompletions(ctx, c, newV14RawChatTestAccount(), reqBody, "")
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.True(t, res.ClientDisconnect)
+		_, hasOps := GetOpsStreamError(c)
+		require.False(t, hasOps)
+	})
 }
 
 func TestStreamRawChatCompletions_V14_HealthySSEAndNonSSEBareJSONFallback(t *testing.T) {
@@ -431,6 +486,10 @@ func TestStreamRawChatCompletions_V14_HealthySSEAndNonSSEBareJSONFallback(t *tes
 				name: "multiline_json",
 				body: "{\n  \"id\": \"chatcmpl-json-2\",\n  \"object\": \"chat.completion\",\n  \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": \"ok\"}, \"finish_reason\": \"stop\"}]\n}",
 			},
+			{
+				name: "multiline_json_with_internal_blank_lines",
+				body: "{\n  \"id\":\n\n  \"chatcmpl-json-3\",\n  \"object\": \"chat.completion\",\n\n  \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": \"ok\"}, \"finish_reason\": \"stop\"}]\n}",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				rec := httptest.NewRecorder()
@@ -448,13 +507,23 @@ func TestStreamRawChatCompletions_V14_HealthySSEAndNonSSEBareJSONFallback(t *tes
 	})
 
 	t.Run("first_frame_truncated_field_name_rejected_as_truncated", func(t *testing.T) {
-		for _, contentType := range []string{"text/event-stream", "application/json"} {
-			t.Run(contentType, func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			body        string
+			contentType string
+		}{
+			{name: "dat_sse_eof", body: "dat", contentType: "text/event-stream"},
+			{name: "dat_json_eof", body: "dat", contentType: "application/json"},
+			{name: "dat_trailing_blank_sse", body: "dat\n\n", contentType: "text/event-stream"},
+			{name: "dat_trailing_blank_json", body: "dat\n\n", contentType: "application/json"},
+			{name: "invalid_json_trailing_blank", body: "{\"id\":\n\n", contentType: "application/json"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
 				rec := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(rec)
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody))
 
-				svc := newV14RawChatTestService(nil, io.NopCloser(strings.NewReader("dat")), contentType)
+				svc := newV14RawChatTestService(nil, io.NopCloser(strings.NewReader(tc.body)), tc.contentType)
 				res, err := svc.forwardAsRawChatCompletions(context.Background(), c, newV14RawChatTestAccount(), reqBody, "")
 				require.Nil(t, res)
 				var failoverErr *UpstreamFailoverError

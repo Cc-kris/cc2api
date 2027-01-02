@@ -235,4 +235,114 @@ func TestOpenAIChatCompletions_V14_RawSSEFramingFaultInjection(t *testing.T) {
 		_, hasOps := service.GetOpsStreamError(c)
 		require.False(t, hasOps)
 	})
+
+	t.Run("mid_stream_read_error_bills_observed_usage_once_and_skips_zero_usage", func(t *testing.T) {
+		const observedUsageChunk = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-5.4","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":7,"total_tokens":19}}`
+
+		for _, tc := range []struct {
+			name     string
+			body     string
+			wantBill bool
+		}{
+			{
+				name:     "with_observed_usage_bills_once",
+				body:     deltaChunk + "\n\n" + observedUsageChunk + "\n\n",
+				wantBill: true,
+			},
+			{
+				name:     "without_usage_skips_billing",
+				body:     deltaChunk + "\n\n",
+				wantBill: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := &config.Config{}
+				cfg.Default.RateMultiplier = 1
+				cfg.Gateway.MaxAccountSwitches = 0
+
+				account := service.Account{
+					ID:          accountID,
+					Name:        "raw-chat-handler-v14-bill",
+					Platform:    service.PlatformOpenAI,
+					Type:        service.AccountTypeAPIKey,
+					Status:      service.StatusActive,
+					Schedulable: true,
+					Concurrency: 1,
+					Credentials: map[string]any{
+						"api_key":  "sk-handler-v14",
+						"base_url": "https://raw-chat-v14.invalid/v1",
+					},
+					Extra: map[string]any{
+						openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceChatCompletions),
+					},
+				}
+				upstream := newStreamBillingUpstream(map[int64][]streamBillingUpstreamStep{
+					accountID: {{body: tc.body, readErr: io.ErrUnexpectedEOF}},
+				})
+				billingCache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil)
+				t.Cleanup(billingCache.Stop)
+				usageRepo, billingRepo := &streamBillingUsageLogRepo{}, newStreamBillingRepo()
+				concurrency := service.NewConcurrencyService(&concurrencyCacheMock{
+					acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },
+					acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+				})
+				gateway := service.NewOpenAIGatewayService(
+					&openAIWSSilentRetryAccountRepoStub{accounts: []service.Account{account}},
+					usageRepo, billingRepo,
+					nil, nil, nil, nil, cfg, nil, concurrency,
+					service.NewBillingService(cfg, nil), nil, billingCache,
+					upstream, &service.DeferredService{},
+					nil, nil, nil, nil, nil, nil, nil,
+				)
+				h := NewOpenAIGatewayHandler(gateway, concurrency, billingCache, &service.APIKeyService{}, nil, nil, nil, cfg)
+
+				group := &service.Group{ID: 14135, Hydrated: true, Platform: service.PlatformOpenAI, Status: service.StatusActive, RateMultiplier: 1}
+				user := &service.User{ID: 14136, Status: service.StatusActive, Concurrency: 1, Balance: 10}
+				key := &service.APIKey{ID: 14137, UserID: user.ID, GroupID: &group.ID, Status: service.StatusActive, User: user, Group: group}
+
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequestWithContext(
+					t.Context(),
+					http.MethodPost,
+					"/v1/chat/completions",
+					strings.NewReader(`{"model":"gpt-5.4","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+				)
+				c.Request.Header.Set("Content-Type", "application/json")
+				c.Set(string(middleware.ContextKeyAPIKey), key)
+				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: user.ID, Concurrency: 1})
+
+				h.ChatCompletions(c)
+
+				require.Len(t, upstream.requests, 1)
+				require.Equal(t, http.StatusOK, rec.Code)
+				wire := rec.Body.String()
+				require.Contains(t, wire, `"content":"hello"`)
+				require.NotContains(t, wire, "[DONE]")
+				assertSSEErrorFrame(t, wire, service.OpenAIUpstreamStreamReadErrorCode)
+
+				opsErr, hasOps := service.GetOpsStreamError(c)
+				require.True(t, hasOps)
+				require.True(t, opsErr.CountTowardsSLA)
+				require.Equal(t, http.StatusBadGateway, opsErr.IntendedStatus)
+				require.Equal(t, service.OpenAIUpstreamStreamReadErrorCode, opsErr.Code)
+
+				charges, billCalls := billingRepo.snapshot()
+				logs := usageRepo.snapshot()
+				if !tc.wantBill {
+					require.Empty(t, charges)
+					require.Zero(t, billCalls)
+					require.Empty(t, logs)
+					return
+				}
+				require.Equal(t, 1, billCalls, "observed usage must be billed exactly once")
+				require.Len(t, charges, 1)
+				require.Equal(t, 12, charges[0].InputTokens)
+				require.Equal(t, 7, charges[0].OutputTokens)
+				require.Len(t, logs, 1)
+				require.Equal(t, 12, logs[0].InputTokens)
+				require.Equal(t, 7, logs[0].OutputTokens)
+			})
+		}
+	})
 }
