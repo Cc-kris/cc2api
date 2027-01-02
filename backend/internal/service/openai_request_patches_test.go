@@ -783,6 +783,131 @@ func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *tes
 		}
 	})
 
+	t.Run("byte slices and finite floats strictly bound sjson and encoding/json outputs", func(t *testing.T) {
+		repeatAny := func(v any, n int) []any {
+			out := make([]any, n)
+			for i := range out {
+				out[i] = v
+			}
+			return out
+		}
+
+		cases := []struct {
+			name    string
+			patches []openAIRequestPatch
+		}{
+			{
+				name:    "top-level []byte control chars",
+				patches: []openAIRequestPatch{{path: "metadata", value: []byte{0, 0, 0}}},
+			},
+			{
+				name:    "nested []byte control chars",
+				patches: []openAIRequestPatch{{path: "metadata", value: map[string]any{"b": []byte{0, 0, 0}}}},
+			},
+			{
+				name:    "top-level []byte invalid UTF-8",
+				patches: []openAIRequestPatch{{path: "metadata", value: []byte{0xff, 0xfe}}},
+			},
+			{
+				name:    "nested []byte invalid UTF-8",
+				patches: []openAIRequestPatch{{path: "metadata", value: []any{[]byte{0xff, 0xfe}}}},
+			},
+			{
+				name:    "top-level []byte quotes backslash html",
+				patches: []openAIRequestPatch{{path: "metadata", value: []byte("\"\\<>&")}},
+			},
+			{
+				name:    "nested []byte quotes backslash html",
+				patches: []openAIRequestPatch{{path: "metadata", value: map[string]any{"b": []byte("\"\\<>&")}}},
+			},
+			{
+				name:    "top-level expanding []byte control chars exceeds base64 bound",
+				patches: []openAIRequestPatch{{path: "metadata", value: bytes.Repeat([]byte{0}, 8<<10)}},
+			},
+			{
+				name:    "top-level float64 1e100",
+				patches: []openAIRequestPatch{{path: "metadata", value: float64(1e100)}},
+			},
+			{
+				name:    "top-level float64 -MaxFloat64",
+				patches: []openAIRequestPatch{{path: "metadata", value: -math.MaxFloat64}},
+			},
+			{
+				name:    "top-level float64 -SmallestNonzeroFloat64",
+				patches: []openAIRequestPatch{{path: "metadata", value: -math.SmallestNonzeroFloat64}},
+			},
+			{
+				name:    "top-level float32 MaxFloat32",
+				patches: []openAIRequestPatch{{path: "metadata", value: float32(math.MaxFloat32)}},
+			},
+			{
+				name:    "top-level float64 -0.0000012345678901234567",
+				patches: []openAIRequestPatch{{path: "metadata", value: -0.0000012345678901234567}},
+			},
+			{
+				name: "batched float64 -SmallestNonzeroFloat64",
+				patches: []openAIRequestPatch{
+					{path: "model", value: "mapped"},
+					{path: "metadata", value: -math.SmallestNonzeroFloat64},
+				},
+			},
+			{
+				name:    "nested 64x float64 1e100",
+				patches: []openAIRequestPatch{{path: "metadata", value: repeatAny(float64(1e100), 64)}},
+			},
+			{
+				name:    "nested 64x float64 -MaxFloat64",
+				patches: []openAIRequestPatch{{path: "metadata", value: repeatAny(-math.MaxFloat64, 64)}},
+			},
+			{
+				name:    "nested 64x float64 -SmallestNonzeroFloat64",
+				patches: []openAIRequestPatch{{path: "metadata", value: repeatAny(-math.SmallestNonzeroFloat64, 64)}},
+			},
+			{
+				name:    "nested 64x float32 MaxFloat32",
+				patches: []openAIRequestPatch{{path: "metadata", value: repeatAny(float32(math.MaxFloat32), 64)}},
+			},
+			{
+				name:    "nested 64x float64 -0.0000012345678901234567",
+				patches: []openAIRequestPatch{{path: "metadata", value: repeatAny(-0.0000012345678901234567, 64)}},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				want, err := applyOpenAIRequestPatchesSequential(body, tc.patches)
+				require.NoError(t, err)
+
+				view := requestViewWithPatches(body, tc.patches)
+				estimate, err := view.estimatePatchReservation()
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, estimate, int64(len(want)), "estimate must never underestimate sequential sjson oracle output")
+
+				const ampleLimit = 1 << 20
+				ampleBudget := httputil.NewBodyMemoryBudget(ampleLimit)
+				ampleCtx, releaseAmple := httputil.WithRequestBodyMemoryBudget(context.Background(), ampleBudget)
+				t.Cleanup(releaseAmple)
+				got, err := view.ApplyPatches(ampleCtx)
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, estimate, int64(len(got)), "estimate must never underestimate materialized output")
+				require.JSONEq(t, string(want), string(got))
+
+				// Exact boundary: budget len(want)-1 must reject before materialization and leave budget at zero.
+				tightLimit := int64(len(want)) - 1
+				tightBudget := httputil.NewBodyMemoryBudget(tightLimit)
+				tightCtx, releaseTight := httputil.WithRequestBodyMemoryBudget(context.Background(), tightBudget)
+				t.Cleanup(releaseTight)
+				rejected, err := requestViewWithPatches(body, tc.patches).ApplyPatches(tightCtx)
+				require.ErrorIs(t, err, httputil.ErrRequestBodyMemoryBudget)
+				require.Nil(t, rejected)
+
+				probe, releaseProbe := httputil.WithRequestBodyMemoryBudget(context.Background(), tightBudget)
+				t.Cleanup(releaseProbe)
+				require.NoError(t, httputil.ReserveRequestBodyMemory(probe, tightLimit), "rejected patch must leave budget at zero")
+			})
+		}
+	})
+
 	t.Run("base64 length upper bound rejects overflow safely", func(t *testing.T) {
 		got, kind := estimateBase64JSONStringLen(0)
 		require.Equal(t, openAIPatchBoundExact, kind)

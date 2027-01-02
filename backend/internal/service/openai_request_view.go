@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 	"unsafe"
@@ -590,15 +591,16 @@ func estimateOpenAIPatchValueUpperBound(value any, depth int) (int64, openAIPatc
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		return 20, openAIPatchBoundExact
 	case float32:
-		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return 0, openAIPatchBoundUnsupported
 		}
-		return 24, openAIPatchBoundExact
+		return estimateFiniteFloatJSONLen(f), openAIPatchBoundExact
 	case float64:
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			return 0, openAIPatchBoundUnsupported
 		}
-		return 24, openAIPatchBoundExact
+		return estimateFiniteFloatJSONLen(v), openAIPatchBoundExact
 	case string:
 		n, ok := jsonStringEncodedLen(v)
 		if !ok {
@@ -613,7 +615,21 @@ func estimateOpenAIPatchValueUpperBound(value any, depth int) (int64, openAIPatc
 	case json.RawMessage:
 		return estimateRawMessageUpperBound(v)
 	case []byte:
-		return estimateBase64JSONStringLen(int64(len(v)))
+		if len(v) == 0 {
+			return 4, openAIPatchBoundExact // "null" (encoding/json) or "" (sjson)
+		}
+		b64Len, kind := estimateBase64JSONStringLen(int64(len(v)))
+		if kind != openAIPatchBoundExact {
+			return 0, kind
+		}
+		strLen, ok := jsonBytesEncodedLen(v)
+		if !ok {
+			return 0, openAIPatchBoundOverflow
+		}
+		if strLen > b64Len {
+			return strLen, openAIPatchBoundExact
+		}
+		return b64Len, openAIPatchBoundExact
 	case []string:
 		if len(v) == 0 {
 			return 4, openAIPatchBoundExact // "null" or "[]"
@@ -785,6 +801,61 @@ func isValidJSONNumber(s string) bool {
 		}
 	}
 	return i == len(s)
+}
+
+// estimateFiniteFloatJSONLen computes a zero-allocation upper bound covering
+// both sjson's fixed-point FormatFloat(float64(v), 'f', -1, 64) (up to ~327
+// bytes for extreme exponents) and encoding/json's float formatting (<= 26
+// bytes, bounded by 32).
+func estimateFiniteFloatJSONLen(f float64) int64 {
+	var stackBuf [400]byte
+	n := int64(len(strconv.AppendFloat(stackBuf[:0], f, 'f', -1, 64)))
+	if n < 32 {
+		return 32
+	}
+	return n
+}
+
+// jsonBytesEncodedLen computes an upper bound on the byte length of
+// encoding/json.Marshal(string(v)) without allocating a string copy.
+func jsonBytesEncodedLen(v []byte) (int64, bool) {
+	total := int64(2) // surrounding quotes
+	for i := 0; i < len(v); {
+		b := v[i]
+		var add int64
+		if b < utf8.RuneSelf {
+			switch b {
+			case '"', '\\', '\b', '\f', '\n', '\r', '\t':
+				add = 2
+			case '<', '>', '&':
+				add = 6 // \u003c etc.
+			default:
+				if b < 0x20 {
+					add = 6 // \u00XX
+				} else {
+					add = 1
+				}
+			}
+			i++
+		} else {
+			r, size := utf8.DecodeRune(v[i:])
+			if r == utf8.RuneError && size == 1 {
+				// Invalid UTF-8 byte becomes \ufffd (or UTF-8 U+FFFD, <= 6 bytes).
+				add = 6
+			} else if r == '\u2028' || r == '\u2029' {
+				add = 6
+			} else {
+				add = int64(size)
+			}
+			i += size
+		}
+		var ok bool
+		total, ok = addInt64Checked(total, add)
+		if !ok {
+			return 0, false
+		}
+	}
+	return total, true
 }
 
 // jsonStringEncodedLen computes an upper bound (exact for valid UTF-8) on the
