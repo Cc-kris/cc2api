@@ -287,6 +287,31 @@ func ObservedUpstreamResponseModel(c *gin.Context) string {
 	return upstreamResponseModelObserverFromContext(c).Model()
 }
 
+type upstreamResponseModelSnapshot struct {
+	first    string
+	terminal string
+}
+
+func snapshotObservedOpenAIResponseModel(c *gin.Context) upstreamResponseModelSnapshot {
+	observer := upstreamResponseModelObserverFromContext(c)
+	if observer == nil {
+		return upstreamResponseModelSnapshot{}
+	}
+	return upstreamResponseModelSnapshot{
+		first:    observer.first,
+		terminal: observer.terminal,
+	}
+}
+
+func restoreObservedOpenAIResponseModel(c *gin.Context, snap upstreamResponseModelSnapshot) {
+	observer := upstreamResponseModelObserverFromContext(c)
+	if observer == nil {
+		return
+	}
+	observer.first = snap.first
+	observer.terminal = snap.terminal
+}
+
 // observeAnthropicResponseModel 从 Anthropic 响应体或 SSE data 里取 message.model / model。
 func observeAnthropicResponseModel(c *gin.Context, payload []byte) {
 	model := firstTrimmedGJSONString(payload, "message.model", "model")
