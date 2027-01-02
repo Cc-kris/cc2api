@@ -522,6 +522,10 @@ func TestStreamRawChatCompletions_V14_HealthySSEAndNonSSEBareJSONFallback(t *tes
 			{name: "dat_trailing_blank_json", body: "dat\n\n", contentType: "application/json"},
 			{name: "invalid_json_trailing_blank", body: "{\"id\":\n\n", contentType: "application/json"},
 			{name: "leading_whitespace_then_garbage_then_json", body: "  \ndat\n\n{}", contentType: "application/json"},
+			{name: "trailing_nbsp_invalid_json", body: "{}\u00a0", contentType: "application/json"},
+			{name: "leading_nbsp_invalid_json", body: "\u00a0{}", contentType: "application/json"},
+			{name: "leading_vtab_invalid_json", body: "\v{}", contentType: "application/json"},
+			{name: "trailing_formfeed_invalid_json", body: "{}\f", contentType: "application/json"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				rec := httptest.NewRecorder()

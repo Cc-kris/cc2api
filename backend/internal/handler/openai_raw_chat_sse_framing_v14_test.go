@@ -242,13 +242,14 @@ func TestOpenAIChatCompletions_V14_RawSSEFramingFaultInjection(t *testing.T) {
 		const emptyUsageChunk = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-5.4","choices":[],"usage":{}}`
 
 		for _, tc := range []struct {
-			name            string
-			body            string
-			readErr         error
-			cancelClientCtx bool
-			wantErrorFrame  bool
-			wantOps502      bool
-			wantBill        bool
+			name             string
+			body             string
+			readErr          error
+			cancelClientCtx  bool
+			cancelOnBodyClose bool
+			wantErrorFrame   bool
+			wantOps502       bool
+			wantBill         bool
 		}{
 			{
 				name:           "with_observed_usage_bills_once",
@@ -284,6 +285,24 @@ func TestOpenAIChatCompletions_V14_RawSSEFramingFaultInjection(t *testing.T) {
 				wantBill:        true,
 			},
 			{
+				name:              "post_service_close_client_cancel_with_usage_bills_once",
+				body:              deltaChunk + "\n\n" + observedUsageChunk + "\n\n",
+				readErr:           io.ErrUnexpectedEOF,
+				cancelOnBodyClose: true,
+				wantErrorFrame:    false,
+				wantOps502:        true,
+				wantBill:          true,
+			},
+			{
+				name:              "post_service_close_client_cancel_without_usage_skips_billing",
+				body:              deltaChunk + "\n\n",
+				readErr:           io.ErrUnexpectedEOF,
+				cancelOnBodyClose: true,
+				wantErrorFrame:    false,
+				wantOps502:        true,
+				wantBill:          false,
+			},
+			{
 				name:           "without_usage_skips_billing",
 				body:           deltaChunk + "\n\n",
 				readErr:        io.ErrUnexpectedEOF,
@@ -317,13 +336,19 @@ func TestOpenAIChatCompletions_V14_RawSSEFramingFaultInjection(t *testing.T) {
 				defer cancelReq()
 				var upstream service.HTTPUpstream
 				var upstreamCalls int
-				if tc.cancelClientCtx {
-					upstream = &v14CancelAfterBodyUpstream{
+				if tc.cancelClientCtx || tc.cancelOnBodyClose {
+					hookUpstream := &v14CancelAfterBodyUpstream{
 						body:     tc.body,
 						readErr:  tc.readErr,
-						onEnd:    cancelReq,
 						callHook: func() { upstreamCalls++ },
 					}
+					if tc.cancelClientCtx {
+						hookUpstream.onEnd = cancelReq
+					}
+					if tc.cancelOnBodyClose {
+						hookUpstream.onClose = cancelReq
+					}
+					upstream = hookUpstream
 				} else {
 					billingUpstream := newStreamBillingUpstream(map[int64][]streamBillingUpstreamStep{
 						accountID: {{body: tc.body, readErr: tc.readErr}},
@@ -368,7 +393,7 @@ func TestOpenAIChatCompletions_V14_RawSSEFramingFaultInjection(t *testing.T) {
 
 				h.ChatCompletions(c)
 
-				if tc.cancelClientCtx {
+				if tc.cancelClientCtx || tc.cancelOnBodyClose {
 					require.Equal(t, 1, upstreamCalls)
 				}
 				require.Equal(t, http.StatusOK, rec.Code)
@@ -413,6 +438,7 @@ type v14CancelAfterBodyUpstream struct {
 	body     string
 	readErr  error
 	onEnd    func()
+	onClose  func()
 	callHook func()
 }
 
@@ -423,7 +449,7 @@ func (u *v14CancelAfterBodyUpstream) Do(_ *http.Request, _ string, _ int64, _ in
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "X-Request-Id": []string{"upstream-req"}},
-		Body:       &v14CancelAfterBodyReader{reader: strings.NewReader(u.body), err: u.readErr, onEnd: u.onEnd},
+		Body:       &v14CancelAfterBodyReader{reader: strings.NewReader(u.body), err: u.readErr, onEnd: u.onEnd, onClose: u.onClose},
 	}, nil
 }
 
@@ -432,9 +458,10 @@ func (u *v14CancelAfterBodyUpstream) DoWithTLS(req *http.Request, proxyURL strin
 }
 
 type v14CancelAfterBodyReader struct {
-	reader *strings.Reader
-	err    error
-	onEnd  func()
+	reader  *strings.Reader
+	err     error
+	onEnd   func()
+	onClose func()
 }
 
 func (r *v14CancelAfterBodyReader) Read(p []byte) (int, error) {
@@ -450,4 +477,9 @@ func (r *v14CancelAfterBodyReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (r *v14CancelAfterBodyReader) Close() error { return nil }
+func (r *v14CancelAfterBodyReader) Close() error {
+	if r.onClose != nil {
+		r.onClose()
+	}
+	return nil
+}

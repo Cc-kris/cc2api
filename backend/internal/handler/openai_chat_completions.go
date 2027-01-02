@@ -378,34 +378,37 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				clientCanceled := c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled)
 				if (!isClassifiedStreamErr && isGatewayClientCanceled(c, err)) || (isClassifiedStreamErr && clientCanceled) {
 					markGatewayClientCanceledStatus(c)
-					return
-				}
-				if !service.ShouldSkipOpenAISchedulerFailureReport(err) {
-					h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, forwardModel, result), false, nil)
-				}
-				if streamCode, wroteStreamFallback, handled := h.handleOpenAIUpstreamStreamReadError(c, err, streamStarted); handled {
-					reqLog.Warn("openai_chat_completions.forward_failed",
-						zap.Int64("account_id", account.ID),
-						zap.String("error_code", streamCode),
-						zap.Bool("fallback_error_response_written", wroteStreamFallback),
-						zap.Error(err),
-					)
 					if !result.HasObservedBillableUsage() {
 						return
 					}
 				} else {
-					upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
-					wroteFallback := false
-					if !upstreamErrorAlreadyCommunicated {
-						wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
+					if !service.ShouldSkipOpenAISchedulerFailureReport(err) {
+						h.gatewayService.ReportOpenAIAccountScheduleResultWithModel(account.ID, openAIScheduleReportModel(account, forwardModel, result), false, nil)
 					}
-					reqLog.Warn("openai_chat_completions.forward_failed",
-						zap.Int64("account_id", account.ID),
-						zap.Bool("fallback_error_response_written", wroteFallback),
-						zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
-						zap.Error(err),
-					)
-					return
+					if streamCode, wroteStreamFallback, handled := h.handleOpenAIUpstreamStreamReadError(c, err, streamStarted); handled {
+						reqLog.Warn("openai_chat_completions.forward_failed",
+							zap.Int64("account_id", account.ID),
+							zap.String("error_code", streamCode),
+							zap.Bool("fallback_error_response_written", wroteStreamFallback),
+							zap.Error(err),
+						)
+						if !result.HasObservedBillableUsage() {
+							return
+						}
+					} else {
+						upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+						wroteFallback := false
+						if !upstreamErrorAlreadyCommunicated {
+							wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
+						}
+						reqLog.Warn("openai_chat_completions.forward_failed",
+							zap.Int64("account_id", account.ID),
+							zap.Bool("fallback_error_response_written", wroteFallback),
+							zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
+							zap.Error(err),
+						)
+						return
+					}
 				}
 			}
 		}

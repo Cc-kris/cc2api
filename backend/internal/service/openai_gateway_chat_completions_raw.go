@@ -544,7 +544,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 		switch mode {
 		case openAIRawStreamModeUndecided:
-			if strings.TrimSpace(line) == "" {
+			if strings.Trim(line, " \t\r\n") == "" {
 				docRawBytes += rawLineBytes
 				if docRawBytes > docMaxBytes {
 					docTooLarge = true
@@ -745,14 +745,15 @@ func isOpenAIRawSSEContentType(contentType string) bool {
 }
 
 func isOpenAIRawValidJSONPayload(lines []string) bool {
-	joined := strings.TrimSpace(strings.Join(lines, "\n"))
-	if len(joined) == 0 {
+	joined := strings.Join(lines, "\n")
+	trimmed := strings.Trim(joined, " \t\r\n")
+	if len(trimmed) == 0 {
 		return false
 	}
-	if joined[0] != '{' && joined[0] != '[' {
+	if trimmed[0] != '{' && trimmed[0] != '[' {
 		return false
 	}
-	return gjson.Valid(joined)
+	return json.Valid([]byte(joined))
 }
 
 // ensureOpenAIChatStreamUsage 确保 raw Chat Completions 流式请求会让上游返回 usage。
