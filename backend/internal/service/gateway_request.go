@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"regexp"
 	"sort"
@@ -78,6 +79,120 @@ type SessionContext struct {
 // 1. 在 Handler 层统一调用 ParseGatewayRequest 一次性解析
 // 2. 将解析结果 ParsedRequest 传递给 Service 层
 // 3. 避免重复 json.Unmarshal，减少 CPU 和内存开销
+type jsonRange struct {
+	start int
+	end   int
+	raw   []byte
+}
+
+func missingJSONRange() jsonRange {
+	return jsonRange{start: -1, end: -1}
+}
+
+func makeJSONRange(body []byte, r gjson.Result) jsonRange {
+	if !r.Exists() {
+		return missingJSONRange()
+	}
+	if r.Index > 0 {
+		end := r.Index + len(r.Raw)
+		if end <= len(body) {
+			return jsonRange{start: r.Index, end: end}
+		}
+	}
+	return jsonRange{start: -1, end: -1, raw: []byte(r.Raw)}
+}
+
+func (r jsonRange) slice(body []byte) []byte {
+	if r.start >= 0 && r.end >= r.start && r.end <= len(body) {
+		return body[r.start:r.end]
+	}
+	if len(r.raw) > 0 {
+		return r.raw
+	}
+	return nil
+}
+
+// RequestBodyRef wraps a borrowed immutable request body alongside an optional
+// cached parse snapshot. Callers must replace the body rather than modify its
+// backing storage while any request or attempt still borrows it.
+type RequestBodyRef struct {
+	data   []byte
+	parsed *gatewayRequestBodyState
+}
+
+// NewRequestBodyRef borrows immutable data. Callers must replace the body rather
+// than modify its backing storage while any request or attempt still borrows it.
+func NewRequestBodyRef(data []byte) *RequestBodyRef {
+	return &RequestBodyRef{data: data}
+}
+
+// Bytes returns a read-only view; use Replace to invalidate parsed state.
+func (b *RequestBodyRef) Bytes() []byte {
+	if b == nil {
+		return nil
+	}
+	return b.data
+}
+
+// Replace updates the borrowed byte slice and invalidates any cached snapshot.
+func (b *RequestBodyRef) Replace(data []byte) {
+	if b == nil {
+		return
+	}
+	b.data = data
+	// Even replacing with the same slice invalidates the snapshot. Callers may
+	// have reused storage after releasing its previous immutable view.
+	b.parsed = nil
+}
+
+// gatewayRequestBodySeed keys body fingerprints for this process only.
+var gatewayRequestBodySeed = maphash.MakeSeed()
+
+// gatewayRequestBodyState is an immutable snapshot of a successful parse. It
+// owns scalar strings and stores only offsets for large fields, so sharing it
+// between attempts cannot retain an old request body or mutable request state.
+type gatewayRequestBodyState struct {
+	model, metadataUserID, outputEffort, speed string
+	stream, hasSystem, thinkingEnabled         bool
+	maxTokens                                  int
+	protocol                                   string
+	systemRange, messagesRange, inputRange     jsonRange
+	system                                     any
+	messages                                   []any
+	fingerprint                                uint64
+}
+
+func cloneGatewayJSONValue(v any) any {
+	switch typed := v.(type) {
+	case nil, bool, string, float64, int, int64, json.Number:
+		return typed
+	case []any:
+		return cloneGatewayJSONSlice(typed)
+	case map[string]any:
+		if typed == nil {
+			return nil
+		}
+		out := make(map[string]any, len(typed))
+		for k, elem := range typed {
+			out[k] = cloneGatewayJSONValue(elem)
+		}
+		return out
+	default:
+		return typed
+	}
+}
+
+func cloneGatewayJSONSlice(src []any) []any {
+	if src == nil {
+		return nil
+	}
+	out := make([]any, len(src))
+	for i, elem := range src {
+		out[i] = cloneGatewayJSONValue(elem)
+	}
+	return out
+}
+
 type ParsedRequest struct {
 	Body            []byte          // 原始请求体（保留用于转发）
 	InputRaw        []byte          // Responses input 原始 JSON，用于 session hash 锚定
@@ -99,6 +214,180 @@ type ParsedRequest struct {
 	// OnUpstreamAccepted 上游接受请求后立即调用（用于提前释放串行锁）
 	// 流式请求在收到 2xx 响应头后调用，避免持锁等流完成
 	OnUpstreamAccepted func()
+
+	protocol      string
+	systemRange   jsonRange
+	messagesRange jsonRange
+	inputRange    jsonRange
+	bodyRef       *RequestBodyRef
+}
+
+func (p *ParsedRequest) SystemRaw() []byte {
+	if p == nil {
+		return nil
+	}
+	return p.systemRange.slice(p.Body)
+}
+
+func (p *ParsedRequest) MessagesRaw() []byte {
+	if p == nil {
+		return nil
+	}
+	return p.messagesRange.slice(p.Body)
+}
+
+func clearGatewayRequestDerivedState(p *ParsedRequest) {
+	if p == nil {
+		return
+	}
+	p.Model = ""
+	p.Stream = false
+	p.MetadataUserID = ""
+	p.System = nil
+	p.Messages = nil
+	p.HasSystem = false
+	p.ThinkingEnabled = false
+	p.OutputEffort = ""
+	p.Speed = ""
+	p.MaxTokens = 0
+	p.InputRaw = nil
+	p.systemRange = missingJSONRange()
+	p.messagesRange = missingJSONRange()
+	p.inputRange = missingJSONRange()
+}
+
+func (p *ParsedRequest) saveBodyState() {
+	if p == nil {
+		return
+	}
+	if p.bodyRef == nil {
+		p.bodyRef = NewRequestBodyRef(p.Body)
+	} else {
+		p.bodyRef.data = p.Body
+	}
+	p.bodyRef.parsed = &gatewayRequestBodyState{
+		model: p.Model, metadataUserID: p.MetadataUserID, outputEffort: p.OutputEffort, speed: p.Speed,
+		stream: p.Stream, hasSystem: p.HasSystem, thinkingEnabled: p.ThinkingEnabled, maxTokens: p.MaxTokens,
+		protocol: p.protocol, systemRange: p.systemRange, messagesRange: p.messagesRange, inputRange: p.inputRange,
+		system:      cloneGatewayJSONValue(p.System),
+		messages:    cloneGatewayJSONSlice(p.Messages),
+		fingerprint: maphash.Bytes(gatewayRequestBodySeed, p.Body),
+	}
+}
+
+func (p *ParsedRequest) restoreBodyState(state *gatewayRequestBodyState) {
+	p.Model, p.MetadataUserID, p.OutputEffort, p.Speed = state.model, state.metadataUserID, state.outputEffort, state.speed
+	p.Stream, p.HasSystem, p.ThinkingEnabled, p.MaxTokens = state.stream, state.hasSystem, state.thinkingEnabled, state.maxTokens
+	p.protocol = state.protocol
+	p.systemRange, p.messagesRange, p.inputRange = state.systemRange, state.messagesRange, state.inputRange
+	p.InputRaw = state.inputRange.slice(p.Body)
+	p.System = cloneGatewayJSONValue(state.system)
+	p.Messages = cloneGatewayJSONSlice(state.messages)
+}
+
+func (p *ParsedRequest) reusableBodyState(data []byte) *gatewayRequestBodyState {
+	if p == nil || p.bodyRef == nil || p.bodyRef.parsed == nil || p.bodyRef.parsed.protocol != p.protocol {
+		return nil
+	}
+	current := p.bodyRef.Bytes()
+	// Identity alone would trust the immutable borrowing contract. The content
+	// fingerprint also catches in-place edits of shared storage, which then
+	// reparse as before; it costs one hash pass instead of a full parse.
+	if len(data) == 0 || len(data) != len(current) || &data[0] != &current[0] ||
+		len(p.Body) != len(current) || &p.Body[0] != &current[0] ||
+		maphash.Bytes(gatewayRequestBodySeed, data) != p.bodyRef.parsed.fingerprint {
+		return nil
+	}
+	return p.bodyRef.parsed
+}
+
+// CloneForBody returns an independent ParsedRequest for an attempt body,
+// reusing the immutable parse snapshot when body identity and content match.
+func (p *ParsedRequest) CloneForBody(body []byte) (*ParsedRequest, error) {
+	if p == nil {
+		return nil, fmt.Errorf("parse request: empty request")
+	}
+	clone := *p
+	clone.Body = body
+	clone.bodyRef = NewRequestBodyRef(body)
+	clone.OnUpstreamAccepted = nil
+	if state := p.reusableBodyState(body); state != nil {
+		clone.bodyRef.parsed = state
+		// Restore derived fields just as reparsing would; callers can have
+		// temporarily overridden exported fields such as Model for routing.
+		clone.restoreBodyState(state)
+		return &clone, nil
+	}
+	if err := parseGatewayRequestInto(&clone, body, clone.protocol); err != nil {
+		return nil, err
+	}
+	return &clone, nil
+}
+
+// ReplaceBody refreshes parsed metadata for data, reusing the immutable parse
+// snapshot when slice identity and maphash content fingerprint still match.
+func (p *ParsedRequest) ReplaceBody(data []byte) error {
+	if p == nil {
+		return fmt.Errorf("parse request: empty request")
+	}
+	if state := p.reusableBodyState(data); state != nil {
+		p.Body = data
+		p.restoreBodyState(state)
+		return nil
+	}
+	if p.bodyRef == nil {
+		p.bodyRef = NewRequestBodyRef(data)
+	} else {
+		p.bodyRef.Replace(data)
+	}
+	p.Body = data
+	return parseGatewayRequestInto(p, data, p.protocol)
+}
+
+// SyncRawBody replaces Body and synchronizes bodyRef and raw field offsets
+// without re-running ingress-only model normalization or Haiku 5.5 validation,
+// ensuring post-routing or wire-body updates never retain stale body references
+// or misaligned raw slices.
+func (p *ParsedRequest) SyncRawBody(data []byte) {
+	if p == nil {
+		return
+	}
+	p.Body = data
+	if p.bodyRef == nil {
+		p.bodyRef = NewRequestBodyRef(data)
+	} else {
+		p.bodyRef.Replace(data)
+	}
+	p.systemRange = missingJSONRange()
+	p.messagesRange = missingJSONRange()
+	p.inputRange = missingJSONRange()
+	p.InputRaw = nil
+	if !gjson.ValidBytes(data) {
+		return
+	}
+	jsonStr := openAIWSPayloadStringView(data)
+	if p.protocol == "responses" {
+		if input := gjson.Get(jsonStr, "input"); input.Exists() {
+			p.inputRange = makeJSONRange(data, input)
+			p.InputRaw = p.inputRange.slice(data)
+		}
+	}
+	switch p.protocol {
+	case domain.PlatformGemini:
+		if sysParts := gjson.Get(jsonStr, "systemInstruction.parts"); sysParts.Exists() && sysParts.IsArray() {
+			p.systemRange = makeJSONRange(data, sysParts)
+		}
+		if contents := gjson.Get(jsonStr, "contents"); contents.Exists() && contents.IsArray() {
+			p.messagesRange = makeJSONRange(data, contents)
+		}
+	default:
+		if sys := gjson.Get(jsonStr, "system"); sys.Exists() {
+			p.systemRange = makeJSONRange(data, sys)
+		}
+		if msgs := gjson.Get(jsonStr, "messages"); msgs.Exists() && msgs.IsArray() {
+			p.messagesRange = makeJSONRange(data, msgs)
+		}
+	}
 }
 
 // ReleaseParsedObjectGraph drops decoded request subtrees after synchronous forwarding is complete.
@@ -109,6 +398,9 @@ func (p *ParsedRequest) ReleaseParsedObjectGraph() {
 	}
 	p.System = nil
 	p.Messages = nil
+	if p.bodyRef != nil {
+		p.bodyRef.parsed = nil
+	}
 }
 
 // NormalizeSessionUserAgent reduces UA noise for sticky-session and digest hashing.
@@ -165,10 +457,34 @@ func normalizeClaudeCodeLongContextModel(model string) string {
 // protocol 指定请求协议格式（domain.PlatformAnthropic / domain.PlatformGemini），
 // 不同协议使用不同的 system/messages 字段名。
 func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
+	parsed := &ParsedRequest{
+		Body:     body,
+		protocol: protocol,
+		bodyRef:  NewRequestBodyRef(body),
+	}
+	if err := parseGatewayRequestInto(parsed, body, protocol); err != nil {
+		return nil, err
+	}
+	return parsed, nil
+}
+
+func parseGatewayRequestInto(parsed *ParsedRequest, body []byte, protocol string) error {
+	if parsed == nil {
+		return fmt.Errorf("empty request body")
+	}
+	clearGatewayRequestDerivedState(parsed)
+	parsed.protocol = protocol
+	parsed.Body = body
+	if parsed.bodyRef == nil {
+		parsed.bodyRef = NewRequestBodyRef(body)
+	} else {
+		parsed.bodyRef.Replace(body)
+	}
+
 	// 保持与旧实现一致：请求体必须是合法 JSON。
 	// 注意：gjson.GetBytes 对非法 JSON 不会报错，因此需要显式校验。
 	if !gjson.ValidBytes(body) {
-		return nil, DescribeInvalidJSON(body)
+		return DescribeInvalidJSON(body)
 	}
 
 	// 性能：
@@ -176,22 +492,13 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 	// - 这里将 body 通过 unsafe 零拷贝视为 string，仅在本函数内使用，且 body 不会被修改。
 	jsonStr := *(*string)(unsafe.Pointer(&body))
 
-	parsed := &ParsedRequest{
-		Body: body,
-	}
-	if protocol == "responses" {
-		if input := gjson.Get(jsonStr, "input"); input.Exists() {
-			parsed.InputRaw = sliceRawFromBody(body, input)
-		}
-	}
-
 	// --- gjson 提取简单字段（避免完整 Unmarshal） ---
 
 	// model: 需要严格类型校验，非 string 返回错误
 	modelResult := gjson.Get(jsonStr, "model")
 	if modelResult.Exists() {
 		if modelResult.Type != gjson.String {
-			return nil, fmt.Errorf("invalid model field type")
+			return fmt.Errorf("invalid model field type")
 		}
 		// Clone: gjson returns a substring that aliases body, and the usage records keep
 		// Model after the request ends, which would pin the whole request body in memory.
@@ -200,19 +507,24 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 			normalized := normalizeClaudeCodeLongContextModel(parsed.Model)
 			if normalized != parsed.Model {
 				parsed.Model = normalized
-				parsed.Body, _ = sjson.SetBytes(body, "model", normalized)
+				if updated, err := sjson.SetBytes(body, "model", normalized); err == nil {
+					body = updated
+					parsed.Body = body
+					parsed.bodyRef = NewRequestBodyRef(body)
+					jsonStr = *(*string)(unsafe.Pointer(&body))
+				}
 			}
 		}
 	}
 	if err := ValidateHaiku55Request(body, parsed.Model); err != nil {
-		return nil, err
+		return err
 	}
 
 	// stream: 需要严格类型校验，非 bool 返回错误
 	streamResult := gjson.Get(jsonStr, "stream")
 	if streamResult.Exists() {
 		if streamResult.Type != gjson.True && streamResult.Type != gjson.False {
-			return nil, fmt.Errorf("invalid stream field type")
+			return fmt.Errorf("invalid stream field type")
 		}
 		parsed.Stream = streamResult.Bool()
 	}
@@ -244,6 +556,13 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 		}
 	}
 
+	if protocol == "responses" {
+		if input := gjson.Get(jsonStr, "input"); input.Exists() {
+			parsed.inputRange = makeJSONRange(body, input)
+			parsed.InputRaw = parsed.inputRange.slice(body)
+		}
+	}
+
 	// --- system/messages 提取 ---
 	// 避免把整个 body Unmarshal 到 map（会产生大量 map/接口分配）。
 	// 使用 gjson 抽取目标字段的 Raw，再对该子树进行 Unmarshal。
@@ -252,17 +571,21 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 	case domain.PlatformGemini:
 		// Gemini 原生格式: systemInstruction.parts / contents
 		if sysParts := gjson.Get(jsonStr, "systemInstruction.parts"); sysParts.Exists() && sysParts.IsArray() {
+			parsed.systemRange = makeJSONRange(body, sysParts)
 			var parts []any
-			if err := json.Unmarshal(sliceRawFromBody(body, sysParts), &parts); err != nil {
-				return nil, err
+			if err := json.Unmarshal(parsed.systemRange.slice(body), &parts); err != nil {
+				clearGatewayRequestDerivedState(parsed)
+				return err
 			}
 			parsed.System = parts
 		}
 
 		if contents := gjson.Get(jsonStr, "contents"); contents.Exists() && contents.IsArray() {
+			parsed.messagesRange = makeJSONRange(body, contents)
 			var msgs []any
-			if err := json.Unmarshal(sliceRawFromBody(body, contents), &msgs); err != nil {
-				return nil, err
+			if err := json.Unmarshal(parsed.messagesRange.slice(body), &msgs); err != nil {
+				clearGatewayRequestDerivedState(parsed)
+				return err
 			}
 			parsed.Messages = msgs
 		}
@@ -272,31 +595,37 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 		// 以避免客户端传 null 时被默认 system 误注入。
 		if sys := gjson.Get(jsonStr, "system"); sys.Exists() {
 			parsed.HasSystem = true
+			parsed.systemRange = makeJSONRange(body, sys)
 			switch sys.Type {
 			case gjson.Null:
 				parsed.System = nil
 			case gjson.String:
-				// 与 encoding/json 的 Unmarshal 行为一致：返回解码后的字符串。
-				parsed.System = sys.String()
+				// 与 encoding/json 的 Unmarshal 行为一致：返回解码后的独立字符串副本，
+				// 避免零拷贝视图钉住多 MB 请求体底层数组。
+				parsed.System = strings.Clone(sys.String())
 			default:
 				var system any
-				if err := json.Unmarshal(sliceRawFromBody(body, sys), &system); err != nil {
-					return nil, err
+				if err := json.Unmarshal(parsed.systemRange.slice(body), &system); err != nil {
+					clearGatewayRequestDerivedState(parsed)
+					return err
 				}
 				parsed.System = system
 			}
 		}
 
 		if msgs := gjson.Get(jsonStr, "messages"); msgs.Exists() && msgs.IsArray() {
+			parsed.messagesRange = makeJSONRange(body, msgs)
 			var messages []any
-			if err := json.Unmarshal(sliceRawFromBody(body, msgs), &messages); err != nil {
-				return nil, err
+			if err := json.Unmarshal(parsed.messagesRange.slice(body), &messages); err != nil {
+				clearGatewayRequestDerivedState(parsed)
+				return err
 			}
 			parsed.Messages = messages
 		}
 	}
 
-	return parsed, nil
+	parsed.saveBodyState()
+	return nil
 }
 
 // sliceRawFromBody 返回 Result.Raw 对应的原始字节切片。

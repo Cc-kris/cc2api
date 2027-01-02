@@ -322,7 +322,7 @@ func TestV13R32_RawPatchEscapedPathAndImageBillingFromBody(t *testing.T) {
 		view := newOpenAIRequestView([]byte(`{"metadata":{"user.id":"old"}}`))
 		view.MarkPatchSet(`metadata.user\.id`, "new")
 		require.False(t, view.HasPatches())
-		_, err := view.ApplyPatches()
+		_, err := view.ApplyPatches(context.Background())
 		require.Error(t, err)
 	})
 
@@ -356,7 +356,7 @@ func BenchmarkOpenAIResponses_LargeInputRawPatch(b *testing.B) {
 				view := newOpenAIRequestView(body)
 				view.MarkPatchSet("instructions", "You are a helpful coding assistant.")
 				view.MarkPatchSet("reasoning.effort", "none")
-				patched, err := view.ApplyPatches()
+				patched, err := view.ApplyPatches(context.Background())
 				if err != nil {
 					b.Fatalf("apply OpenAI raw patch failed: %v", err)
 				}

@@ -20,6 +20,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -851,20 +852,21 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}()
 			return h.gatewayService.Forward(c.Request.Context(), c, account, attemptBody)
 		}()
-		var cyberBlockBodyHTTP []byte
-		if service.GetOpsCyberPolicy(c) != nil {
-			cyberBlockBodyHTTP = sessionHashBody
-		}
-		h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, cyberBlockBodyHTTP, channelMapping.ToUsageFields(reqModel, ""), service.HashUsageRequestPayload(body))
-		forwardDurationMs := time.Since(forwardStart).Milliseconds()
-		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
-		responseLatencyMs := forwardDurationMs
-		if upstreamLatencyMs > 0 && forwardDurationMs > upstreamLatencyMs {
-			responseLatencyMs = forwardDurationMs - upstreamLatencyMs
-		}
-		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, responseLatencyMs)
-		if err == nil && result != nil && result.FirstTokenMs != nil {
-			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
+		if h.finalizeResponsesForwardAttempt(
+			c,
+			apiKey,
+			account,
+			subscription,
+			reqModel,
+			sessionHashBody,
+			body,
+			channelMapping.ToUsageFields(reqModel, ""),
+			forwardStart,
+			result,
+			err,
+			streamStarted,
+		) {
+			return
 		}
 		if err != nil {
 			if account.IsGrokOAuth() && c.Request.Context().Err() != nil {
@@ -1395,6 +1397,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, responseLatencyMs)
 		if err == nil && result != nil && result.FirstTokenMs != nil {
 			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
+		}
+		if h.handleForwardRequestBodyMemoryOverload(c, err, streamStarted) {
+			return
 		}
 		var chatStreamFailure *service.MessagesChatStreamIncompleteError
 		if err != nil {
@@ -3762,6 +3767,9 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 		bridgeCyberBlockBody = body
 	}
 	h.recordCyberPolicyIfMarked(c, apiKey, account, bridgeSubscription, requestedModel, err != nil, bridgeCyberBlockBody, channelMappingWS.ToUsageFields(requestedModel, ""), service.HashUsageRequestPayload(body))
+	if errors.Is(err, pkghttputil.ErrRequestBodyMemoryBudget) {
+		h.handleForwardRequestBodyMemoryOverload(fallbackCtx, err, false)
+	}
 	if err != nil {
 		// Check BOTH original err AND context.Cause(ctx) BEFORE relaying any
 		// error body or mutating failover state so the handler remains the
@@ -4528,6 +4536,61 @@ func (h *OpenAIGatewayHandler) mapUpstreamError(statusCode int) (int, string, st
 	default:
 		return http.StatusBadGateway, "upstream_error", "Upstream request failed"
 	}
+}
+
+// finalizeResponsesForwardAttempt runs common post-attempt audit and latency
+// bookkeeping before checking for local request-body memory overload, so cyber
+// policy marks and response latency are never dropped on 503 early exit.
+func (h *OpenAIGatewayHandler) finalizeResponsesForwardAttempt(
+	c *gin.Context,
+	apiKey *service.APIKey,
+	account *service.Account,
+	subscription *service.UserSubscription,
+	reqModel string,
+	sessionHashBody []byte,
+	body []byte,
+	channelFields service.ChannelUsageFields,
+	forwardStart time.Time,
+	result *service.OpenAIForwardResult,
+	err error,
+	streamStarted bool,
+) bool {
+	var cyberBlockBodyHTTP []byte
+	if service.GetOpsCyberPolicy(c) != nil {
+		cyberBlockBodyHTTP = sessionHashBody
+	}
+	h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, cyberBlockBodyHTTP, channelFields, service.HashUsageRequestPayload(body))
+	forwardDurationMs := time.Since(forwardStart).Milliseconds()
+	upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
+	responseLatencyMs := forwardDurationMs
+	if upstreamLatencyMs > 0 && forwardDurationMs > upstreamLatencyMs {
+		responseLatencyMs = forwardDurationMs - upstreamLatencyMs
+	}
+	service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, responseLatencyMs)
+	if err == nil && result != nil && result.FirstTokenMs != nil {
+		service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
+	}
+	return h.handleForwardRequestBodyMemoryOverload(c, err, streamStarted)
+}
+
+// handleForwardRequestBodyMemoryOverload ends a request when rewriting exhausts
+// local buffering capacity, without retrying or penalizing the upstream account.
+func (h *OpenAIGatewayHandler) handleForwardRequestBodyMemoryOverload(c *gin.Context, err error, streamStarted bool) bool {
+	if !errors.Is(err, pkghttputil.ErrRequestBodyMemoryBudget) {
+		return false
+	}
+	// Stop compact heartbeats before inspecting or writing the response headers.
+	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
+		streamStarted = true
+	}
+	streamStarted = streamStarted || c.Writer.Written()
+	if !c.Writer.Written() {
+		c.Header("Retry-After", "1")
+	}
+	h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "service_unavailable",
+		"Request body buffering capacity is exhausted; retry later", streamStarted)
+	c.Abort()
+	return true
 }
 
 // handleStreamingAwareError handles errors that may occur after streaming has started

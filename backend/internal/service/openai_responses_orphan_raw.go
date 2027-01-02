@@ -9,6 +9,9 @@ import (
 // sanitizeOpenAIResponsesOrphanToolOutputsBody keeps unchanged items as raw
 // spans and rebuilds input once only when an orphan output is present.
 func sanitizeOpenAIResponsesOrphanToolOutputsBody(body []byte) ([]byte, bool, error) {
+	if !openAIResponsesInputMayNeedOrphanCleanupWithOptions(body, false) {
+		return body, false, nil
+	}
 	root := parseRawJSONView(body)
 	input := root.Get("input")
 	if !input.IsArray() {
