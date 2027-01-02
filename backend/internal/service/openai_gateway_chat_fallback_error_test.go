@@ -86,4 +86,36 @@ func TestChatFallbackTruncatedEOFNeverSynthesizesTerminal(t *testing.T) {
 		require.ErrorContains(t, err, "missing terminal event")
 		require.NotContains(t, w.Body.String(), "message_stop")
 	})
+
+	t.Run("messages_chat_fallback_unclosed_usage_without_blank_line_fails", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		unclosedUsage := partial + `data: {"id":"chatcmpl_trunc","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}`
+		resp := &http.Response{
+			Header: http.Header{},
+			Body:   io.NopCloser(strings.NewReader(unclosedUsage)),
+		}
+
+		_, err := (&OpenAIGatewayService{}).handleAnthropicFromRawChatCompletionsStream(
+			resp, c, "claude-test", "claude-test", "provider-model", time.Now(),
+		)
+		require.ErrorContains(t, err, "missing terminal event")
+		require.NotContains(t, w.Body.String(), "message_stop")
+	})
+
+	t.Run("messages_chat_fallback_early_usage_then_truncated_delta_fails", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		earlyUsageThenDelta := `data: {"id":"chatcmpl_trunc","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":0}}` + "\n\n" + partial
+		resp := &http.Response{
+			Header: http.Header{},
+			Body:   io.NopCloser(strings.NewReader(earlyUsageThenDelta)),
+		}
+
+		_, err := (&OpenAIGatewayService{}).handleAnthropicFromRawChatCompletionsStream(
+			resp, c, "claude-test", "claude-test", "provider-model", time.Now(),
+		)
+		require.ErrorContains(t, err, "missing terminal event")
+		require.NotContains(t, w.Body.String(), "message_stop")
+	})
 }

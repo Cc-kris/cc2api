@@ -5921,11 +5921,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 
 	// Commit attempt-local wire bytes only after receiving a successful upstream response.
-	prevModel, prevOutputEffort, prevSpeed := parsed.Model, parsed.OutputEffort, parsed.Speed
-	if err := parsed.ReplaceBody(acceptedWireBody); err != nil {
-		parsed.SyncRawBody(acceptedWireBody)
-		parsed.Model, parsed.OutputEffort, parsed.Speed = prevModel, prevOutputEffort, prevSpeed
-	}
+	// SyncRawBody keeps parsed.Body, bodyRef, and raw field offsets aligned without
+	// overwriting inbound scalar fields (parsed.Model, OutputEffort, Speed) or
+	// re-materializing System/Messages right before ReleaseParsedObjectGraph drops them.
+	parsed.SyncRawBody(acceptedWireBody)
 
 	// 处理正常响应
 

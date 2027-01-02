@@ -1076,6 +1076,9 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 	var firstTokenMs *int
 	finishReason := ""
 	sawInvalidOrError := false
+	sawClosedUsage := false
+	pendingUsageInEvent := false
+	unclosedEvent := false
 	startSize := c.Writer.Size()
 	resultWithUsage := func() *OpenAIForwardResult {
 		terminalEvent := ""
@@ -1168,6 +1171,15 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 		if !ok {
 			break
 		}
+		if strings.TrimRight(line, "\r\n") == "" {
+			if pendingUsageInEvent && !sawInvalidOrError {
+				sawClosedUsage = true
+			}
+			pendingUsageInEvent = false
+			unclosedEvent = false
+			continue
+		}
+		unclosedEvent = true
 		trimmedLine := strings.TrimSpace(line)
 		payload, ok := extractOpenAISSEDataLine(trimmedLine)
 		if !ok {
@@ -1181,6 +1193,7 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 		}
 		if payload == "[DONE]" {
 			stream.sawTerminal = true
+			unclosedEvent = false
 			break
 		}
 		if isOpenAIChatSSEErrorPayload(payload) {
@@ -1210,7 +1223,14 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 				chunk.Usage = nil
 			} else {
 				usage = next
+				if usage.hasObservedTokens() {
+					pendingUsageInEvent = true
+				}
 			}
+		} else if len(chunk.Choices) > 0 {
+			// A subsequent generation delta invalidates any earlier usage-only snapshot
+			// as a terminal marker if the stream later truncates mid-generation.
+			sawClosedUsage = false
 		}
 		if stream.clientDisconnected {
 			// Keep billing metadata, but do not accumulate text or tool arguments
@@ -1227,7 +1247,8 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 	if err := stream.readErr; err != nil && !errors.Is(err, io.EOF) {
 		return incomplete(fmt.Errorf("read chat completions stream: %w", err))
 	}
-	if !stream.clientDisconnected && !stream.sawTerminal && finishReason == "" {
+	hasClosedUsageTerminal := sawClosedUsage && !unclosedEvent && !sawInvalidOrError
+	if !stream.clientDisconnected && !stream.sawTerminal && finishReason == "" && !hasClosedUsageTerminal {
 		return incomplete(errors.New("missing terminal event"))
 	}
 	if !stream.sawTerminal {
