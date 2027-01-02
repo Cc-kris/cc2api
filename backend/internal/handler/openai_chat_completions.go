@@ -374,7 +374,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					reqLog.Warn("openai_chat_completions.upstream_failover_switching", failoverSwitchFields...)
 					continue
 				}
-				if isGatewayClientCanceled(c, err) {
+				_, _, isClassifiedStreamErr := service.OpenAIUpstreamStreamReadErrorDetails(err)
+				clientCanceled := c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled)
+				if (!isClassifiedStreamErr && isGatewayClientCanceled(c, err)) || (isClassifiedStreamErr && clientCanceled) {
 					markGatewayClientCanceledStatus(c)
 					return
 				}

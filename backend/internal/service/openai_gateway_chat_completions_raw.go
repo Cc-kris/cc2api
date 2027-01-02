@@ -420,7 +420,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
-	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, scanSSELinesPreservingEndings))
 
 	var usage OpenAIUsage
 	var tierObserver openAIResponseServiceTierObserver
@@ -432,12 +432,13 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	refusalDetector := newOpenAIChatSilentRefusalDetector()
 	requireUsage := requiresBillableGrokChatUsage(account, originalModel, billingModel, upstreamModel, channelRequestedModelFromGin(c))
 	var terminal openAIRawStreamTerminalState
-	sseMode := isOpenAIRawSSEContentType(resp.Header.Get("Content-Type"))
-	sawSSEStream := false
-	bareJSONDocMode := false
-	bareJSONDocBytes := int64(0)
-	bareJSONDocMaxBytes := resolveUpstreamResponseReadLimit(s.cfg)
-	bareJSONTooLarge := false
+	mode := openAIRawStreamModeUndecided
+	if isOpenAIRawSSEContentType(resp.Header.Get("Content-Type")) {
+		mode = openAIRawStreamModeSSE
+	}
+	docRawBytes := int64(0)
+	docMaxBytes := resolveUpstreamResponseReadLimit(s.cfg)
+	docTooLarge := false
 	unclosedSSEEvent := false
 
 	writeLine := func(line string) {
@@ -481,9 +482,6 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	commitEvent := func(lines []string, includeBlankLine bool, allowNonSSEContent bool) error {
 		sawDoneInEvent := false
 		for _, line := range lines {
-			if isOpenAIRawSSEFieldLine(line) {
-				sawSSEStream = true
-			}
 			if payload, ok := extractOpenAISSEDataLine(line); ok {
 				trimmedPayload := strings.TrimSpace(payload)
 				terminal.ObserveDataLine(trimmedPayload)
@@ -495,8 +493,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 						if requireUsage {
 							u.CacheCreationInputTokens = int(gjson.Get(payload, "usage.cache_creation_input_tokens").Int())
 						}
-						// An empty trailing usage object cannot erase a billable snapshot.
-						if !requireUsage || !hasBillableGrokChatUsage(usage) || hasBillableGrokChatUsage(*u) {
+						// An empty trailing usage object cannot erase an already-observed snapshot.
+						if (!usage.hasObservedTokens() || u.hasObservedTokens()) &&
+							(!requireUsage || !hasBillableGrokChatUsage(usage) || hasBillableGrokChatUsage(*u)) {
 							usage = *u
 						}
 					}
@@ -536,46 +535,62 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 
 	firstLine := true
 	for scanner.Scan() {
-		line := scanner.Text()
+		rawLine := scanner.Text()
+		rawLineBytes := int64(len(rawLine))
+		line := strings.TrimRight(rawLine, "\r\n")
 		if firstLine {
 			firstLine = false
 			line = strings.TrimPrefix(line, "\xef\xbb\xbf")
 		}
-		if bareJSONDocMode {
-			// Keep accumulating a potential non-SSE bare JSON document across
-			// internal blank lines until EOF, bounded by the upstream response cap.
-			bareJSONDocBytes += int64(len(line)) + 1
-			if bareJSONDocBytes > bareJSONDocMaxBytes {
-				bareJSONTooLarge = true
-				break
-			}
-			eventLines = append(eventLines, line)
-			continue
-		}
-		if strings.TrimRight(line, "\r\n") == "" {
-			if err := commitEvent(eventLines, true, false); err != nil {
-				clear(eventLines)
-				return nil, err
-			}
-			clear(eventLines)
-			eventLines = eventLines[:0]
-			continue
-		}
-		if !sseMode && len(eventLines) == 0 && !sawSSEStream {
-			if isOpenAIRawSSEFieldLine(line) {
-				sseMode = true
-			} else if strings.TrimSpace(line) != "" {
-				bareJSONDocMode = true
-				bareJSONDocBytes = int64(len(line)) + 1
-				if bareJSONDocBytes > bareJSONDocMaxBytes {
-					bareJSONTooLarge = true
+		switch mode {
+		case openAIRawStreamModeUndecided:
+			if strings.TrimSpace(line) == "" {
+				docRawBytes += rawLineBytes
+				if docRawBytes > docMaxBytes {
+					docTooLarge = true
 					break
 				}
 				eventLines = append(eventLines, line)
 				continue
 			}
+			if isOpenAIRawSSEFieldLine(line) {
+				mode = openAIRawStreamModeSSE
+				clear(eventLines)
+				eventLines = eventLines[:0]
+				eventLines = append(eventLines, line)
+				continue
+			}
+			mode = openAIRawStreamModeBareJSON
+			docRawBytes += rawLineBytes
+			if docRawBytes > docMaxBytes {
+				docTooLarge = true
+				break
+			}
+			eventLines = append(eventLines, line)
+			continue
+		case openAIRawStreamModeBareJSON:
+			docRawBytes += rawLineBytes
+			if docRawBytes > docMaxBytes {
+				docTooLarge = true
+				break
+			}
+			eventLines = append(eventLines, line)
+			continue
+		case openAIRawStreamModeSSE:
+			if line == "" {
+				if err := commitEvent(eventLines, true, false); err != nil {
+					clear(eventLines)
+					return nil, err
+				}
+				clear(eventLines)
+				eventLines = eventLines[:0]
+				continue
+			}
+			eventLines = append(eventLines, line)
 		}
-		eventLines = append(eventLines, line)
+		if docTooLarge {
+			break
+		}
 	}
 
 	resultWithUsage := func() *OpenAIForwardResult {
@@ -602,17 +617,18 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	}
 
 	scanErr := scanner.Err()
-	if bareJSONTooLarge && scanErr == nil {
+	if docTooLarge && scanErr == nil {
 		scanErr = ErrUpstreamResponseBodyTooLarge
 	}
 	if len(eventLines) > 0 {
 		// Buffer trailing lines without a closing blank line (\n\n):
-		// - In bare-JSON document mode (non-text/event-stream, non-SSE first line),
-		//   validate the entire accumulated document on clean EOF before committing;
-		//   any invalid/truncated JSON fragment is discarded and marked truncated.
-		// - In SSE mode (or on any scan error), discard unclosed lines so neither
-		//   partial/oversized frames nor unclosed `data: [DONE]` leak to the client.
-		if bareJSONDocMode && scanErr == nil && isOpenAIRawValidJSONPayload(eventLines) {
+		// - In bare-JSON document mode (non-text/event-stream, non-SSE first
+		//   non-whitespace line), validate the entire accumulated document on
+		//   clean EOF before committing; any invalid/truncated JSON fragment is
+		//   discarded and marked truncated.
+		// - In SSE/undecided mode (or on any scan error), discard unclosed lines
+		//   so neither partial/oversized frames nor unclosed `data: [DONE]` leak.
+		if mode == openAIRawStreamModeBareJSON && scanErr == nil && isOpenAIRawValidJSONPayload(eventLines) {
 			if err := commitEvent(eventLines, false, true); err != nil {
 				clear(eventLines)
 				return nil, err
@@ -697,6 +713,14 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 
 	return resultWithUsage(), nil
 }
+
+type openAIRawStreamMode uint8
+
+const (
+	openAIRawStreamModeUndecided openAIRawStreamMode = iota
+	openAIRawStreamModeSSE
+	openAIRawStreamModeBareJSON
+)
 
 func isOpenAIRawSSEFieldLine(line string) bool {
 	if _, ok := extractOpenAISSEDataLine(line); ok {

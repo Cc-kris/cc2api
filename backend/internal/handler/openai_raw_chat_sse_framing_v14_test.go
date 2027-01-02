@@ -11,6 +11,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -238,21 +239,57 @@ func TestOpenAIChatCompletions_V14_RawSSEFramingFaultInjection(t *testing.T) {
 
 	t.Run("mid_stream_read_error_bills_observed_usage_once_and_skips_zero_usage", func(t *testing.T) {
 		const observedUsageChunk = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-5.4","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":7,"total_tokens":19}}`
+		const emptyUsageChunk = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-5.4","choices":[],"usage":{}}`
 
 		for _, tc := range []struct {
-			name     string
-			body     string
-			wantBill bool
+			name            string
+			body            string
+			readErr         error
+			cancelClientCtx bool
+			wantErrorFrame  bool
+			wantOps502      bool
+			wantBill        bool
 		}{
 			{
-				name:     "with_observed_usage_bills_once",
-				body:     deltaChunk + "\n\n" + observedUsageChunk + "\n\n",
-				wantBill: true,
+				name:           "with_observed_usage_bills_once",
+				body:           deltaChunk + "\n\n" + observedUsageChunk + "\n\n",
+				readErr:        io.ErrUnexpectedEOF,
+				wantErrorFrame: true,
+				wantOps502:     true,
+				wantBill:       true,
 			},
 			{
-				name:     "without_usage_skips_billing",
-				body:     deltaChunk + "\n\n",
-				wantBill: false,
+				name:           "trailing_empty_usage_preserves_observed_usage_for_non_grok",
+				body:           deltaChunk + "\n\n" + observedUsageChunk + "\n\n" + emptyUsageChunk + "\n\n",
+				readErr:        io.ErrUnexpectedEOF,
+				wantErrorFrame: true,
+				wantOps502:     true,
+				wantBill:       true,
+			},
+			{
+				name:           "live_client_upstream_context_canceled_writes_error_and_bills_once",
+				body:           deltaChunk + "\n\n" + observedUsageChunk + "\n\n",
+				readErr:        context.Canceled,
+				wantErrorFrame: true,
+				wantOps502:     true,
+				wantBill:       true,
+			},
+			{
+				name:            "canceled_client_context_suppresses_error_and_ops_502",
+				body:            deltaChunk + "\n\n" + observedUsageChunk + "\n\n",
+				readErr:         context.Canceled,
+				cancelClientCtx: true,
+				wantErrorFrame:  false,
+				wantOps502:      false,
+				wantBill:        true,
+			},
+			{
+				name:           "without_usage_skips_billing",
+				body:           deltaChunk + "\n\n",
+				readErr:        io.ErrUnexpectedEOF,
+				wantErrorFrame: true,
+				wantOps502:     true,
+				wantBill:       false,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -276,9 +313,26 @@ func TestOpenAIChatCompletions_V14_RawSSEFramingFaultInjection(t *testing.T) {
 						openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceChatCompletions),
 					},
 				}
-				upstream := newStreamBillingUpstream(map[int64][]streamBillingUpstreamStep{
-					accountID: {{body: tc.body, readErr: io.ErrUnexpectedEOF}},
-				})
+				reqCtx, cancelReq := context.WithCancel(t.Context())
+				defer cancelReq()
+				var upstream service.HTTPUpstream
+				var upstreamCalls int
+				if tc.cancelClientCtx {
+					upstream = &v14CancelAfterBodyUpstream{
+						body:     tc.body,
+						readErr:  tc.readErr,
+						onEnd:    cancelReq,
+						callHook: func() { upstreamCalls++ },
+					}
+				} else {
+					billingUpstream := newStreamBillingUpstream(map[int64][]streamBillingUpstreamStep{
+						accountID: {{body: tc.body, readErr: tc.readErr}},
+					})
+					upstream = billingUpstream
+					defer func() {
+						require.Len(t, billingUpstream.requests, 1)
+					}()
+				}
 				billingCache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil)
 				t.Cleanup(billingCache.Stop)
 				usageRepo, billingRepo := &streamBillingUsageLogRepo{}, newStreamBillingRepo()
@@ -303,7 +357,7 @@ func TestOpenAIChatCompletions_V14_RawSSEFramingFaultInjection(t *testing.T) {
 				rec := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(rec)
 				c.Request = httptest.NewRequestWithContext(
-					t.Context(),
+					reqCtx,
 					http.MethodPost,
 					"/v1/chat/completions",
 					strings.NewReader(`{"model":"gpt-5.4","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
@@ -314,18 +368,26 @@ func TestOpenAIChatCompletions_V14_RawSSEFramingFaultInjection(t *testing.T) {
 
 				h.ChatCompletions(c)
 
-				require.Len(t, upstream.requests, 1)
+				if tc.cancelClientCtx {
+					require.Equal(t, 1, upstreamCalls)
+				}
 				require.Equal(t, http.StatusOK, rec.Code)
 				wire := rec.Body.String()
 				require.Contains(t, wire, `"content":"hello"`)
 				require.NotContains(t, wire, "[DONE]")
-				assertSSEErrorFrame(t, wire, service.OpenAIUpstreamStreamReadErrorCode)
+				if tc.wantErrorFrame {
+					assertSSEErrorFrame(t, wire, service.OpenAIUpstreamStreamReadErrorCode)
+				} else {
+					require.NotContains(t, wire, "event: error")
+				}
 
 				opsErr, hasOps := service.GetOpsStreamError(c)
-				require.True(t, hasOps)
-				require.True(t, opsErr.CountTowardsSLA)
-				require.Equal(t, http.StatusBadGateway, opsErr.IntendedStatus)
-				require.Equal(t, service.OpenAIUpstreamStreamReadErrorCode, opsErr.Code)
+				require.Equal(t, tc.wantOps502, hasOps)
+				if tc.wantOps502 {
+					require.True(t, opsErr.CountTowardsSLA)
+					require.Equal(t, http.StatusBadGateway, opsErr.IntendedStatus)
+					require.Equal(t, service.OpenAIUpstreamStreamReadErrorCode, opsErr.Code)
+				}
 
 				charges, billCalls := billingRepo.snapshot()
 				logs := usageRepo.snapshot()
@@ -346,3 +408,46 @@ func TestOpenAIChatCompletions_V14_RawSSEFramingFaultInjection(t *testing.T) {
 		}
 	})
 }
+
+type v14CancelAfterBodyUpstream struct {
+	body     string
+	readErr  error
+	onEnd    func()
+	callHook func()
+}
+
+func (u *v14CancelAfterBodyUpstream) Do(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	if u.callHook != nil {
+		u.callHook()
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "X-Request-Id": []string{"upstream-req"}},
+		Body:       &v14CancelAfterBodyReader{reader: strings.NewReader(u.body), err: u.readErr, onEnd: u.onEnd},
+	}, nil
+}
+
+func (u *v14CancelAfterBodyUpstream) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(req, proxyURL, accountID, accountConcurrency)
+}
+
+type v14CancelAfterBodyReader struct {
+	reader *strings.Reader
+	err    error
+	onEnd  func()
+}
+
+func (r *v14CancelAfterBodyReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if err == io.EOF {
+		if r.onEnd != nil {
+			r.onEnd()
+		}
+		if r.err != nil {
+			return n, r.err
+		}
+	}
+	return n, err
+}
+
+func (r *v14CancelAfterBodyReader) Close() error { return nil }

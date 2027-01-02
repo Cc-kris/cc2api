@@ -490,6 +490,10 @@ func TestStreamRawChatCompletions_V14_HealthySSEAndNonSSEBareJSONFallback(t *tes
 				name: "multiline_json_with_internal_blank_lines",
 				body: "{\n  \"id\":\n\n  \"chatcmpl-json-3\",\n  \"object\": \"chat.completion\",\n\n  \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": \"ok\"}, \"finish_reason\": \"stop\"}]\n}",
 			},
+			{
+				name: "leading_whitespace_line_then_bare_json",
+				body: "  \n{\"id\":\"chatcmpl-json-4\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				rec := httptest.NewRecorder()
@@ -517,6 +521,7 @@ func TestStreamRawChatCompletions_V14_HealthySSEAndNonSSEBareJSONFallback(t *tes
 			{name: "dat_trailing_blank_sse", body: "dat\n\n", contentType: "text/event-stream"},
 			{name: "dat_trailing_blank_json", body: "dat\n\n", contentType: "application/json"},
 			{name: "invalid_json_trailing_blank", body: "{\"id\":\n\n", contentType: "application/json"},
+			{name: "leading_whitespace_then_garbage_then_json", body: "  \ndat\n\n{}", contentType: "application/json"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				rec := httptest.NewRecorder()
@@ -572,5 +577,48 @@ func TestStreamRawChatCompletions_V14_HealthySSEAndNonSSEBareJSONFallback(t *tes
 			require.Contains(t, rec.Body.String(), `"content":"hello-bom"`)
 			require.Contains(t, rec.Body.String(), "data: [DONE]\n\n")
 		})
+	})
+
+	t.Run("bare_json_exact_wire_byte_limit_boundaries", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			body      string
+			exactSize int64
+		}{
+			{name: "no_trailing_newline", body: "{}", exactSize: 2},
+			{name: "crlf_internal_blank_line", body: "[\r\n\r\n]", exactSize: 6},
+			{name: "leading_whitespace_and_blank_lines", body: "  \n\n{}", exactSize: 6},
+		} {
+			require.EqualValues(t, tc.exactSize, len(tc.body), tc.name)
+			for _, delta := range []int64{-1, 0, 1} {
+				limit := tc.exactSize + delta
+				wantPass := delta >= 0
+				t.Run(fmt.Sprintf("%s_limit_%d", tc.name, limit), func(t *testing.T) {
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody))
+
+					cfg := &config.Config{
+						Gateway: config.GatewayConfig{
+							UpstreamResponseReadMaxBytes: limit,
+						},
+					}
+					svc := newV14RawChatTestService(cfg, io.NopCloser(strings.NewReader(tc.body)), "application/json")
+					res, err := svc.forwardAsRawChatCompletions(context.Background(), c, newV14RawChatTestAccount(), reqBody, "")
+					if wantPass {
+						require.NoError(t, err)
+						require.NotNil(t, res)
+						require.Equal(t, http.StatusOK, rec.Code)
+						return
+					}
+					require.Nil(t, res)
+					var failoverErr *UpstreamFailoverError
+					require.ErrorAs(t, err, &failoverErr)
+					require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+					require.False(t, c.Writer.Written())
+					require.Empty(t, rec.Body.String())
+				})
+			}
+		}
 	})
 }
