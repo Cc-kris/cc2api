@@ -446,4 +446,62 @@ func TestStreamRawChatCompletions_V14_HealthySSEAndNonSSEBareJSONFallback(t *tes
 			})
 		}
 	})
+
+	t.Run("first_frame_truncated_field_name_rejected_as_truncated", func(t *testing.T) {
+		for _, contentType := range []string{"text/event-stream", "application/json"} {
+			t.Run(contentType, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody))
+
+				svc := newV14RawChatTestService(nil, io.NopCloser(strings.NewReader("dat")), contentType)
+				res, err := svc.forwardAsRawChatCompletions(context.Background(), c, newV14RawChatTestAccount(), reqBody, "")
+				require.Nil(t, res)
+				var failoverErr *UpstreamFailoverError
+				require.ErrorAs(t, err, &failoverErr)
+				require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+				require.Equal(t, OpenAIUpstreamStreamTruncatedCode, gjson.GetBytes(failoverErr.ResponseBody, "error.code").String())
+				require.False(t, c.Writer.Written())
+				require.Empty(t, rec.Body.String())
+			})
+		}
+	})
+
+	t.Run("utf8_bom_first_frame_unclosed_done_rejected_and_closed_sse_succeeds", func(t *testing.T) {
+		t.Run("bom_unclosed_done_rejected", func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody))
+
+			svc := newV14RawChatTestService(nil, io.NopCloser(strings.NewReader("\xef\xbb\xbfdata: [DONE]")), "text/event-stream")
+			res, err := svc.forwardAsRawChatCompletions(context.Background(), c, newV14RawChatTestAccount(), reqBody, "")
+			require.Nil(t, res)
+			var failoverErr *UpstreamFailoverError
+			require.ErrorAs(t, err, &failoverErr)
+			require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+			require.Equal(t, OpenAIUpstreamStreamTruncatedCode, gjson.GetBytes(failoverErr.ResponseBody, "error.code").String())
+			require.False(t, c.Writer.Written())
+			require.NotContains(t, rec.Body.String(), "[DONE]")
+		})
+
+		t.Run("bom_closed_sse_succeeds", func(t *testing.T) {
+			sse := "\xef\xbb\xbf" +
+				`data: {"id":"chatcmpl-bom","object":"chat.completion.chunk","model":"gpt-5.4","choices":[{"index":0,"delta":{"content":"hello-bom"},"finish_reason":null}]}` + "\n\n" +
+				`data: {"id":"chatcmpl-bom","object":"chat.completion.chunk","model":"gpt-5.4","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+				"data: [DONE]\n\n"
+
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody))
+
+			svc := newV14RawChatTestService(nil, io.NopCloser(strings.NewReader(sse)), "text/event-stream")
+			res, err := svc.forwardAsRawChatCompletions(context.Background(), c, newV14RawChatTestAccount(), reqBody, "")
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, "[DONE]", res.UpstreamTerminalEvent)
+			require.Contains(t, rec.Body.String(), `"content":"hello-bom"`)
+			require.Contains(t, rec.Body.String(), "data: [DONE]\n\n")
+		})
+	})
 }

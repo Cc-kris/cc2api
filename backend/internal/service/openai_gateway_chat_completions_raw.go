@@ -527,8 +527,13 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		return nil
 	}
 
+	firstLine := true
 	for scanner.Scan() {
 		line := scanner.Text()
+		if firstLine {
+			firstLine = false
+			line = strings.TrimPrefix(line, "\xef\xbb\xbf")
+		}
 		if strings.TrimRight(line, "\r\n") != "" {
 			eventLines = append(eventLines, line)
 			continue
@@ -569,12 +574,15 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		// Buffer trailing lines without a closing blank line (\n\n):
 		// - On any scan error (e.g. io.ErrUnexpectedEOF / errSSETransportLimit),
 		//   discard unclosed lines so partial or oversized frames never leak.
-		// - On clean EOF for an SSE stream, discard the unclosed SSE event and
-		//   mark truncation so an unclosed `data: [DONE]` never masquerades as
-		//   a valid completion.
-		// - On clean EOF for a non-SSE raw body (e.g. bare JSON passthrough),
-		//   commit normally so non-SSE passthrough remains intact.
-		if scanErr != nil || sawSSEStream || hasOpenAIRawSSEFieldLine(eventLines) {
+		// - On clean EOF for an SSE stream (or text/event-stream content type) or
+		//   any non-JSON fragment (e.g. truncated mid-field `"dat"`), discard the
+		//   unclosed lines and mark truncation so neither unclosed `data: [DONE]`
+		//   nor truncated fragments masquerade as valid completion.
+		// - On clean EOF for a valid non-SSE raw JSON body (object/array), commit
+		//   normally so bare JSON passthrough remains intact.
+		if scanErr != nil || sawSSEStream || hasOpenAIRawSSEFieldLine(eventLines) ||
+			isOpenAIRawSSEContentType(resp.Header.Get("Content-Type")) ||
+			!isOpenAIRawValidJSONPayload(eventLines) {
 			if scanErr == nil {
 				unclosedSSEEvent = true
 			}
@@ -687,6 +695,22 @@ func hasOpenAIRawSSEFieldLine(lines []string) bool {
 		}
 	}
 	return false
+}
+
+func isOpenAIRawSSEContentType(contentType string) bool {
+	mediaType := strings.ToLower(strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0]))
+	return mediaType == "text/event-stream"
+}
+
+func isOpenAIRawValidJSONPayload(lines []string) bool {
+	joined := strings.TrimSpace(strings.Join(lines, "\n"))
+	if len(joined) == 0 {
+		return false
+	}
+	if joined[0] != '{' && joined[0] != '[' {
+		return false
+	}
+	return gjson.Valid(joined)
 }
 
 // ensureOpenAIChatStreamUsage 确保 raw Chat Completions 流式请求会让上游返回 usage。

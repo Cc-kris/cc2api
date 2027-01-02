@@ -277,7 +277,7 @@ func TestHandleGoogleRequestBodyReadError(t *testing.T) {
 			{
 				name: "partial_bytes_canceled",
 				setupReq: func(ctx context.Context, cancel context.CancelFunc) *http.Request {
-					body := io.MultiReader(strings.NewReader(`{"contents":[`), cancelOnReadErr{err: context.Canceled, cancel: cancel})
+					body := io.MultiReader(strings.NewReader(`{"contents":[`), googleBodyReadErrReader{err: context.Canceled, cancel: cancel})
 					return httptest.NewRequest(http.MethodPost, geminiPath, body).WithContext(ctx)
 				},
 				wantStatus:    statusClientClosedRequest,
@@ -286,7 +286,7 @@ func TestHandleGoogleRequestBodyReadError(t *testing.T) {
 			{
 				name: "read_timeout_408",
 				setupReq: func(ctx context.Context, cancel context.CancelFunc) *http.Request {
-					body := io.MultiReader(strings.NewReader(`{"contents":[`), cancelOnReadErr{err: deadlineErr, cancel: cancel})
+					body := io.MultiReader(strings.NewReader(`{"contents":[`), googleBodyReadErrReader{err: deadlineErr, cancel: cancel})
 					return httptest.NewRequest(http.MethodPost, geminiPath, body).WithContext(ctx)
 				},
 				wantStatus:       http.StatusRequestTimeout,
@@ -296,7 +296,7 @@ func TestHandleGoogleRequestBodyReadError(t *testing.T) {
 			{
 				name: "max_bytes_413",
 				setupReq: func(ctx context.Context, _ context.CancelFunc) *http.Request {
-					body := io.MultiReader(strings.NewReader(`{"contents":[`), cancelOnReadErr{err: &http.MaxBytesError{Limit: 1024}, cancel: func() {}})
+					body := io.MultiReader(strings.NewReader(`{"contents":[`), googleBodyReadErrReader{err: &http.MaxBytesError{Limit: 1024}})
 					return httptest.NewRequest(http.MethodPost, geminiPath, body).WithContext(ctx)
 				},
 				wantStatus:      http.StatusRequestEntityTooLarge,
@@ -305,7 +305,7 @@ func TestHandleGoogleRequestBodyReadError(t *testing.T) {
 			{
 				name: "memory_budget_503",
 				setupReq: func(ctx context.Context, _ context.CancelFunc) *http.Request {
-					body := cancelOnReadErr{err: pkghttputil.ErrRequestBodyMemoryBudget, cancel: func() {}}
+					body := googleBodyReadErrReader{err: pkghttputil.ErrRequestBodyMemoryBudget}
 					return httptest.NewRequest(http.MethodPost, geminiPath, body).WithContext(ctx)
 				},
 				wantStatus:       http.StatusServiceUnavailable,
@@ -346,4 +346,16 @@ func TestHandleGoogleRequestBodyReadError(t *testing.T) {
 			})
 		}
 	})
+}
+
+type googleBodyReadErrReader struct {
+	err    error
+	cancel context.CancelFunc
+}
+
+func (r googleBodyReadErrReader) Read([]byte) (int, error) {
+	if r.cancel != nil {
+		r.cancel()
+	}
+	return 0, r.err
 }
