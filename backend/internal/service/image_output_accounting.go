@@ -8,11 +8,18 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+type openAIImageSizeUndo struct {
+	key     string
+	prev    string
+	existed bool
+}
+
 type openAIImageOutputCounter struct {
 	seen         map[string]struct{}
 	seenSizes    map[string]string
 	seenOrder    []string
 	dataSizes    []string
+	sizeUndo     []openAIImageSizeUndo
 	count        int
 	maxDataCount int
 }
@@ -22,6 +29,57 @@ func newOpenAIImageOutputCounter() *openAIImageOutputCounter {
 		seen:      make(map[string]struct{}),
 		seenSizes: make(map[string]string),
 	}
+}
+
+type openAIImageOutputCounterMark struct {
+	seenOrderLen int
+	count        int
+	maxDataCount int
+	dataSizes    []string
+}
+
+func (c *openAIImageOutputCounter) BeginEvent() openAIImageOutputCounterMark {
+	if c == nil {
+		return openAIImageOutputCounterMark{}
+	}
+	if len(c.sizeUndo) > 0 {
+		clear(c.sizeUndo)
+		c.sizeUndo = c.sizeUndo[:0]
+	}
+	return openAIImageOutputCounterMark{
+		seenOrderLen: len(c.seenOrder),
+		count:        c.count,
+		maxDataCount: c.maxDataCount,
+		dataSizes:    c.dataSizes,
+	}
+}
+
+func (c *openAIImageOutputCounter) RollbackEvent(mark openAIImageOutputCounterMark) {
+	if c == nil {
+		return
+	}
+	for i := len(c.sizeUndo) - 1; i >= 0; i-- {
+		u := c.sizeUndo[i]
+		if u.existed {
+			c.seenSizes[u.key] = u.prev
+		} else {
+			delete(c.seenSizes, u.key)
+		}
+		c.sizeUndo[i] = openAIImageSizeUndo{}
+	}
+	c.sizeUndo = c.sizeUndo[:0]
+	for i := len(c.seenOrder) - 1; i >= mark.seenOrderLen; i-- {
+		key := c.seenOrder[i]
+		delete(c.seen, key)
+		delete(c.seenSizes, key)
+		c.seenOrder[i] = ""
+	}
+	if mark.seenOrderLen < len(c.seenOrder) {
+		c.seenOrder = c.seenOrder[:mark.seenOrderLen]
+	}
+	c.count = mark.count
+	c.maxDataCount = mark.maxDataCount
+	c.dataSizes = mark.dataSizes
 }
 
 func (c *openAIImageOutputCounter) Count() int {
@@ -170,6 +228,8 @@ func (c *openAIImageOutputCounter) addImageOutputItem(item gjson.Result) {
 	size := trimmedGJSONString(item.Get("size"))
 	if _, exists := c.seen[key]; exists {
 		if size != "" && strings.TrimSpace(c.seenSizes[key]) == "" {
+			prev, had := c.seenSizes[key]
+			c.sizeUndo = append(c.sizeUndo, openAIImageSizeUndo{key: key, prev: prev, existed: had})
 			c.seenSizes[key] = size
 		}
 		return

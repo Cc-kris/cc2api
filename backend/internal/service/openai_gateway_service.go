@@ -5988,6 +5988,27 @@ func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(c *gin.Contex
 	return s.newOpenAIStreamFailoverErrorWithModel(c, account, passthrough, requestID, payload, message, firstRequestedModel(canonicalModel), headers)
 }
 
+func shouldDiscardOpenOpenAISSEEvent(openEventActive, openEventTouchedTerminal bool, scanErr error) bool {
+	if !openEventActive || scanErr == nil || errors.Is(scanErr, errStreamPrefixIdleTimeout) {
+		return false
+	}
+	return openEventTouchedTerminal || errors.Is(scanErr, bufio.ErrTooLong) || errors.Is(scanErr, errSSETransportLimit)
+}
+
+type stagedOpenAISSEEventCommit struct {
+	cyberMark                *CyberPolicyMark
+	hasFailedEvent           bool
+	hasErrorFailover         bool
+	outputStartedBeforeEvent bool
+	cyberHit                 bool
+	payload                  []byte
+	message                  string
+}
+
+func (c *stagedOpenAISSEEventCommit) latched() bool {
+	return c != nil && (c.hasErrorFailover || c.hasFailedEvent)
+}
+
 func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	ctx context.Context,
 	resp *http.Response,
@@ -6089,7 +6110,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				return false
 			}
 		}
-		pendingLines = pendingLines[:0]
+		pendingLines = nil
 		return true
 	}
 
@@ -6124,9 +6145,171 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 	}
 
+	type passthroughEventCheckpoint struct {
+		bufLen                      int
+		pendingLines                []string
+		clientOutputStarted         bool
+		sawDone                     bool
+		sawTerminalEvent            bool
+		terminalEventType           string
+		billingLen                  int
+		usage                       OpenAIUsage
+		imageCounter                openAIImageOutputCounterMark
+		firstTokenMs                *int
+		responseID                  string
+		sawFailedEvent              bool
+		sawContextWindowFailure     bool
+		failedMessage               string
+		compatibleBareError         bool
+		bareErrorPayload            []byte
+		deferredDone                bool
+		terminalSupersededBareError bool
+		createdAtTracker            responsesCreatedAtStamper
+		observedModel               upstreamResponseModelSnapshot
+	}
+	var eventCheckpoint passthroughEventCheckpoint
+	openEventActive := false
+	openEventTouchedTerminal := false
+	var stagedEventCommit *stagedOpenAISSEEventCommit
+	ensureStagedEventCommit := func() *stagedOpenAISSEEventCommit {
+		if stagedEventCommit == nil {
+			stagedEventCommit = &stagedOpenAISSEEventCommit{}
+		}
+		return stagedEventCommit
+	}
+	saveEventCheckpoint := func() {
+		var savedPendingLines []string
+		if !clientOutputStarted && len(pendingLines) > 0 {
+			n := len(pendingLines)
+			savedPendingLines = pendingLines[:n:n]
+		}
+		eventCheckpoint = passthroughEventCheckpoint{
+			bufLen:                      bufferedWriter.Buffered(),
+			pendingLines:                savedPendingLines,
+			clientOutputStarted:         clientOutputStarted,
+			sawDone:                     sawDone,
+			sawTerminalEvent:            sawTerminalEvent,
+			terminalEventType:           terminalEventType,
+			billingLen:                  len(billingPayload),
+			usage:                       *usage,
+			imageCounter:                imageCounter.BeginEvent(),
+			firstTokenMs:                firstTokenMs,
+			responseID:                  responseID,
+			sawFailedEvent:              sawFailedEvent,
+			sawContextWindowFailure:     sawContextWindowFailure,
+			failedMessage:               failedMessage,
+			compatibleBareError:         compatibleBareError,
+			bareErrorPayload:            bareErrorPayload,
+			deferredDone:                deferredDone,
+			terminalSupersededBareError: terminalSupersededBareError,
+			createdAtTracker:            createdAtTracker,
+			observedModel:               snapshotObservedOpenAIResponseModel(c),
+		}
+		stagedEventCommit = nil
+	}
+	restoreEventCheckpoint := func() {
+		if !eventCheckpoint.clientOutputStarted {
+			bufferedWriter.Reset()
+			pendingLines = eventCheckpoint.pendingLines
+		} else {
+			bufferedWriter.Truncate(eventCheckpoint.bufLen)
+		}
+		clientOutputStarted = eventCheckpoint.clientOutputStarted
+		residualEventOpen = false
+		openEventActive = false
+		openEventTouchedTerminal = false
+		stagedEventCommit = nil
+		pendingSSEEventType = ""
+		sawDone = eventCheckpoint.sawDone
+		sawTerminalEvent = eventCheckpoint.sawTerminalEvent
+		terminalEventType = eventCheckpoint.terminalEventType
+		billingPayload = billingPayload[:eventCheckpoint.billingLen]
+		*usage = eventCheckpoint.usage
+		imageCounter.RollbackEvent(eventCheckpoint.imageCounter)
+		firstTokenMs = eventCheckpoint.firstTokenMs
+		responseID = eventCheckpoint.responseID
+		sawFailedEvent = eventCheckpoint.sawFailedEvent
+		sawContextWindowFailure = eventCheckpoint.sawContextWindowFailure
+		failedMessage = eventCheckpoint.failedMessage
+		compatibleBareError = eventCheckpoint.compatibleBareError
+		bareErrorPayload = eventCheckpoint.bareErrorPayload
+		deferredDone = eventCheckpoint.deferredDone
+		terminalSupersededBareError = eventCheckpoint.terminalSupersededBareError
+		createdAtTracker = eventCheckpoint.createdAtTracker
+		restoreObservedOpenAIResponseModel(c, eventCheckpoint.observedModel)
+	}
+	discardPreOutputBufferedForCommitReturn := func() {
+		bufferedWriter.Reset()
+		pendingLines = eventCheckpoint.pendingLines
+		clientOutputStarted = eventCheckpoint.clientOutputStarted
+		firstTokenMs = eventCheckpoint.firstTokenMs
+		residualEventOpen = false
+		openEventActive = false
+		openEventTouchedTerminal = false
+	}
+	commitStagedEvent := func() error {
+		commit := stagedEventCommit
+		if commit == nil {
+			return nil
+		}
+		stagedEventCommit = nil
+		if commit.cyberMark != nil {
+			MarkOpsCyberPolicy(c, *commit.cyberMark)
+		}
+		if commit.hasFailedEvent {
+			if !commit.outputStartedBeforeEvent {
+				// Account access state is an account-level fact and outranks a
+				// client-facing passthrough mapping.
+				if !commit.cyberHit && isOpenAIStreamAccountAccessState(account, commit.payload) {
+					if !openAIUnarySSEAlreadyCommitted(c) {
+						discardPreOutputBufferedForCommitReturn()
+						return s.newOpenAIAccountAccessStateFailover(ctx, c, account, http.StatusForbidden, upstreamRequestID, true)
+					}
+				} else if !commit.cyberHit && openAIStreamFailedEventShouldFailover(commit.payload, commit.message) {
+					discardPreOutputBufferedForCommitReturn()
+					return s.newOpenAIStreamFailoverErrorWithModel(c, account, true, upstreamRequestID, commit.payload, commit.message, mappedModel, resp.Header)
+				}
+				if !commit.cyberHit {
+					if ruleErr := writeOpenAIResponseFailedRule(c, account, true, upstreamRequestID, commit.payload, writeChatCompletionsError); ruleErr != nil {
+						discardPreOutputBufferedForCommitReturn()
+						return ruleErr
+					}
+				}
+			} else if !commit.cyberHit && !isOpenAIStreamAccountAccessState(account, commit.payload) {
+				// Output is already on the wire; settle transient account health
+				// once here. Access-state is resolved before any write, so a
+				// committed response must not retroactively block the account.
+				s.handleOpenAIStreamTerminalAccountSideEffects(c, account, commit.payload, commit.message, resp.Header, mappedModel)
+			}
+			return nil
+		}
+		if commit.hasErrorFailover {
+			discardPreOutputBufferedForCommitReturn()
+			return s.newOpenAIStreamFailoverErrorWithModel(c, account, true, upstreamRequestID, commit.payload, commit.message, mappedModel, resp.Header)
+		}
+		return nil
+	}
+
 	terminalFrameComplete := false
 	for !terminalFrameComplete && documentScanner.Scan() {
 		line := documentScanner.Text()
+		if line == "" {
+			if commitErr := commitStagedEvent(); commitErr != nil {
+				return resultWithUsage(), commitErr
+			}
+			pendingSSEEventType = ""
+			openEventActive = false
+			openEventTouchedTerminal = false
+		} else {
+			if stagedEventCommit.latched() {
+				continue
+			}
+			if !openEventActive {
+				saveEventCheckpoint()
+				openEventActive = true
+				openEventTouchedTerminal = false
+			}
+		}
 		// Process the blank delimiter before finishing. A pending bare error
 		// (even if followed by [DONE]) still needs an authoritative terminal.
 		terminalFrameComplete = line == "" && sawTerminalEvent && len(bareErrorPayload) == 0
@@ -6138,7 +6321,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		var beforeContentParts, afterContentParts [][]byte
 		if eventType, ok := extractOpenAISSEEventLine(line); ok {
 			pendingSSEEventType = eventType
-			if synthesizeBareError && strings.TrimSpace(eventType) == "error" {
+			trimmedEventType := strings.TrimSpace(eventType)
+			if openAIStreamEventTypeIsTerminal(trimmedEventType) || trimmedEventType == "error" {
+				openEventTouchedTerminal = true
+			}
+			if synthesizeBareError && trimmedEventType == "error" {
 				// Keep the event header with its bare-error payload; the handler
 				// synthesizes a sole response.failed after draining the stream.
 				continue
@@ -6197,7 +6384,16 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			if trimmedData != "[DONE]" {
 				eventType = effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
 			}
-			if openAIStreamEventTypeIsTerminal(eventType) {
+			trimmedEventType := strings.TrimSpace(eventType)
+			isTerminalOrError := trimmedData == "[DONE]" ||
+				openAIStreamEventIsTerminalWithType(trimmedData, eventType) ||
+				openAIStreamEventTypeIsTerminal(trimmedEventType) ||
+				trimmedEventType == "error"
+			validTerminalJSON := trimmedData == "[DONE]" || !isTerminalOrError || json.Valid(dataBytes)
+			if isTerminalOrError {
+				openEventTouchedTerminal = true
+			}
+			if validTerminalJSON && openAIStreamEventTypeIsTerminal(eventType) {
 				terminalEventType = eventType
 				compatibleBareError = false
 				if len(bareErrorPayload) > 0 {
@@ -6223,23 +6419,27 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				line = "data: " + string(restoredData)
 			}
 			cyberHit := false
-			if eventType == "response.failed" || eventType == "error" {
+			if validTerminalJSON && (eventType == "response.failed" || eventType == "error") {
 				// Failed events carry the usage already consumed upstream; parse
-				// it before marking cyber so the mark sees the real token counts.
+				// it before staging cyber so the mark sees the real token counts.
 				s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 				if hit, code, msg := detectOpenAICyberPolicy(dataBytes); hit {
 					cyberHit = true
-					MarkOpsCyberPolicy(c, CyberPolicyMark{
-						Code:           code,
-						Message:        msg,
-						Body:           truncateString(string(dataBytes), 4096),
-						UpstreamStatus: http.StatusOK,
-						UpstreamInTok:  usage.InputTokens,
-						UpstreamOutTok: usage.OutputTokens,
-					})
+					commit := ensureStagedEventCommit()
+					if commit.cyberMark == nil {
+						mark := CyberPolicyMark{
+							Code:           code,
+							Message:        msg,
+							Body:           truncateString(string(dataBytes), 4096),
+							UpstreamStatus: http.StatusOK,
+							UpstreamInTok:  usage.InputTokens,
+							UpstreamOutTok: usage.OutputTokens,
+						}
+						commit.cyberMark = &mark
+					}
 				}
 			}
-			if eventType == "response.failed" {
+			if validTerminalJSON && eventType == "response.failed" {
 				if sawFailedEvent {
 					// A repeated failed terminal must not be delivered or settle
 					// account health twice for the same turn.
@@ -6249,41 +6449,31 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				if isOpenAIContextWindowError(failedMessage, dataBytes) {
 					sawContextWindowFailure = true
 				}
-				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
-				if !outputStarted {
-					// Account access state is an account-level fact and outranks a
-					// client-facing passthrough mapping.
-					if !cyberHit && isOpenAIStreamAccountAccessState(account, dataBytes) {
-						if !openAIUnarySSEAlreadyCommitted(c) {
-							return resultWithUsage(), s.newOpenAIAccountAccessStateFailover(ctx, c, account, http.StatusForbidden, upstreamRequestID, true)
-						}
-					} else if !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
-						return resultWithUsage(), s.newOpenAIStreamFailoverErrorWithModel(c, account, true, upstreamRequestID, dataBytes, failedMessage, mappedModel, resp.Header)
-					}
-					if !cyberHit {
-						if ruleErr := writeOpenAIResponseFailedRule(c, account, true, upstreamRequestID, dataBytes, writeChatCompletionsError); ruleErr != nil {
-							return resultWithUsage(), ruleErr
-						}
-					}
-				} else if !cyberHit && !isOpenAIStreamAccountAccessState(account, dataBytes) {
-					// Output is already on the wire; settle transient account health
-					// once here. Access-state is resolved before any write, so a
-					// committed response must not retroactively block the account.
-					s.handleOpenAIStreamTerminalAccountSideEffects(c, account, dataBytes, failedMessage, resp.Header, mappedModel)
-				}
+				commit := ensureStagedEventCommit()
+				commit.hasFailedEvent = true
+				commit.outputStartedBeforeEvent = openAIStreamClientOutputStarted(c, eventCheckpoint.clientOutputStarted)
+				commit.cyberHit = cyberHit
+				commit.payload = bytes.Clone(dataBytes)
+				commit.message = failedMessage
 				forceFlushFailedEvent = true
 				sawFailedEvent = true
 			}
-			if eventType == "error" && !sawFailedEvent {
+			if validTerminalJSON && eventType == "error" && !sawFailedEvent {
 				message := extractOpenAISSEErrorMessage(dataBytes)
 				if isOpenAIContextWindowError(message, dataBytes) {
 					sawContextWindowFailure = true
 				}
-				if !openAIStreamClientOutputStarted(c, clientOutputStarted) && !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, message) {
-					return resultWithUsage(), s.newOpenAIStreamFailoverErrorWithModel(c, account, true, upstreamRequestID, dataBytes, message, mappedModel, resp.Header)
+				if !openAIStreamClientOutputStarted(c, eventCheckpoint.clientOutputStarted) && !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, message) {
+					commit := ensureStagedEventCommit()
+					commit.hasErrorFailover = true
+					commit.outputStartedBeforeEvent = false
+					commit.cyberHit = false
+					commit.payload = bytes.Clone(dataBytes)
+					commit.message = message
+					continue
 				}
 				if synthesizeBareError {
-					bareErrorPayload = append(bareErrorPayload[:0], dataBytes...)
+					bareErrorPayload = bytes.Clone(dataBytes)
 					failedMessage = message
 					continue // Emit response.failed after draining the Codex stream.
 				}
@@ -6299,7 +6489,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			if trimmedData != "[DONE]" {
 				billingPayload = appendFinanceBillingPayload(billingPayload, []byte("data: "+string(dataBytes)+"\n\n"))
 			}
-			if openAIStreamEventIsTerminalWithType(trimmedData, eventType) {
+			if validTerminalJSON && openAIStreamEventIsTerminalWithType(trimmedData, eventType) {
 				sawTerminalEvent = true
 			}
 			if imageOutput, imageOK := extractImageGenerationOutputFromSSEData(dataBytes, streamSeenImages); imageOK {
@@ -6368,6 +6558,12 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 	}
 	stopPreOutputKeepalive()
+	if shouldDiscardOpenOpenAISSEEvent(openEventActive, openEventTouchedTerminal, documentScanner.Err()) {
+		restoreEventCheckpoint()
+	}
+	if commitErr := commitStagedEvent(); commitErr != nil {
+		return resultWithUsage(), commitErr
+	}
 	if terminalFrameComplete && terminalSupersededBareError && !clientDisconnected {
 		if trailer := readOpenAIBareErrorDoneTrailer(resp, documentScanner.nextLine); trailer != "" {
 			if _, err := fmt.Fprintln(w, trailer+"\n"); err == nil {
@@ -7529,10 +7725,34 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		clientOutputStarted = true
 		lastDownstreamWriteAt = time.Now()
 	}
+	grokSearch := grokSearchCounterFromContext(c)
+	type pendingGrokSearchObservation struct {
+		data      string
+		eventType string
+	}
+	var pendingGrokSearch []pendingGrokSearchObservation
+	flushPendingGrokSearch := func() {
+		if grokSearch == nil || len(pendingGrokSearch) == 0 {
+			return
+		}
+		for _, obs := range pendingGrokSearch {
+			grokSearch.observeEvent(obs.data, obs.eventType)
+		}
+		clear(pendingGrokSearch)
+		pendingGrokSearch = pendingGrokSearch[:0]
+	}
+	clearPendingGrokSearch := func() {
+		if len(pendingGrokSearch) == 0 {
+			return
+		}
+		clear(pendingGrokSearch)
+		pendingGrokSearch = pendingGrokSearch[:0]
+	}
 	flushResidual := func() {
 		if clientDisconnected || (!eventShouldFlush && !sawTerminalEvent && !openAIStreamClientOutputStarted(c, clientOutputStarted)) {
 			return
 		}
+		flushPendingGrokSearch()
 		if eventInProgress {
 			// Delimit an EOF residual before the handler can write a terminal frame.
 			if err := bufferedWriter.WriteByte('\n'); err != nil {
@@ -7543,7 +7763,6 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		}
 		flushPending()
 	}
-	grokSearch := grokSearchCounterFromContext(c)
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
 	var streamFailoverErr error
 	// 流式续写：已推给客户端的内容不撤回，中途断开时换号让新账号接着写（仅内存、仅本次请求）
@@ -7611,6 +7830,167 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	streamSequence := newResponsesStreamSequence()
 	streamImageOutputs := make([]json.RawMessage, 0, 1)
 	streamSeenImages := make(map[string]struct{})
+	type responseEventCheckpoint struct {
+		bufLen                      int
+		clientOutputStarted         bool
+		sawTerminalEvent            bool
+		terminalEventType           string
+		billingLen                  int
+		usage                       OpenAIUsage
+		imageCounter                openAIImageOutputCounterMark
+		firstTokenMs                *int
+		responseID                  string
+		sawFailedEvent              bool
+		sawContextWindowFailure     bool
+		failedMessage               string
+		compatibleBareError         bool
+		bareErrorPayload            []byte
+		deferredDone                bool
+		terminalSupersededBareError bool
+		bareErrorSideEffectsPending bool
+		createdAtStamper            responsesCreatedAtStamper
+		streamSequence              responsesStreamSequence
+		streamCont                  responsesContCheckpoint
+		observedModel               upstreamResponseModelSnapshot
+	}
+	var eventCheckpoint responseEventCheckpoint
+	openEventActive := false
+	openEventTouchedTerminal := false
+	var stagedEventCommit *stagedOpenAISSEEventCommit
+	ensureStagedEventCommit := func() *stagedOpenAISSEEventCommit {
+		if stagedEventCommit == nil {
+			stagedEventCommit = &stagedOpenAISSEEventCommit{}
+		}
+		return stagedEventCommit
+	}
+	saveEventCheckpoint := func() {
+		eventCheckpoint = responseEventCheckpoint{
+			bufLen:                      bufferedWriter.Buffered(),
+			clientOutputStarted:         clientOutputStarted,
+			sawTerminalEvent:            sawTerminalEvent,
+			terminalEventType:           terminalEventType,
+			billingLen:                  len(billingPayload),
+			usage:                       *usage,
+			imageCounter:                imageCounter.BeginEvent(),
+			firstTokenMs:                firstTokenMs,
+			responseID:                  responseID,
+			sawFailedEvent:              sawFailedEvent,
+			sawContextWindowFailure:     sawContextWindowFailure,
+			failedMessage:               failedMessage,
+			compatibleBareError:         compatibleBareError,
+			bareErrorPayload:            bareErrorPayload,
+			deferredDone:                deferredDone,
+			terminalSupersededBareError: terminalSupersededBareError,
+			bareErrorSideEffectsPending: bareErrorSideEffectsPending,
+			createdAtStamper:            createdAtStamper,
+			streamSequence:              *streamSequence,
+			streamCont:                  streamCont.checkpointResponses(),
+			observedModel:               snapshotObservedOpenAIResponseModel(c),
+		}
+		stagedEventCommit = nil
+		clearPendingGrokSearch()
+	}
+	restoreEventCheckpoint := func() {
+		bufferedWriter.Truncate(eventCheckpoint.bufLen)
+		clientOutputStarted = eventCheckpoint.clientOutputStarted
+		eventInProgress = false
+		eventShouldFlush = false
+		openEventActive = false
+		openEventTouchedTerminal = false
+		stagedEventCommit = nil
+		clearPendingGrokSearch()
+		pendingSSEEventType = ""
+		sawTerminalEvent = eventCheckpoint.sawTerminalEvent
+		terminalEventType = eventCheckpoint.terminalEventType
+		billingPayload = billingPayload[:eventCheckpoint.billingLen]
+		*usage = eventCheckpoint.usage
+		imageCounter.RollbackEvent(eventCheckpoint.imageCounter)
+		firstTokenMs = eventCheckpoint.firstTokenMs
+		responseID = eventCheckpoint.responseID
+		sawFailedEvent = eventCheckpoint.sawFailedEvent
+		sawContextWindowFailure = eventCheckpoint.sawContextWindowFailure
+		failedMessage = eventCheckpoint.failedMessage
+		compatibleBareError = eventCheckpoint.compatibleBareError
+		bareErrorPayload = eventCheckpoint.bareErrorPayload
+		deferredDone = eventCheckpoint.deferredDone
+		terminalSupersededBareError = eventCheckpoint.terminalSupersededBareError
+		bareErrorSideEffectsPending = eventCheckpoint.bareErrorSideEffectsPending
+		createdAtStamper = eventCheckpoint.createdAtStamper
+		*streamSequence = eventCheckpoint.streamSequence
+		streamCont.restoreResponses(eventCheckpoint.streamCont)
+		restoreObservedOpenAIResponseModel(c, eventCheckpoint.observedModel)
+	}
+	discardStagedOutputForCommitReturn := func(preOutput bool) {
+		if preOutput {
+			bufferedWriter.Reset()
+		} else {
+			bufferedWriter.Truncate(eventCheckpoint.bufLen)
+		}
+		clientOutputStarted = eventCheckpoint.clientOutputStarted
+		firstTokenMs = eventCheckpoint.firstTokenMs
+		eventInProgress = false
+		eventShouldFlush = false
+		openEventActive = false
+		openEventTouchedTerminal = false
+		clearPendingGrokSearch()
+		streamCont.restoreResponses(eventCheckpoint.streamCont)
+	}
+	commitStagedEvent := func() error {
+		commit := stagedEventCommit
+		if commit == nil {
+			return nil
+		}
+		stagedEventCommit = nil
+		if commit.cyberMark != nil {
+			MarkOpsCyberPolicy(c, *commit.cyberMark)
+		}
+		if commit.hasFailedEvent {
+			if !commit.outputStartedBeforeEvent {
+				// Account access state is an account-level fact and outranks a
+				// client-facing passthrough mapping.
+				if !commit.cyberHit && isOpenAIStreamAccountAccessState(account, commit.payload) {
+					if !openAIUnarySSEAlreadyCommitted(c) {
+						discardStagedOutputForCommitReturn(true)
+						return s.newOpenAIAccountAccessStateFailover(ctx, c, account, http.StatusForbidden, upstreamRequestID, false)
+					}
+				} else if !commit.cyberHit && openAIStreamFailedEventShouldFailover(commit.payload, commit.message) {
+					discardStagedOutputForCommitReturn(true)
+					return s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, commit.payload, commit.message, mappedModel, resp.Header)
+				}
+				if !commit.cyberHit {
+					if ruleErr := writeOpenAIResponseFailedRule(c, account, false, upstreamRequestID, commit.payload, writeChatCompletionsError); ruleErr != nil {
+						discardStagedOutputForCommitReturn(true)
+						return ruleErr
+					}
+				}
+			} else if !commit.cyberHit && !isOpenAIStreamAccountAccessState(account, commit.payload) {
+				// Output is already on the wire; settle transient account health
+				// once here. Access-state is resolved before any write, so a
+				// committed response must not retroactively block the account.
+				s.handleOpenAIStreamTerminalAccountSideEffects(c, account, commit.payload, commit.message, resp.Header, mappedModel)
+			}
+			// 已开始输出后上游返回 response.failed：可重试类错误换号续写
+			if !commit.cyberHit && openAIStreamFailedEventShouldFailover(commit.payload, commit.message) &&
+				streamCont != nil && !clientDisconnected && streamCont.Active() && streamCont.Recoverable() {
+				discardStagedOutputForCommitReturn(false)
+				if foErr := interruptForContinuation("upstream response failed mid-stream: " + commit.message); foErr != nil {
+					return foErr
+				}
+			}
+			return nil
+		}
+		if commit.hasErrorFailover {
+			if !commit.outputStartedBeforeEvent {
+				discardStagedOutputForCommitReturn(true)
+				return s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, commit.payload, commit.message, mappedModel, resp.Header)
+			}
+			discardStagedOutputForCommitReturn(false)
+			if foErr := interruptForContinuation("upstream bare error mid-stream: " + commit.message); foErr != nil {
+				return foErr
+			}
+		}
+		return nil
+	}
 	resultWithUsage := func() *openaiStreamingResult {
 		return &openaiStreamingResult{
 			usage:                 usage,
@@ -7624,6 +8004,10 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		}
 	}
 	finalizeStream := func() (*openaiStreamingResult, error) {
+		if commitErr := commitStagedEvent(); commitErr != nil {
+			return resultWithUsage(), commitErr
+		}
+		flushPendingGrokSearch()
 		flushResidual()
 		if len(bareErrorPayload) > 0 && !sawFailedEvent {
 			// The bare error never became an authoritative terminal. Apply the
@@ -7712,7 +8096,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		return resultWithUsage(), nil
 	}
 	handleIdleTimeout := func() (*openaiStreamingResult, error) {
-		if sawTerminalEvent || sawFailedEvent || len(bareErrorPayload) > 0 {
+		if sawTerminalEvent || sawFailedEvent || len(bareErrorPayload) > 0 || stagedEventCommit != nil {
 			// A terminal can arrive without a delimiter, then the upstream may stall.
 			return finalizeStream()
 		}
@@ -7741,6 +8125,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	handleScanErr := func(scanErr error) (*openaiStreamingResult, error, bool) {
 		if scanErr == nil {
 			return nil, nil, false
+		}
+		if shouldDiscardOpenOpenAISSEEvent(openEventActive, openEventTouchedTerminal, scanErr) {
+			restoreEventCheckpoint()
 		}
 		if sawTerminalEvent || sawFailedEvent {
 			if !sawFailedEvent {
@@ -7797,12 +8184,31 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		if streamFailoverErr != nil {
 			return
 		}
-		eventInProgress = line != ""
-		if !eventInProgress {
+		if line == "" {
+			if commitErr := commitStagedEvent(); commitErr != nil {
+				streamFailoverErr = commitErr
+				return
+			}
+			flushPendingGrokSearch()
+			eventInProgress = false
 			pendingSSEEventType = ""
+		} else {
+			if stagedEventCommit.latched() {
+				return
+			}
+			if !openEventActive {
+				saveEventCheckpoint()
+				openEventActive = true
+				openEventTouchedTerminal = false
+			}
+			eventInProgress = true
 		}
 		if eventType, ok := extractOpenAISSEEventLine(line); ok {
 			pendingSSEEventType = eventType
+			trimmedEventType := strings.TrimSpace(eventType)
+			if openAIStreamEventTypeIsTerminal(trimmedEventType) || trimmedEventType == "error" {
+				openEventTouchedTerminal = true
+			}
 			if synthesizeBareError && (eventType == "error" || (len(bareErrorPayload) > 0 && eventType != "response.failed")) {
 				// The data line will decide whether a later completed event
 				// supersedes the pending bare error.
@@ -7816,6 +8222,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		if data, ok := extractOpenAISSEDataLine(line); ok {
 			originalData := data
 			originalDone := strings.TrimSpace(data) == "[DONE]"
+			if originalDone {
+				openEventTouchedTerminal = true
+			}
 			if originalDone && len(bareErrorPayload) > 0 && !sawFailedEvent {
 				deferredDone = true
 				return
@@ -7833,8 +8242,17 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			// Keep the original type for terminal detection and model audit. Only
 			// downstream processing uses the trimmed type or SSE event fallback.
 			originalEventType := effectiveOpenAISSEEventType([]byte(data), pendingSSEEventType)
-			if openAIStreamEventTypeIsTerminal(originalEventType) {
-				terminalEventType = strings.TrimSpace(originalEventType)
+			trimmedOriginalEventType := strings.TrimSpace(originalEventType)
+			isOriginalTerminalOrError := originalDone ||
+				openAIStreamEventIsTerminalWithType(originalData, originalEventType) ||
+				openAIStreamEventTypeIsTerminal(trimmedOriginalEventType) ||
+				trimmedOriginalEventType == "error"
+			validOriginalTerminalJSON := originalDone || !isOriginalTerminalOrError || json.Valid([]byte(originalData))
+			if isOriginalTerminalOrError {
+				openEventTouchedTerminal = true
+			}
+			if validOriginalTerminalJSON && openAIStreamEventTypeIsTerminal(originalEventType) {
+				terminalEventType = trimmedOriginalEventType
 				compatibleBareError = false
 				if len(bareErrorPayload) > 0 {
 					bareErrorPayload = nil
@@ -7845,7 +8263,12 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			// V03-R11 审计：在模型名替换之前观测上游原始响应模型（只读）。
 			observeOpenAIResponseModel(c, []byte(data), originalEventType)
 			if grokSearch != nil {
-				grokSearch.observeEvent(data, firstNonEmpty(originalEventType, pendingSSEEventType))
+				if obsType := firstNonEmpty(originalEventType, pendingSSEEventType); obsType == "response.output_item.done" || obsType == "response.completed" || obsType == "response.done" {
+					pendingGrokSearch = append(pendingGrokSearch, pendingGrokSearchObservation{
+						data:      data,
+						eventType: obsType,
+					})
+				}
 			}
 			dataBytes := []byte(data)
 			if responseID == "" {
@@ -7887,13 +8310,28 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			if strings.TrimSpace(data) != "[DONE]" {
 				billingPayload = appendFinanceBillingPayload(billingPayload, []byte("data: "+string(dataBytes)+"\n\n"))
 			}
+			var validTerminalJSON bool
 			if data == originalData {
-				sawTerminalEvent = sawTerminalEvent || openAIStreamEventIsTerminalWithType(originalData, originalEventType)
+				validTerminalJSON = validOriginalTerminalJSON
+				if validTerminalJSON {
+					sawTerminalEvent = sawTerminalEvent || openAIStreamEventIsTerminalWithType(originalData, originalEventType)
+				}
 			} else {
 				// A compatibility transform can reserialize an event. Read the
 				// final wire type anew rather than assuming identical semantics.
 				originalEventType = effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
-				sawTerminalEvent = sawTerminalEvent || openAIStreamEventIsTerminalWithType(data, originalEventType)
+				trimmedTransformedType := strings.TrimSpace(originalEventType)
+				isTransformedTerminalOrError := originalDone ||
+					openAIStreamEventIsTerminalWithType(data, originalEventType) ||
+					openAIStreamEventTypeIsTerminal(trimmedTransformedType) ||
+					trimmedTransformedType == "error"
+				validTerminalJSON = originalDone || !isTransformedTerminalOrError || json.Valid(dataBytes)
+				if isTransformedTerminalOrError {
+					openEventTouchedTerminal = true
+				}
+				if validTerminalJSON {
+					sawTerminalEvent = sawTerminalEvent || openAIStreamEventIsTerminalWithType(data, originalEventType)
+				}
 			}
 			eventType := strings.TrimSpace(originalEventType)
 			if eventType == "" {
@@ -7901,7 +8339,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			}
 			if originalDone {
 				terminalEventType = "[DONE]"
-			} else if openAIStreamEventTypeIsTerminal(eventType) {
+			} else if validTerminalJSON && openAIStreamEventTypeIsTerminal(eventType) {
 				terminalEventType = eventType
 			}
 			if restored := restoreOpenAIResponsesInstructionsEchoInEvent(c, dataBytes); !bytes.Equal(restored, dataBytes) {
@@ -7933,39 +8371,53 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			afterContentParts := streamContentParts.After(dataBytes)
 			forceFlushFailedEvent := false
 			cyberHit := false
-			if eventType == "response.failed" || eventType == "error" {
+			if validTerminalJSON && (eventType == "response.failed" || eventType == "error") {
 				// Failed events carry the usage already consumed upstream; parse
-				// it before marking cyber so the mark sees the real token counts.
+				// it before staging cyber so the mark sees the real token counts.
 				s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 				if hit, code, msg := detectOpenAICyberPolicy(dataBytes); hit {
 					cyberHit = true
-					MarkOpsCyberPolicy(c, CyberPolicyMark{
-						Code:           code,
-						Message:        msg,
-						Body:           truncateString(string(dataBytes), 4096),
-						UpstreamStatus: http.StatusOK,
-						UpstreamInTok:  usage.InputTokens,
-						UpstreamOutTok: usage.OutputTokens,
-					})
+					commit := ensureStagedEventCommit()
+					if commit.cyberMark == nil {
+						mark := CyberPolicyMark{
+							Code:           code,
+							Message:        msg,
+							Body:           truncateString(string(dataBytes), 4096),
+							UpstreamStatus: http.StatusOK,
+							UpstreamInTok:  usage.InputTokens,
+							UpstreamOutTok: usage.OutputTokens,
+						}
+						commit.cyberMark = &mark
+					}
 				}
 			}
-			if eventType == "error" && !sawFailedEvent {
+			if validTerminalJSON && eventType == "error" && !sawFailedEvent {
 				message := extractOpenAISSEErrorMessage(dataBytes)
 				if isOpenAIContextWindowError(message, dataBytes) {
 					sawContextWindowFailure = true
 				}
 				if !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, message) {
-					if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
-						streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, dataBytes, message, mappedModel, resp.Header)
+					if !openAIStreamClientOutputStarted(c, eventCheckpoint.clientOutputStarted) {
+						commit := ensureStagedEventCommit()
+						commit.hasErrorFailover = true
+						commit.outputStartedBeforeEvent = false
+						commit.cyberHit = false
+						commit.payload = bytes.Clone(dataBytes)
+						commit.message = message
 						return
 					}
-					if foErr := interruptForContinuation("upstream bare error mid-stream: " + message); foErr != nil {
-						streamFailoverErr = foErr
+					if streamCont != nil && !clientDisconnected && streamCont.Active() && streamCont.Recoverable() {
+						commit := ensureStagedEventCommit()
+						commit.hasErrorFailover = true
+						commit.outputStartedBeforeEvent = true
+						commit.cyberHit = false
+						commit.payload = bytes.Clone(dataBytes)
+						commit.message = message
 						return
 					}
 				}
 				if synthesizeBareError {
-					bareErrorPayload = append(bareErrorPayload[:0], dataBytes...)
+					bareErrorPayload = bytes.Clone(dataBytes)
 					failedMessage = message
 					// Defer account health until the authoritative response.failed
 					// arrives, or until finalizeStream synthesizes the sole terminal.
@@ -7974,7 +8426,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				}
 				compatibleBareError = account != nil && account.Platform == PlatformOpenAI
 			}
-			if eventType == "response.failed" {
+			if validTerminalJSON && eventType == "response.failed" {
 				if sawFailedEvent {
 					// A repeated failed terminal must not be delivered or settle
 					// account health twice for the same turn.
@@ -7986,40 +8438,12 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				if isOpenAIContextWindowError(failedMessage, dataBytes) {
 					sawContextWindowFailure = true
 				}
-				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
-				if !outputStarted {
-					// Account access state is an account-level fact and outranks a
-					// client-facing passthrough mapping.
-					if !cyberHit && isOpenAIStreamAccountAccessState(account, dataBytes) {
-						if !openAIUnarySSEAlreadyCommitted(c) {
-							sawFailedEvent = true
-							streamFailoverErr = s.newOpenAIAccountAccessStateFailover(ctx, c, account, http.StatusForbidden, upstreamRequestID, false)
-							return
-						}
-					} else if !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
-						sawFailedEvent = true
-						streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, dataBytes, failedMessage, mappedModel, resp.Header)
-						return
-					}
-					if !cyberHit {
-						if ruleErr := writeOpenAIResponseFailedRule(c, account, false, upstreamRequestID, dataBytes, writeChatCompletionsError); ruleErr != nil {
-							streamFailoverErr = ruleErr
-							return
-						}
-					}
-				} else if !cyberHit && !isOpenAIStreamAccountAccessState(account, dataBytes) {
-					// Output is already on the wire; settle transient account health
-					// once here. Access-state is resolved before any write, so a
-					// committed response must not retroactively block the account.
-					s.handleOpenAIStreamTerminalAccountSideEffects(c, account, dataBytes, failedMessage, resp.Header, mappedModel)
-				}
-				// 已开始输出后上游返回 response.failed：可重试类错误换号续写
-				if !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
-					if foErr := interruptForContinuation("upstream response failed mid-stream: " + failedMessage); foErr != nil {
-						streamFailoverErr = foErr
-						return
-					}
-				}
+				commit := ensureStagedEventCommit()
+				commit.hasFailedEvent = true
+				commit.outputStartedBeforeEvent = openAIStreamClientOutputStarted(c, eventCheckpoint.clientOutputStarted)
+				commit.cyberHit = cyberHit
+				commit.payload = bytes.Clone(dataBytes)
+				commit.message = failedMessage
 				forceFlushFailedEvent = true
 				sawFailedEvent = true
 			}
@@ -8111,6 +8535,10 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				}
 				eventShouldFlush = false
 			}
+		}
+		if line == "" {
+			openEventActive = false
+			openEventTouchedTerminal = false
 		}
 	}
 
