@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -425,24 +426,6 @@ func TestOpenAIResponsesV14T14_UnclosedFailedAndErrorDeferSideEffectsUntilCommit
 }
 
 func TestOpenAIResponsesV14T14_GrokSearchCounterRollsBackOnUnclosedTerminal(t *testing.T) {
-	t.Run("snapshot_restore_reverts_alias_merges_and_new_items", func(t *testing.T) {
-		counter := newGrokSearchCounter(nil)
-		counter.observeEvent(`{"type":"response.output_item.done","output_index":0,"item":{"id":"ws_1","type":"web_search_call","status":"completed"}}`, "response.output_item.done")
-		require.Equal(t, 1, counter.count)
-
-		snap := counter.snapshot()
-		counter.observeEvent(`{"type":"response.completed","response":{"status":"completed","output":[{"id":"ws_1","call_id":"call_1","type":"web_search_call","status":"completed"},{"id":"ws_2","type":"x_search_call","status":"completed"}]}}`, "response.completed")
-		require.Equal(t, 2, counter.count)
-
-		counter.restore(snap)
-		require.Equal(t, 1, counter.count)
-		// Prior closed item ws_1 still deduplicates, while rolled-back ws_2 was forgotten.
-		counter.observeEvent(`{"type":"response.output_item.done","output_index":0,"item":{"id":"ws_1","type":"web_search_call","status":"completed"}}`, "response.output_item.done")
-		require.Equal(t, 1, counter.count)
-		counter.observeEvent(`{"type":"response.output_item.done","output_index":1,"item":{"id":"ws_2","type":"x_search_call","status":"completed"}}`, "response.output_item.done")
-		require.Equal(t, 2, counter.count)
-	})
-
 	const (
 		created = "event: response.created\n" +
 			`data: {"type":"response.created","response":{"id":"resp_grok","status":"in_progress","created_at":1}}` + "\n\n"
@@ -935,10 +918,7 @@ func TestOpenAIResponsesV14T14_PassthroughLongPreambleCheckpointZeroQuadraticAll
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				wire := buildPreamble(500) + tc.tail
-				rec, c, err := runPassthrough(t, &passthroughFlushTestErrorBody{
-					payload: []byte(wire),
-					err:     io.ErrUnexpectedEOF,
-				})
+				rec, c, err := runPassthrough(t, io.NopCloser(io.MultiReader(strings.NewReader(wire), iotest.ErrReader(io.ErrUnexpectedEOF))))
 				var failoverErr *UpstreamFailoverError
 				require.ErrorAs(t, err, &failoverErr)
 				require.Empty(t, rec.Body.String())
@@ -954,13 +934,13 @@ func TestOpenAIResponsesV14T14_PassthroughLongPreambleCheckpointZeroQuadraticAll
 
 		measureBytes := func(wire string) uint64 {
 			// Warm up once before measuring.
-			_, _, err := runPassthrough(t, &passthroughFlushTestErrorBody{payload: []byte(wire), err: io.ErrUnexpectedEOF})
+			_, _, err := runPassthrough(t, io.NopCloser(io.MultiReader(strings.NewReader(wire), iotest.ErrReader(io.ErrUnexpectedEOF))))
 			var failoverErr *UpstreamFailoverError
 			require.ErrorAs(t, err, &failoverErr)
 
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
-			_, _, err = runPassthrough(t, &passthroughFlushTestErrorBody{payload: []byte(wire), err: io.ErrUnexpectedEOF})
+			_, _, err = runPassthrough(t, io.NopCloser(io.MultiReader(strings.NewReader(wire), iotest.ErrReader(io.ErrUnexpectedEOF))))
 			runtime.ReadMemStats(&after)
 			require.ErrorAs(t, err, &failoverErr)
 			return after.TotalAlloc - before.TotalAlloc
@@ -971,5 +951,241 @@ func TestOpenAIResponsesV14T14_PassthroughLongPreambleCheckpointZeroQuadraticAll
 		require.Positive(t, bytes500)
 		// 4x preamble events must grow linearly (~4x), not quadratically (~16x).
 		require.Less(t, bytes2000, bytes500*7, "bytes500=%d bytes2000=%d (ratio=%.2fx)", bytes500, bytes2000, float64(bytes2000)/float64(bytes500))
+	})
+}
+
+func TestOpenAIResponsesV14T14_BareErrorLongKeepaliveCheckpointZeroQuadraticAlloc(t *testing.T) {
+	largeMsg := strings.Repeat("e", 4096)
+	bareErr := "event: error\n" +
+		fmt.Sprintf(`data: {"type":"error","error":{"code":"content_policy","message":%q}}`, largeMsg) + "\n\n"
+	completed := "event: response.completed\n" +
+		`data: {"type":"response.completed","response":{"id":"resp_bare_scale","status":"completed","created_at":1,"output":[],"usage":{"input_tokens":5,"output_tokens":2}}}` + "\n\n"
+
+	buildWire := func(keepalives int) string {
+		var sb strings.Builder
+		sb.Grow(len(bareErr) + keepalives*len(": keepalive\n\n") + len(completed))
+		sb.WriteString(bareErr)
+		for range keepalives {
+			sb.WriteString(": keepalive\n\n")
+		}
+		sb.WriteString(completed)
+		return sb.String()
+	}
+
+	for _, passthrough := range []bool{true, false} {
+		modeName := "ordinary"
+		if passthrough {
+			modeName = "passthrough"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			runOnce := func(wire string) error {
+				gin.SetMode(gin.TestMode)
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, toolCorrector: NewCodexToolCorrector()}
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(wire)),
+				}
+				acct := &Account{ID: 14175, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+				if passthrough {
+					_, err := svc.handleStreamingResponsePassthrough(context.Background(), resp, c, acct, time.Now(), "gpt-5.4", "gpt-5.4")
+					return err
+				}
+				_, err := svc.handleStreamingResponse(context.Background(), resp, c, acct, time.Now(), "gpt-5.4", "gpt-5.4")
+				return err
+			}
+
+			wire500 := buildWire(500)
+			wire2000 := buildWire(2000)
+
+			measureBytes := func(wire string) uint64 {
+				require.NoError(t, runOnce(wire))
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				require.NoError(t, runOnce(wire))
+				runtime.ReadMemStats(&after)
+				return after.TotalAlloc - before.TotalAlloc
+			}
+
+			bytes500 := measureBytes(wire500)
+			bytes2000 := measureBytes(wire2000)
+			require.Positive(t, bytes500)
+			// 4 KiB bareErrorPayload must not be cloned on every keepalive checkpoint (~4x, not ~16x).
+			require.Less(t, bytes2000, bytes500*7, "bytes500=%d bytes2000=%d (ratio=%.2fx)", bytes500, bytes2000, float64(bytes2000)/float64(bytes500))
+		})
+	}
+}
+
+func TestOpenAIResponsesV14T14_GrokSearchLongStreamScalingAndRollback(t *testing.T) {
+	const (
+		created = "event: response.created\n" +
+			`data: {"type":"response.created","response":{"id":"resp_grok_scale","status":"in_progress","created_at":1}}` + "\n\n"
+		delta = "event: response.output_text.delta\n" +
+			`data: {"type":"response.output_text.delta","delta":"ok"}` + "\n\n"
+		unclosedCompletedExtra = "event: response.completed\n" +
+			`data: {"type":"response.completed","response":{"id":"resp_grok_scale","status":"completed","created_at":1,"output":[{"id":"ws_unclosed_1","type":"web_search_call","status":"completed"},{"id":"ws_unclosed_2","type":"x_search_call","status":"completed"}]}}`
+	)
+
+	buildWire := func(items int) string {
+		var sb strings.Builder
+		sb.WriteString(created)
+		sb.WriteString(delta)
+		for i := range items {
+			fmt.Fprintf(&sb, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":%d,\"item\":{\"id\":\"ws_%d\",\"type\":\"web_search_call\",\"status\":\"completed\"}}\n\n", i, i)
+		}
+		sb.WriteString(unclosedCompletedExtra)
+		return sb.String()
+	}
+
+	runOnce := func(wire string, wantCount int) {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		counter := newGrokSearchCounter(nil)
+		c.Set(grokSearchCounterKey, counter)
+		svc := &OpenAIGatewayService{cfg: &config.Config{}, toolCorrector: NewCodexToolCorrector()}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(io.MultiReader(strings.NewReader(wire), iotest.ErrReader(io.ErrUnexpectedEOF))),
+		}
+		_, err := svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 14176, Platform: PlatformGrok, Type: AccountTypeAPIKey}, time.Now(), "grok-4", "grok-4")
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.Equal(t, wantCount, counter.count)
+	}
+
+	wire200 := buildWire(200)
+	wire800 := buildWire(800)
+
+	measureBytes := func(wire string, wantCount int) uint64 {
+		runOnce(wire, wantCount)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		runOnce(wire, wantCount)
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+
+	bytes200 := measureBytes(wire200, 200)
+	bytes800 := measureBytes(wire800, 800)
+	require.Positive(t, bytes200)
+	require.Less(t, bytes800, bytes200*7, "bytes200=%d bytes800=%d (ratio=%.2fx)", bytes200, bytes800, float64(bytes800)/float64(bytes200))
+}
+
+func TestOpenAIResponsesV14T14_ImageCounterAndContinuationUndoRollback(t *testing.T) {
+	t.Run("image_counter_incremental_undo_reverts_new_keys_size_updates_and_data_array", func(t *testing.T) {
+		counter := newOpenAIImageOutputCounter()
+		counter.AddSSEData([]byte(`{"type":"response.output_item.done","item":{"id":"img_1","type":"image_generation_call","result":"YQ=="}}`))
+		counter.AddSSEData([]byte(`{"type":"response.output_item.done","item":{"id":"img_2","type":"image_generation_call","result":"Yg==","size":"512x512"}}`))
+		require.Equal(t, 2, counter.Count())
+		require.Equal(t, []string{"512x512"}, counter.Sizes())
+
+		mark := counter.BeginEvent()
+		// Open event fills missing size on existing img_1, adds img_3, and populates data array.
+		counter.AddSSEData([]byte(`{"type":"response.completed","response":{"output":[{"id":"img_1","type":"image_generation_call","result":"YQ==","size":"1024x1024"},{"id":"img_3","type":"image_generation_call","result":"Yw==","size":"2048x2048"}]},"data":[{"b64_json":"ZA==","size":"1024x1024"},{"b64_json":"ZQ==","size":"1024x1024"},{"b64_json":"Zg==","size":"1024x1024"},{"b64_json":"Zw==","size":"1024x1024"}]}`))
+		require.Equal(t, 4, counter.Count())
+		require.Equal(t, []string{"1024x1024", "512x512", "2048x2048"}, counter.Sizes())
+
+		counter.RollbackEvent(mark)
+		require.Equal(t, 2, counter.Count())
+		require.Equal(t, []string{"512x512"}, counter.Sizes())
+		// Rolled-back img_3 must be forgotten and img_1 size must still be unset.
+		_, hasImg3 := counter.seen["img_3"]
+		require.False(t, hasImg3)
+		_, hasImg1Size := counter.seenSizes["img_1"]
+		require.False(t, hasImg1Size)
+	})
+
+	t.Run("multi_image_stream_discards_only_unclosed_terminal_image", func(t *testing.T) {
+		const created = "event: response.created\n" +
+			`data: {"type":"response.created","response":{"id":"resp_img","status":"in_progress","created_at":1}}` + "\n\n"
+		const delta = "event: response.output_text.delta\n" +
+			`data: {"type":"response.output_text.delta","delta":"images"}` + "\n\n"
+		var sb strings.Builder
+		sb.WriteString(created)
+		sb.WriteString(delta)
+		for i := range 20 {
+			fmt.Fprintf(&sb, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":%d,\"item\":{\"id\":\"img_%d\",\"type\":\"image_generation_call\",\"result\":\"imgdata_%d\",\"size\":\"1024x1024\"}}\n\n", i, i, i)
+		}
+		sb.WriteString("event: response.completed\n" +
+			`data: {"type":"response.completed","response":{"id":"resp_img","status":"completed","created_at":1,"output":[{"id":"img_unclosed","type":"image_generation_call","result":"unclosed_img","size":"2048x2048"}]}}`)
+
+		for _, passthrough := range []bool{true, false} {
+			modeName := "ordinary"
+			if passthrough {
+				modeName = "passthrough"
+			}
+			t.Run(modeName, func(t *testing.T) {
+				gin.SetMode(gin.TestMode)
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, toolCorrector: NewCodexToolCorrector()}
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       &passthroughFlushTestErrorBody{payload: []byte(sb.String()), err: io.ErrUnexpectedEOF},
+				}
+				acct := &Account{ID: 14177, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+				if passthrough {
+					res, err := svc.handleStreamingResponsePassthrough(context.Background(), resp, c, acct, time.Now(), "gpt-5.4", "gpt-5.4")
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+					require.Equal(t, 20, res.imageCount)
+					require.Len(t, res.imageOutputSizes, 20)
+					require.NotContains(t, res.imageOutputSizes, "2048x2048")
+				} else {
+					res, err := svc.handleStreamingResponse(context.Background(), resp, c, acct, time.Now(), "gpt-5.4", "gpt-5.4")
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+					require.Equal(t, 20, res.imageCount)
+					require.Len(t, res.imageOutputSizes, 20)
+					require.NotContains(t, res.imageOutputSizes, "2048x2048")
+				}
+			})
+		}
+	})
+
+	t.Run("continuation_output_map_undo_rolls_back_only_unclosed_item", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		sc := AttachStreamContinuation(c)
+
+		// Attempt 1 emits one open message item before interrupting.
+		sc.BeginAttempt()
+		sc.beginResponsesAttempt()
+		_, _ = sc.RewriteResponsesData(`{"type":"response.created","sequence_number":0,"response":{"id":"resp_cont"}}`, false)
+		_, _ = sc.RewriteResponsesData(`{"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"msg_0","type":"message","role":"assistant","content":[]}}`, true)
+		_, _ = sc.RewriteResponsesData(`{"type":"response.output_text.delta","sequence_number":2,"item_id":"msg_0","output_index":0,"content_index":0,"delta":"part1"}`, true)
+
+		// Attempt 2 continues, commits two output_item.added mappings, then hits over_lines on a third unclosed item.
+		wire := "data: {\"type\":\"response.output_item.added\",\"sequence_number\":0,\"output_index\":0,\"item\":{\"id\":\"up_msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n" +
+			"data: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"item_id\":\"up_msg_0\",\"output_index\":0,\"content_index\":0,\"delta\":\"part2\"}\n\n" +
+			"data: {\"type\":\"response.output_item.done\",\"sequence_number\":2,\"output_index\":0,\"item\":{\"id\":\"up_msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"part2\"}]}}\n\n" +
+			"data: {\"type\":\"response.output_item.added\",\"sequence_number\":3,\"output_index\":1,\"item\":{\"id\":\"up_msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n" +
+			"data: {\"type\":\"response.output_item.added\",\"sequence_number\":4,\"output_index\":2,\"item\":{\"id\":\"up_unclosed_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\ny1\ny2\ny3\ny4\ny5\ny6\n\n"
+
+		svc := &OpenAIGatewayService{
+			cfg:           &config.Config{Gateway: config.GatewayConfig{SSEEventMaxLines: 5}},
+			toolCorrector: NewCodexToolCorrector(),
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(wire)),
+		}
+		_, err := svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 14178, Platform: PlatformOpenAI, Type: AccountTypeOAuth}, time.Now(), "gpt-5.4", "gpt-5.4")
+		require.ErrorIs(t, err, errSSETransportLimit)
+
+		// Prior closed mappings (0 -> 0, 1 -> 1) remain intact while unclosed key 2 is reverted.
+		require.Equal(t, 0, sc.resp.outputMap[0])
+		require.Equal(t, 1, sc.resp.outputMap[1])
+		_, hasUnclosed := sc.resp.outputMap[2]
+		require.False(t, hasUnclosed, "unclosed outputMap entry must be removed by outputUndo rollback")
+		require.Equal(t, 2, sc.resp.nextOutputIndex)
 	})
 }

@@ -8,11 +8,18 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+type openAIImageSizeUndo struct {
+	key     string
+	prev    string
+	existed bool
+}
+
 type openAIImageOutputCounter struct {
 	seen         map[string]struct{}
 	seenSizes    map[string]string
 	seenOrder    []string
 	dataSizes    []string
+	sizeUndo     []openAIImageSizeUndo
 	count        int
 	maxDataCount int
 }
@@ -24,60 +31,55 @@ func newOpenAIImageOutputCounter() *openAIImageOutputCounter {
 	}
 }
 
-type openAIImageOutputCounterSnapshot struct {
-	seen         map[string]struct{}
-	seenSizes    map[string]string
-	seenOrder    []string
-	dataSizes    []string
+type openAIImageOutputCounterMark struct {
+	seenOrderLen int
 	count        int
 	maxDataCount int
+	dataSizes    []string
 }
 
-func (c *openAIImageOutputCounter) Snapshot() openAIImageOutputCounterSnapshot {
-	if c == nil || (c.count == 0 && c.maxDataCount == 0 && len(c.seen) == 0 && len(c.seenSizes) == 0 && len(c.seenOrder) == 0 && len(c.dataSizes) == 0) {
-		return openAIImageOutputCounterSnapshot{}
+func (c *openAIImageOutputCounter) BeginEvent() openAIImageOutputCounterMark {
+	if c == nil {
+		return openAIImageOutputCounterMark{}
 	}
-	snap := openAIImageOutputCounterSnapshot{
-		seen:         make(map[string]struct{}, len(c.seen)),
-		seenSizes:    make(map[string]string, len(c.seenSizes)),
-		seenOrder:    append([]string(nil), c.seenOrder...),
-		dataSizes:    append([]string(nil), c.dataSizes...),
+	if len(c.sizeUndo) > 0 {
+		clear(c.sizeUndo)
+		c.sizeUndo = c.sizeUndo[:0]
+	}
+	return openAIImageOutputCounterMark{
+		seenOrderLen: len(c.seenOrder),
 		count:        c.count,
 		maxDataCount: c.maxDataCount,
+		dataSizes:    c.dataSizes,
 	}
-	for k := range c.seen {
-		snap.seen[k] = struct{}{}
-	}
-	for k, v := range c.seenSizes {
-		snap.seenSizes[k] = v
-	}
-	return snap
 }
 
-func (c *openAIImageOutputCounter) Restore(snap openAIImageOutputCounterSnapshot) {
+func (c *openAIImageOutputCounter) RollbackEvent(mark openAIImageOutputCounterMark) {
 	if c == nil {
 		return
 	}
-	if c.seen == nil {
-		c.seen = make(map[string]struct{}, len(snap.seen))
-	} else {
-		clear(c.seen)
+	for i := len(c.sizeUndo) - 1; i >= 0; i-- {
+		u := c.sizeUndo[i]
+		if u.existed {
+			c.seenSizes[u.key] = u.prev
+		} else {
+			delete(c.seenSizes, u.key)
+		}
+		c.sizeUndo[i] = openAIImageSizeUndo{}
 	}
-	for k := range snap.seen {
-		c.seen[k] = struct{}{}
+	c.sizeUndo = c.sizeUndo[:0]
+	for i := len(c.seenOrder) - 1; i >= mark.seenOrderLen; i-- {
+		key := c.seenOrder[i]
+		delete(c.seen, key)
+		delete(c.seenSizes, key)
+		c.seenOrder[i] = ""
 	}
-	if c.seenSizes == nil {
-		c.seenSizes = make(map[string]string, len(snap.seenSizes))
-	} else {
-		clear(c.seenSizes)
+	if mark.seenOrderLen < len(c.seenOrder) {
+		c.seenOrder = c.seenOrder[:mark.seenOrderLen]
 	}
-	for k, v := range snap.seenSizes {
-		c.seenSizes[k] = v
-	}
-	c.seenOrder = append(c.seenOrder[:0], snap.seenOrder...)
-	c.dataSizes = append(c.dataSizes[:0], snap.dataSizes...)
-	c.count = snap.count
-	c.maxDataCount = snap.maxDataCount
+	c.count = mark.count
+	c.maxDataCount = mark.maxDataCount
+	c.dataSizes = mark.dataSizes
 }
 
 func (c *openAIImageOutputCounter) Count() int {
@@ -226,6 +228,8 @@ func (c *openAIImageOutputCounter) addImageOutputItem(item gjson.Result) {
 	size := trimmedGJSONString(item.Get("size"))
 	if _, exists := c.seen[key]; exists {
 		if size != "" && strings.TrimSpace(c.seenSizes[key]) == "" {
+			prev, had := c.seenSizes[key]
+			c.sizeUndo = append(c.sizeUndo, openAIImageSizeUndo{key: key, prev: prev, existed: had})
 			c.seenSizes[key] = size
 		}
 		return

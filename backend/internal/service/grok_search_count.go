@@ -50,60 +50,6 @@ func grokSearchCounterFromContext(c *gin.Context) *grokSearchCounter {
 	return t
 }
 
-type grokSearchCounterSnapshot struct {
-	aliases map[string]*grokSearchCall
-	count   int
-}
-
-func (t *grokSearchCounter) snapshot() grokSearchCounterSnapshot {
-	if t == nil || (t.count == 0 && len(t.aliases) == 0) {
-		return grokSearchCounterSnapshot{}
-	}
-	roots := make(map[*grokSearchCall]*grokSearchCall, len(t.aliases))
-	aliases := make(map[string]*grokSearchCall, len(t.aliases))
-	for key, call := range t.aliases {
-		if call == nil {
-			continue
-		}
-		r := call.root()
-		cloned := roots[r]
-		if cloned == nil {
-			cloned = &grokSearchCall{}
-			roots[r] = cloned
-		}
-		aliases[key] = cloned
-	}
-	return grokSearchCounterSnapshot{
-		aliases: aliases,
-		count:   t.count,
-	}
-}
-
-func (t *grokSearchCounter) restore(snap grokSearchCounterSnapshot) {
-	if t == nil {
-		return
-	}
-	if t.aliases == nil {
-		t.aliases = make(map[string]*grokSearchCall, len(snap.aliases))
-	} else {
-		clear(t.aliases)
-	}
-	roots := make(map[*grokSearchCall]*grokSearchCall, len(snap.aliases))
-	for key, call := range snap.aliases {
-		if call == nil {
-			continue
-		}
-		r := call.root()
-		cloned := roots[r]
-		if cloned == nil {
-			cloned = &grokSearchCall{}
-			roots[r] = cloned
-		}
-		t.aliases[key] = cloned
-	}
-	t.count = snap.count
-}
-
 func (t *grokSearchCounter) observeItem(item gjson.Result, index string) {
 	if item.Get("execution").String() == "client" {
 		return

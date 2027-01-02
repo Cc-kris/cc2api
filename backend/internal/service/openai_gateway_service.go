@@ -6154,7 +6154,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		terminalEventType           string
 		billingLen                  int
 		usage                       OpenAIUsage
-		imageCounter                openAIImageOutputCounterSnapshot
+		imageCounter                openAIImageOutputCounterMark
 		firstTokenMs                *int
 		responseID                  string
 		sawFailedEvent              bool
@@ -6192,14 +6192,14 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			terminalEventType:           terminalEventType,
 			billingLen:                  len(billingPayload),
 			usage:                       *usage,
-			imageCounter:                imageCounter.Snapshot(),
+			imageCounter:                imageCounter.BeginEvent(),
 			firstTokenMs:                firstTokenMs,
 			responseID:                  responseID,
 			sawFailedEvent:              sawFailedEvent,
 			sawContextWindowFailure:     sawContextWindowFailure,
 			failedMessage:               failedMessage,
 			compatibleBareError:         compatibleBareError,
-			bareErrorPayload:            bytes.Clone(bareErrorPayload),
+			bareErrorPayload:            bareErrorPayload,
 			deferredDone:                deferredDone,
 			terminalSupersededBareError: terminalSupersededBareError,
 			createdAtTracker:            createdAtTracker,
@@ -6225,14 +6225,14 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		terminalEventType = eventCheckpoint.terminalEventType
 		billingPayload = billingPayload[:eventCheckpoint.billingLen]
 		*usage = eventCheckpoint.usage
-		imageCounter.Restore(eventCheckpoint.imageCounter)
+		imageCounter.RollbackEvent(eventCheckpoint.imageCounter)
 		firstTokenMs = eventCheckpoint.firstTokenMs
 		responseID = eventCheckpoint.responseID
 		sawFailedEvent = eventCheckpoint.sawFailedEvent
 		sawContextWindowFailure = eventCheckpoint.sawContextWindowFailure
 		failedMessage = eventCheckpoint.failedMessage
 		compatibleBareError = eventCheckpoint.compatibleBareError
-		bareErrorPayload = bytes.Clone(eventCheckpoint.bareErrorPayload)
+		bareErrorPayload = eventCheckpoint.bareErrorPayload
 		deferredDone = eventCheckpoint.deferredDone
 		terminalSupersededBareError = eventCheckpoint.terminalSupersededBareError
 		createdAtTracker = eventCheckpoint.createdAtTracker
@@ -7725,10 +7725,34 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		clientOutputStarted = true
 		lastDownstreamWriteAt = time.Now()
 	}
+	grokSearch := grokSearchCounterFromContext(c)
+	type pendingGrokSearchObservation struct {
+		data      string
+		eventType string
+	}
+	var pendingGrokSearch []pendingGrokSearchObservation
+	flushPendingGrokSearch := func() {
+		if grokSearch == nil || len(pendingGrokSearch) == 0 {
+			return
+		}
+		for _, obs := range pendingGrokSearch {
+			grokSearch.observeEvent(obs.data, obs.eventType)
+		}
+		clear(pendingGrokSearch)
+		pendingGrokSearch = pendingGrokSearch[:0]
+	}
+	clearPendingGrokSearch := func() {
+		if len(pendingGrokSearch) == 0 {
+			return
+		}
+		clear(pendingGrokSearch)
+		pendingGrokSearch = pendingGrokSearch[:0]
+	}
 	flushResidual := func() {
 		if clientDisconnected || (!eventShouldFlush && !sawTerminalEvent && !openAIStreamClientOutputStarted(c, clientOutputStarted)) {
 			return
 		}
+		flushPendingGrokSearch()
 		if eventInProgress {
 			// Delimit an EOF residual before the handler can write a terminal frame.
 			if err := bufferedWriter.WriteByte('\n'); err != nil {
@@ -7739,7 +7763,6 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		}
 		flushPending()
 	}
-	grokSearch := grokSearchCounterFromContext(c)
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
 	var streamFailoverErr error
 	// 流式续写：已推给客户端的内容不撤回，中途断开时换号让新账号接着写（仅内存、仅本次请求）
@@ -7814,8 +7837,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		terminalEventType           string
 		billingLen                  int
 		usage                       OpenAIUsage
-		imageCounter                openAIImageOutputCounterSnapshot
-		grokSearch                  grokSearchCounterSnapshot
+		imageCounter                openAIImageOutputCounterMark
 		firstTokenMs                *int
 		responseID                  string
 		sawFailedEvent              bool
@@ -7849,15 +7871,14 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			terminalEventType:           terminalEventType,
 			billingLen:                  len(billingPayload),
 			usage:                       *usage,
-			imageCounter:                imageCounter.Snapshot(),
-			grokSearch:                  grokSearch.snapshot(),
+			imageCounter:                imageCounter.BeginEvent(),
 			firstTokenMs:                firstTokenMs,
 			responseID:                  responseID,
 			sawFailedEvent:              sawFailedEvent,
 			sawContextWindowFailure:     sawContextWindowFailure,
 			failedMessage:               failedMessage,
 			compatibleBareError:         compatibleBareError,
-			bareErrorPayload:            bytes.Clone(bareErrorPayload),
+			bareErrorPayload:            bareErrorPayload,
 			deferredDone:                deferredDone,
 			terminalSupersededBareError: terminalSupersededBareError,
 			bareErrorSideEffectsPending: bareErrorSideEffectsPending,
@@ -7867,6 +7888,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			observedModel:               snapshotObservedOpenAIResponseModel(c),
 		}
 		stagedEventCommit = nil
+		clearPendingGrokSearch()
 	}
 	restoreEventCheckpoint := func() {
 		bufferedWriter.Truncate(eventCheckpoint.bufLen)
@@ -7876,20 +7898,20 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		openEventActive = false
 		openEventTouchedTerminal = false
 		stagedEventCommit = nil
+		clearPendingGrokSearch()
 		pendingSSEEventType = ""
 		sawTerminalEvent = eventCheckpoint.sawTerminalEvent
 		terminalEventType = eventCheckpoint.terminalEventType
 		billingPayload = billingPayload[:eventCheckpoint.billingLen]
 		*usage = eventCheckpoint.usage
-		imageCounter.Restore(eventCheckpoint.imageCounter)
-		grokSearch.restore(eventCheckpoint.grokSearch)
+		imageCounter.RollbackEvent(eventCheckpoint.imageCounter)
 		firstTokenMs = eventCheckpoint.firstTokenMs
 		responseID = eventCheckpoint.responseID
 		sawFailedEvent = eventCheckpoint.sawFailedEvent
 		sawContextWindowFailure = eventCheckpoint.sawContextWindowFailure
 		failedMessage = eventCheckpoint.failedMessage
 		compatibleBareError = eventCheckpoint.compatibleBareError
-		bareErrorPayload = bytes.Clone(eventCheckpoint.bareErrorPayload)
+		bareErrorPayload = eventCheckpoint.bareErrorPayload
 		deferredDone = eventCheckpoint.deferredDone
 		terminalSupersededBareError = eventCheckpoint.terminalSupersededBareError
 		bareErrorSideEffectsPending = eventCheckpoint.bareErrorSideEffectsPending
@@ -7910,6 +7932,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		eventShouldFlush = false
 		openEventActive = false
 		openEventTouchedTerminal = false
+		clearPendingGrokSearch()
 		streamCont.restoreResponses(eventCheckpoint.streamCont)
 	}
 	commitStagedEvent := func() error {
@@ -7984,6 +8007,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		if commitErr := commitStagedEvent(); commitErr != nil {
 			return resultWithUsage(), commitErr
 		}
+		flushPendingGrokSearch()
 		flushResidual()
 		if len(bareErrorPayload) > 0 && !sawFailedEvent {
 			// The bare error never became an authoritative terminal. Apply the
@@ -8165,6 +8189,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				streamFailoverErr = commitErr
 				return
 			}
+			flushPendingGrokSearch()
 			eventInProgress = false
 			pendingSSEEventType = ""
 		} else {
@@ -8238,7 +8263,12 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			// V03-R11 审计：在模型名替换之前观测上游原始响应模型（只读）。
 			observeOpenAIResponseModel(c, []byte(data), originalEventType)
 			if grokSearch != nil {
-				grokSearch.observeEvent(data, firstNonEmpty(originalEventType, pendingSSEEventType))
+				if obsType := firstNonEmpty(originalEventType, pendingSSEEventType); obsType == "response.output_item.done" || obsType == "response.completed" || obsType == "response.done" {
+					pendingGrokSearch = append(pendingGrokSearch, pendingGrokSearchObservation{
+						data:      data,
+						eventType: obsType,
+					})
+				}
 			}
 			dataBytes := []byte(data)
 			if responseID == "" {
