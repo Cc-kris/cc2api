@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -480,33 +481,35 @@ func (m *ptrRecvOpenAIRequestPatchMarshaler) MarshalJSON() ([]byte, error) {
 	return []byte(`{"custom":true}`), nil
 }
 
+var countingTextAppenderPatchCalls atomic.Int32
+
+type countingTextAppenderPatchString string
+
+var _ encoding.TextAppender = countingTextAppenderPatchString("")
+
+func (s countingTextAppenderPatchString) AppendText(b []byte) ([]byte, error) {
+	countingTextAppenderPatchCalls.Add(1)
+	return append(b, s...), nil
+}
+
 func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *testing.T) {
 	body := []byte(`{"model":"old","input":[]}`)
 	bigPayload := strings.Repeat("x", 64<<10)
-	type namedString string
-	type embeddedPatchBase struct {
-		Embedded string `json:"embedded"`
-	}
-	type taggedEmbedded struct {
-		Blob string `json:"blob"`
-	}
-	type largeStructPatch struct {
-		embeddedPatchBase
-		Blob   string `json:"blob,string"`
-		Hidden string `json:"-"`
-	}
-	type taggedEmbeddedPatch struct {
-		taggedEmbedded `json:"payload"`
-	}
-	// Build a deeply nested map exceeding 32 levels with a 64 KiB leaf.
+	// Build a deeply nested map/slice structure (40 levels) with a 64 KiB leaf.
 	deepNested := any(bigPayload)
-	for range 40 {
-		deepNested = map[string]any{"next": deepNested}
+	for i := range 40 {
+		if i%2 == 0 {
+			deepNested = map[string]any{"next": deepNested}
+		} else {
+			deepNested = []any{deepNested}
+		}
 	}
-	// RawMessage of 12,290 B ("<tag>&" * 2048 + quotes) expands to 43,010 bytes (~42 KiB) after HTML escaping.
-	htmlHeavyRaw := json.RawMessage(`"` + strings.Repeat("<tag>&", 2048) + `"`)
-	// Budget (32 KiB) is far larger than len(body) (26 B) and len(htmlHeavyRaw) (~12 KiB)
-	// yet smaller than the expanded output (~42 KiB / >64 KiB).
+	// RawMessage of 16,386 B ("<tag>&\u2028\u2029" * 1365 + quotes) expands to ~47 KiB after HTML/JS escaping.
+	htmlHeavyRaw := json.RawMessage(`"` + strings.Repeat("<tag>&\u2028\u2029", 1365) + `"`)
+	// 30 KiB raw bytes expand to 40 KiB + 2 quotes after Base64 encoding (> 32 KiB budget).
+	base64HeavyBytes := bytes.Repeat([]byte{'a'}, 30<<10)
+	// Budget (32 KiB) is larger than len(body) (26 B), len(htmlHeavyRaw) (~16 KiB),
+	// and len(base64HeavyBytes) (30 KiB), yet smaller than the encoded outputs (>40 KiB / >64 KiB).
 	const budgetLimit = 32 << 10
 	for _, tt := range []struct {
 		name    string
@@ -533,30 +536,6 @@ func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *tes
 			},
 		},
 		{
-			name: "expanding struct with embedded field and ,string tag",
-			patches: []openAIRequestPatch{
-				{path: "metadata", value: largeStructPatch{
-					embeddedPatchBase: embeddedPatchBase{Embedded: bigPayload[:16<<10]},
-					Blob:              bigPayload[:32<<10],
-					Hidden:            bigPayload,
-				}},
-			},
-		},
-		{
-			name: "expanding unexported anonymous struct with explicit json tag",
-			patches: []openAIRequestPatch{
-				{path: "metadata", value: taggedEmbeddedPatch{
-					taggedEmbedded: taggedEmbedded{Blob: bigPayload},
-				}},
-			},
-		},
-		{
-			name: "expanding named string",
-			patches: []openAIRequestPatch{
-				{path: "instructions", value: namedString(bigPayload)},
-			},
-		},
-		{
 			name: "expanding string slice",
 			patches: []openAIRequestPatch{
 				{path: "metadata", value: []string{bigPayload[:32<<10], bigPayload[32<<10:]}},
@@ -572,6 +551,12 @@ func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *tes
 			name: "expanding deep nested 40 levels",
 			patches: []openAIRequestPatch{
 				{path: "metadata", value: deepNested},
+			},
+		},
+		{
+			name: "expanding byte slice via base64",
+			patches: []openAIRequestPatch{
+				{path: "metadata", value: base64HeavyBytes},
 			},
 		},
 		{
@@ -596,34 +581,28 @@ func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *tes
 		})
 	}
 
-	t.Run("omitempty nil func field cannot bypass budget for subsequent large fields or marshalers", func(t *testing.T) {
-		type mixedUnsupportedPatch struct {
-			Skip func()                              `json:"skip,omitempty"`
-			Blob string                              `json:"blob"`
-			M    countingOpenAIRequestPatchMarshaler `json:"m"`
-		}
-		budget := httputil.NewBodyMemoryBudget(budgetLimit)
-		ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
-		t.Cleanup(release)
-
-		var calls atomic.Int32
-		val := mixedUnsupportedPatch{
-			Skip: nil,
-			Blob: bigPayload,
-			M:    countingOpenAIRequestPatchMarshaler{payload: bigPayload, calls: &calls},
-		}
-		got, err := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: val}}).ApplyPatches(ctx)
-		require.ErrorIs(t, err, httputil.ErrRequestBodyMemoryBudget)
-		require.Nil(t, got)
-		require.Zero(t, calls.Load(), "unsupported field must fail closed under active budget without invoking later marshalers")
-
-		probe, releaseProbe := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
-		t.Cleanup(releaseProbe)
-		require.NoError(t, httputil.ReserveRequestBodyMemory(probe, budgetLimit))
-	})
-
 	t.Run("RawMessage HTML escape estimate strictly bounds actual output", func(t *testing.T) {
-		raw := json.RawMessage(`"` + strings.Repeat("<tag>&\u2028\u2029", 1024) + `"`)
+		got, kind := estimateRawMessageUpperBound(nil)
+		require.Equal(t, openAIPatchBoundExact, kind)
+		require.Equal(t, int64(4), got)
+
+		got, kind = estimateRawMessageUpperBound([]byte{})
+		require.Equal(t, openAIPatchBoundExact, kind)
+		require.Equal(t, int64(4), got)
+
+		got, kind = estimateRawMessageUpperBound([]byte("1"))
+		require.Equal(t, openAIPatchBoundExact, kind)
+		require.Equal(t, int64(4), got)
+
+		sample := json.RawMessage("\"<tag>&\u2028\u2029\"")
+		marshaledSample, err := json.Marshal(sample)
+		require.NoError(t, err)
+		got, kind = estimateRawMessageUpperBound(sample)
+		require.Equal(t, openAIPatchBoundExact, kind)
+		require.Equal(t, int64(len(marshaledSample)), got)
+		require.Equal(t, int64(35), got)
+
+		raw := json.RawMessage("\"" + strings.Repeat("<tag>&\u2028\u2029", 1024) + "\"")
 		view := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: raw}})
 		estimate, err := view.estimatePatchReservation()
 		require.NoError(t, err)
@@ -632,102 +611,12 @@ func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *tes
 		budget := httputil.NewBodyMemoryBudget(limit)
 		ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
 		t.Cleanup(release)
-		got, err := view.ApplyPatches(ctx)
+		patched, err := view.ApplyPatches(ctx)
 		require.NoError(t, err)
-		require.GreaterOrEqual(t, estimate, int64(len(got)), "HTML-escaped RawMessage upper bound must never underestimate")
+		require.GreaterOrEqual(t, estimate, int64(len(patched)), "HTML-escaped RawMessage upper bound must never underestimate")
 	})
 
-	t.Run("opaque custom marshaler rejected before invocation under active budget", func(t *testing.T) {
-		const limit = 1 << 20
-		budget := httputil.NewBodyMemoryBudget(limit)
-		ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
-		t.Cleanup(release)
-
-		var calls atomic.Int32
-		val := countingOpenAIRequestPatchMarshaler{payload: "small", calls: &calls}
-		got, err := requestViewWithPatches(body, []openAIRequestPatch{
-			{path: "model", value: "mapped"},
-			{path: "metadata", value: val},
-		}).ApplyPatches(ctx)
-		require.ErrorIs(t, err, httputil.ErrRequestBodyMemoryBudget)
-		require.Nil(t, got)
-		require.Zero(t, calls.Load(), "opaque unbounded Marshaler must be rejected before MarshalJSON is invoked")
-
-		probe, releaseProbe := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
-		t.Cleanup(releaseProbe)
-		require.NoError(t, httputil.ReserveRequestBodyMemory(probe, limit), "rejected opaque marshaler must leave budget at zero")
-	})
-
-	t.Run("pointer-receiver marshaler matches encoding/json addressability dispatch", func(t *testing.T) {
-		// Non-nil pointer *T dispatches MarshalJSON -> rejected upfront under active budget.
-		{
-			const limit = 1 << 20
-			budget := httputil.NewBodyMemoryBudget(limit)
-			ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
-			t.Cleanup(release)
-
-			var calls atomic.Int32
-			val := &ptrRecvOpenAIRequestPatchMarshaler{Blob: "small", calls: &calls}
-			got, err := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: val}}).ApplyPatches(ctx)
-			require.ErrorIs(t, err, httputil.ErrRequestBodyMemoryBudget)
-			require.Nil(t, got)
-			require.Zero(t, calls.Load())
-		}
-
-		// Non-addressable top-level T and map[string]T values do NOT dispatch (*T).MarshalJSON;
-		// encoding/json encodes their struct fields, so 64 KiB Blob is rejected under 32 KiB budget
-		// and succeeds as a plain struct under a sufficient budget with calls == 0.
-		for _, tc := range []struct {
-			name   string
-			val    any
-			small  any
-			expect string
-		}{
-			{
-				name:   "top-level value",
-				val:    ptrRecvOpenAIRequestPatchMarshaler{Blob: bigPayload},
-				small:  ptrRecvOpenAIRequestPatchMarshaler{Blob: "ok"},
-				expect: `{"model":"old","input":[],"metadata":{"blob":"ok"}}`,
-			},
-			{
-				name:   "map value",
-				val:    map[string]ptrRecvOpenAIRequestPatchMarshaler{"x": {Blob: bigPayload}},
-				small:  map[string]ptrRecvOpenAIRequestPatchMarshaler{"x": {Blob: "ok"}},
-				expect: `{"model":"old","input":[],"metadata":{"x":{"blob":"ok"}}}`,
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				tightBudget := httputil.NewBodyMemoryBudget(budgetLimit)
-				tightCtx, releaseTight := httputil.WithRequestBodyMemoryBudget(context.Background(), tightBudget)
-				t.Cleanup(releaseTight)
-				got, err := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: tc.val}}).ApplyPatches(tightCtx)
-				require.ErrorIs(t, err, httputil.ErrRequestBodyMemoryBudget)
-				require.Nil(t, got)
-
-				var calls atomic.Int32
-				var smallVal any
-				switch v := tc.small.(type) {
-				case ptrRecvOpenAIRequestPatchMarshaler:
-					v.calls = &calls
-					smallVal = v
-				case map[string]ptrRecvOpenAIRequestPatchMarshaler:
-					elem := v["x"]
-					elem.calls = &calls
-					smallVal = map[string]ptrRecvOpenAIRequestPatchMarshaler{"x": elem}
-				}
-				const ampleLimit = 1 << 20
-				ampleBudget := httputil.NewBodyMemoryBudget(ampleLimit)
-				ampleCtx, releaseAmple := httputil.WithRequestBodyMemoryBudget(context.Background(), ampleBudget)
-				t.Cleanup(releaseAmple)
-				got, err = requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: smallVal}}).ApplyPatches(ampleCtx)
-				require.NoError(t, err)
-				require.JSONEq(t, tc.expect, string(got))
-				require.Zero(t, calls.Load(), "non-addressable value must encode as struct without calling pointer-receiver MarshalJSON")
-			})
-		}
-	})
-
-	t.Run("typed-nil custom marshaler pointer encodes as null safely under active budget", func(t *testing.T) {
+	t.Run("allowlisted JSON native values succeed and settle exact cap under active budget", func(t *testing.T) {
 		const limit = 1 << 20
 		budget := httputil.NewBodyMemoryBudget(limit)
 		ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
@@ -735,10 +624,27 @@ func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *tes
 		scope, releaseScope := httputil.WithRequestBodyMemoryScope(ctx)
 		t.Cleanup(releaseScope)
 
-		var typedNil *countingOpenAIRequestPatchMarshaler
-		got, err := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: typedNil}}).ApplyPatches(scope)
+		payload := map[string]any{
+			"nil":    nil,
+			"bool":   true,
+			"int":    int64(-42),
+			"uint":   uint64(42),
+			"float":  3.25,
+			"str":    "hello<>&",
+			"num":    json.Number("9007199254740993"),
+			"raw":    json.RawMessage(`{"k":"<v>"}`),
+			"bytes":  []byte("abc"),
+			"strs":   []string{"a", "b"},
+			"strmap": map[string]string{"x": "y"},
+			"arr":    []any{1, "two", map[string]any{"ok": true}},
+		}
+		view := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: payload}})
+		estimate, err := view.estimatePatchReservation()
 		require.NoError(t, err)
-		require.JSONEq(t, `{"model":"old","input":[],"metadata":null}`, string(got))
+
+		got, err := view.ApplyPatches(scope)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, estimate, int64(len(got)))
 
 		probe, releaseProbe := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
 		t.Cleanup(releaseProbe)
@@ -752,112 +658,129 @@ func TestOpenAIRequestPatches_ExpandingPatchRejectedBeforeMaterialization(t *tes
 		require.NoError(t, httputil.ReserveRequestBodyMemory(probe2, limit))
 	})
 
-	t.Run("invalid short struct json tag falls back to Go field name without underestimating", func(t *testing.T) {
-		type invalidTagEmbedded struct {
-			VeryLongEmbeddedExportedFieldNameWithInvalidTag string `json:"\"w"`
+	t.Run("non-allowlisted and unprovable types fail closed before invocation under active budget", func(t *testing.T) {
+		type plainStructPatch struct {
+			Blob string `json:"blob"`
 		}
-		type invalidTagStructPatch struct {
-			invalidTagEmbedded                      `json:"\"t"`
-			VeryLongExportedFieldNameWithInvalidTag string `json:"\"y"`
-			BackslashTagFieldNameFallbackToGoField  string `json:"\\b"`
-			SpaceQuoteTagFieldNameFallbackToGoField string `json:" !\"#"`
+		type namedNonStructString string
+		type anonymousNonStructNilPtrStruct struct {
+			*namedNonStructString
+			Name string `json:"name"`
+		}
+		type interfaceTypedNilMarshalerStruct struct {
+			M json.Marshaler `json:"m"`
 		}
 
-		val := invalidTagStructPatch{
-			invalidTagEmbedded: invalidTagEmbedded{
-				VeryLongEmbeddedExportedFieldNameWithInvalidTag: "ok",
+		cyclicSlice := make([]any, 1)
+		cyclicSlice[0] = cyclicSlice
+		cyclicMap := map[string]any{}
+		cyclicMap["self"] = cyclicMap
+
+		var marshalerCalls atomic.Int32
+		var ptrMarshalerCalls atomic.Int32
+		countingTextAppenderPatchCalls.Store(0)
+
+		var typedNilValueMarshaler *countingOpenAIRequestPatchMarshaler
+		var typedNilPtrMarshaler *ptrRecvOpenAIRequestPatchMarshaler
+
+		for _, tc := range []struct {
+			name  string
+			value any
+		}{
+			{
+				name:  "plain struct",
+				value: plainStructPatch{Blob: "small"},
 			},
-			VeryLongExportedFieldNameWithInvalidTag: "ok",
-			BackslashTagFieldNameFallbackToGoField:  "ok",
-			SpaceQuoteTagFieldNameFallbackToGoField: "ok",
-		}
-		view := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: val}})
-		estimate, err := view.estimatePatchReservation()
-		require.NoError(t, err)
-
-		const ampleLimit = 1 << 20
-		ampleBudget := httputil.NewBodyMemoryBudget(ampleLimit)
-		ampleCtx, releaseAmple := httputil.WithRequestBodyMemoryBudget(context.Background(), ampleBudget)
-		t.Cleanup(releaseAmple)
-		got, err := view.ApplyPatches(ampleCtx)
-		require.NoError(t, err)
-		require.JSONEq(
-			t,
-			`{"model":"old","input":[],"metadata":{"VeryLongEmbeddedExportedFieldNameWithInvalidTag":"ok","VeryLongExportedFieldNameWithInvalidTag":"ok","BackslashTagFieldNameFallbackToGoField":"ok","SpaceQuoteTagFieldNameFallbackToGoField":"ok"}}`,
-			string(got),
-		)
-		require.GreaterOrEqual(t, estimate, int64(len(got)), "invalid short json tags must fall back to full Go field names in upper-bound estimate")
-
-		// Exact boundary: a budget one byte below len(got) must reject upfront and leave budget clean.
-		tightLimit := int64(len(got)) - 1
-		tightBudget := httputil.NewBodyMemoryBudget(tightLimit)
-		tightCtx, releaseTight := httputil.WithRequestBodyMemoryBudget(context.Background(), tightBudget)
-		t.Cleanup(releaseTight)
-		rejected, err := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: val}}).ApplyPatches(tightCtx)
-		require.ErrorIs(t, err, httputil.ErrRequestBodyMemoryBudget)
-		require.Nil(t, rejected)
-
-		probe, releaseProbe := httputil.WithRequestBodyMemoryBudget(context.Background(), tightBudget)
-		t.Cleanup(releaseProbe)
-		require.NoError(t, httputil.ReserveRequestBodyMemory(probe, tightLimit))
-	})
-
-	t.Run("malformed struct json tags diverging between json v1 and v2 never underestimate", func(t *testing.T) {
-		type divergingEmbedded struct {
-			VeryLongEmbeddedFieldWithLetterQuoteTag string `json:"z\"w"`
-		}
-		type divergingLongPrefixEmbedded struct {
-			Short string
-		}
-		type divergingTagStructPatch struct {
-			divergingEmbedded                       `json:"e\"t"`
-			divergingLongPrefixEmbedded             `json:"VeryLongEmbeddedPrefixBeforeQuote\"t"`
-			VeryLongExportedFieldNameWithInvalidTag string `json:"x\"y"`
-			BackslashTagFieldNameFallbackToGoField  string `json:"a\\b"`
-			A                                       string `json:"\x00\x00\x00\x00\x00"`
-			B                                       string `json:"VeryLongFieldPrefixBeforeQuote\"y"`
-			S                                       string `json:"s,string\"tail"`
-		}
-
-		val := divergingTagStructPatch{
-			divergingEmbedded: divergingEmbedded{
-				VeryLongEmbeddedFieldWithLetterQuoteTag: "ok",
+			{
+				name:  "struct with anonymous non-struct nil pointer",
+				value: anonymousNonStructNilPtrStruct{Name: "small"},
 			},
-			divergingLongPrefixEmbedded: divergingLongPrefixEmbedded{
-				Short: "ok",
+			{
+				name:  "struct with json.Marshaler interface field holding typed-nil pointer",
+				value: interfaceTypedNilMarshalerStruct{M: typedNilValueMarshaler},
 			},
-			VeryLongExportedFieldNameWithInvalidTag: "ok",
-			BackslashTagFieldNameFallbackToGoField:  "ok",
-			A:                                       "ok",
-			B:                                       "ok",
-			S:                                       strings.Repeat(`"a\b"`, 64),
+			{
+				name:  "struct with pointer-receiver json.Marshaler interface field holding typed-nil pointer",
+				value: interfaceTypedNilMarshalerStruct{M: typedNilPtrMarshaler},
+			},
+			{
+				name:  "top-level typed-nil marshaler pointer",
+				value: typedNilValueMarshaler,
+			},
+			{
+				name:  "counting value-receiver json.Marshaler",
+				value: countingOpenAIRequestPatchMarshaler{payload: "small", calls: &marshalerCalls},
+			},
+			{
+				name:  "counting pointer-receiver json.Marshaler pointer",
+				value: &ptrRecvOpenAIRequestPatchMarshaler{Blob: "small", calls: &ptrMarshalerCalls},
+			},
+			{
+				name:  "non-addressable pointer-receiver json.Marshaler struct value",
+				value: ptrRecvOpenAIRequestPatchMarshaler{Blob: "small", calls: &ptrMarshalerCalls},
+			},
+			{
+				name:  "custom named type implementing encoding.TextAppender only",
+				value: countingTextAppenderPatchString("small"),
+			},
+			{
+				name:  "nested custom marshaler inside map[string]any",
+				value: map[string]any{"m": countingOpenAIRequestPatchMarshaler{payload: "small", calls: &marshalerCalls}},
+			},
+			{
+				name:  "nested TextAppender inside []any",
+				value: []any{countingTextAppenderPatchString("small")},
+			},
+			{
+				name:  "cyclic []any exceeding max depth",
+				value: cyclicSlice,
+			},
+			{
+				name:  "cyclic map[string]any exceeding max depth",
+				value: cyclicMap,
+			},
+			{
+				name:  "float64 NaN",
+				value: math.NaN(),
+			},
+			{
+				name:  "float64 +Inf",
+				value: math.Inf(1),
+			},
+			{
+				name:  "float32 -Inf",
+				value: float32(math.Inf(-1)),
+			},
+			{
+				name:  "empty json.Number",
+				value: json.Number(""),
+			},
+			{
+				name:  "invalid json.Number",
+				value: json.Number("not-a-number"),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				const ampleLimit = 1 << 20
+				budget := httputil.NewBodyMemoryBudget(ampleLimit)
+				ctx, release := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+				t.Cleanup(release)
+
+				got, err := requestViewWithPatches(body, []openAIRequestPatch{
+					{path: "model", value: "mapped"},
+					{path: "metadata", value: tc.value},
+				}).ApplyPatches(ctx)
+				require.ErrorIs(t, err, httputil.ErrRequestBodyMemoryBudget)
+				require.Nil(t, got)
+				require.Zero(t, marshalerCalls.Load(), "MarshalJSON must not be invoked before fail-closed rejection")
+				require.Zero(t, ptrMarshalerCalls.Load(), "pointer MarshalJSON must not be invoked before fail-closed rejection")
+				require.Zero(t, countingTextAppenderPatchCalls.Load(), "AppendText must not be invoked before fail-closed rejection")
+
+				probe, releaseProbe := httputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+				t.Cleanup(releaseProbe)
+				require.NoError(t, httputil.ReserveRequestBodyMemory(probe, ampleLimit), "fail-closed rejection must leave budget at zero")
+			})
 		}
-		view := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: val}})
-		estimate, err := view.estimatePatchReservation()
-		require.NoError(t, err)
-
-		const ampleLimit = 1 << 20
-		ampleBudget := httputil.NewBodyMemoryBudget(ampleLimit)
-		ampleCtx, releaseAmple := httputil.WithRequestBodyMemoryBudget(context.Background(), ampleBudget)
-		t.Cleanup(releaseAmple)
-		got, err := view.ApplyPatches(ampleCtx)
-		require.NoError(t, err)
-		expectedMeta, err := json.Marshal(val)
-		require.NoError(t, err)
-		require.JSONEq(t, `{"model":"old","input":[],"metadata":`+string(expectedMeta)+`}`, string(got))
-		require.GreaterOrEqual(t, estimate, int64(len(got)), "estimate must bound actual encoding under both encoding/json v1 and v2")
-
-		tightLimit := int64(len(got)) - 1
-		tightBudget := httputil.NewBodyMemoryBudget(tightLimit)
-		tightCtx, releaseTight := httputil.WithRequestBodyMemoryBudget(context.Background(), tightBudget)
-		t.Cleanup(releaseTight)
-		rejected, err := requestViewWithPatches(body, []openAIRequestPatch{{path: "metadata", value: val}}).ApplyPatches(tightCtx)
-		require.ErrorIs(t, err, httputil.ErrRequestBodyMemoryBudget)
-		require.Nil(t, rejected)
-
-		probe, releaseProbe := httputil.WithRequestBodyMemoryBudget(context.Background(), tightBudget)
-		t.Cleanup(releaseProbe)
-		require.NoError(t, httputil.ReserveRequestBodyMemory(probe, tightLimit))
 	})
 
 	t.Run("base64 length upper bound rejects overflow safely", func(t *testing.T) {

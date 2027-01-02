@@ -3,16 +3,12 @@ package service
 import (
 	"bytes"
 	"context"
-	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
-	"reflect"
 	"strings"
-	"time"
-	"unicode"
 	"unicode/utf8"
 	"unsafe"
 
@@ -451,23 +447,17 @@ const (
 	openAIPatchBoundOverflow
 )
 
-var (
-	jsonMarshalerType  = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
-	textMarshalerType  = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
-	jsonRawMessageType = reflect.TypeOf(json.RawMessage(nil))
-	jsonNumberType     = reflect.TypeOf(json.Number(""))
-	timeTimeType       = reflect.TypeOf(time.Time{})
-)
+const maxOpenAIPatchBoundDepth = 1000
 
 // estimatePatchReservation returns the provable output upper bound assuming an
-// active memory budget (rejecting unprovable/opaque/unsupported patch values).
+// active memory budget (rejecting any value outside the closed JSON-native
+// allowlist).
 func (v openAIRequestView) estimatePatchReservation() (int64, error) {
 	return v.estimatePatchReservationForContext(true)
 }
 
 func (v openAIRequestView) estimatePatchReservationForContext(hasBudget bool) (int64, error) {
 	total := int64(len(v.body))
-	var estimator reflectPatchBoundEstimator
 	for _, patch := range v.patches {
 		if patch.delete {
 			continue
@@ -476,17 +466,22 @@ func (v openAIRequestView) estimatePatchReservationForContext(hasBudget bool) (i
 		if !ok {
 			return 0, httputil.ErrRequestBodyMemoryBudget
 		}
-		valBound, kind := estimator.estimateAny(patch.value)
-		if kind != openAIPatchBoundExact {
+		valBound, kind := estimateOpenAIPatchValueUpperBound(patch.value, 0)
+		switch kind {
+		case openAIPatchBoundExact:
+		case openAIPatchBoundOverflow:
+			return 0, httputil.ErrRequestBodyMemoryBudget
+		default: // openAIPatchBoundUnsupported
 			if hasBudget {
-				// Never downgrade unprovable/unsupported values (including
-				// omitempty func/chan fields, cycles, or opaque marshalers) to
-				// 0 under an active budget: encoding/json may skip nil omitempty
-				// fields and still allocate later large fields.
+				// Fail closed under an active budget for any value outside the
+				// closed JSON-native allowlist (structs, pointers, custom
+				// marshalers/appenders, non-finite floats, invalid numbers,
+				// cyclic/over-deep containers) before materialization or any
+				// custom encoder method dispatch.
 				return 0, httputil.ErrRequestBodyMemoryBudget
 			}
-			// Without an active budget, let sjson/encoding/json invoke custom
-			// marshalers or return its native error unchanged.
+			// Without an active budget, let sjson/encoding/json invoke native
+			// serialization or return its error unchanged.
 			valBound = 0
 		}
 		patchBound, ok := addInt64Checked(pathBound, valBound)
@@ -554,6 +549,9 @@ func estimateRawMessageUpperBound(v []byte) (int64, openAIPatchBoundKind) {
 			}
 		}
 	}
+	if total < 4 {
+		total = 4
+	}
 	return total, openAIPatchBoundExact
 }
 
@@ -577,26 +575,30 @@ func estimateBase64JSONStringLen(n int64) (int64, openAIPatchBoundKind) {
 	return groups*4 + 2, openAIPatchBoundExact
 }
 
-const reflectPatchCycleDetectAfter = 1000
-
-type reflectPatchCycleKey struct {
-	ptr    uintptr
-	typ    reflect.Type
-	length int
-}
-
-type reflectPatchBoundEstimator struct {
-	ptrLevel uint
-	ptrSeen  map[reflectPatchCycleKey]struct{}
-}
-
-func (e *reflectPatchBoundEstimator) estimateAny(value any) (int64, openAIPatchBoundKind) {
-	// Zero-allocation fast path for the common Go types used in request patches.
+// estimateOpenAIPatchValueUpperBound computes a provable zero-allocation JSON
+// byte-length upper bound strictly for a closed allowlist of JSON-native Go
+// types. Any other type (structs, pointers, named types, custom marshalers or
+// TextAppender/MarshalerTo implementations, non-finite floats, invalid
+// json.Number, or containers exceeding maxOpenAIPatchBoundDepth) returns
+// openAIPatchBoundUnsupported so active budgets fail closed upfront.
+func estimateOpenAIPatchValueUpperBound(value any, depth int) (int64, openAIPatchBoundKind) {
 	switch v := value.(type) {
 	case nil:
 		return 4, openAIPatchBoundExact
 	case bool:
 		return 5, openAIPatchBoundExact
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return 20, openAIPatchBoundExact
+	case float32:
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return 0, openAIPatchBoundUnsupported
+		}
+		return 24, openAIPatchBoundExact
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, openAIPatchBoundUnsupported
+		}
+		return 24, openAIPatchBoundExact
 	case string:
 		n, ok := jsonStringEncodedLen(v)
 		if !ok {
@@ -604,20 +606,14 @@ func (e *reflectPatchBoundEstimator) estimateAny(value any) (int64, openAIPatchB
 		}
 		return n, openAIPatchBoundExact
 	case json.Number:
-		if len(v) == 0 {
-			return 1, openAIPatchBoundExact
+		if !isValidJSONNumber(string(v)) {
+			return 0, openAIPatchBoundUnsupported
 		}
 		return int64(len(v)), openAIPatchBoundExact
 	case json.RawMessage:
 		return estimateRawMessageUpperBound(v)
-	case time.Time:
-		return 39, openAIPatchBoundExact // quoted RFC3339Nano
 	case []byte:
 		return estimateBase64JSONStringLen(int64(len(v)))
-	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
-		return 20, openAIPatchBoundExact
-	case float32, float64:
-		return 24, openAIPatchBoundExact
 	case []string:
 		if len(v) == 0 {
 			return 4, openAIPatchBoundExact // "null" or "[]"
@@ -655,9 +651,9 @@ func (e *reflectPatchBoundEstimator) estimateAny(value any) (int64, openAIPatchB
 			if !ok {
 				return 0, openAIPatchBoundOverflow
 			}
-			overhead := int64(1)
+			overhead := int64(1) // ":"
 			if !first {
-				overhead = 2
+				overhead = 2 // "," + ":"
 			}
 			first = false
 			entry, ok := addInt64Checked(keyBound, overhead)
@@ -675,18 +671,15 @@ func (e *reflectPatchBoundEstimator) estimateAny(value any) (int64, openAIPatchB
 		}
 		return total, openAIPatchBoundExact
 	case []any:
+		if depth >= maxOpenAIPatchBoundDepth {
+			return 0, openAIPatchBoundUnsupported
+		}
 		if len(v) == 0 {
 			return 4, openAIPatchBoundExact // "null" or "[]"
 		}
-		key := reflectPatchCycleKey{ptr: reflect.ValueOf(v).Pointer(), typ: reflect.TypeOf(v), length: len(v)}
-		pop, cycle := e.enterContainer(key)
-		if cycle {
-			return 0, openAIPatchBoundUnsupported
-		}
-		defer pop()
 		total := int64(2) // "[]"
 		for i, elem := range v {
-			elemBound, kind := e.estimateAny(elem)
+			elemBound, kind := estimateOpenAIPatchValueUpperBound(elem, depth+1)
 			if kind != openAIPatchBoundExact {
 				return 0, kind
 			}
@@ -705,15 +698,12 @@ func (e *reflectPatchBoundEstimator) estimateAny(value any) (int64, openAIPatchB
 		}
 		return total, openAIPatchBoundExact
 	case map[string]any:
+		if depth >= maxOpenAIPatchBoundDepth {
+			return 0, openAIPatchBoundUnsupported
+		}
 		if len(v) == 0 {
 			return 4, openAIPatchBoundExact // "null" or "{}"
 		}
-		key := reflectPatchCycleKey{ptr: reflect.ValueOf(v).Pointer(), typ: reflect.TypeOf(v)}
-		pop, cycle := e.enterContainer(key)
-		if cycle {
-			return 0, openAIPatchBoundUnsupported
-		}
-		defer pop()
 		total := int64(2) // "{}"
 		first := true
 		for k, elem := range v {
@@ -721,13 +711,13 @@ func (e *reflectPatchBoundEstimator) estimateAny(value any) (int64, openAIPatchB
 			if !ok {
 				return 0, openAIPatchBoundOverflow
 			}
-			elemBound, kind := e.estimateAny(elem)
+			elemBound, kind := estimateOpenAIPatchValueUpperBound(elem, depth+1)
 			if kind != openAIPatchBoundExact {
 				return 0, kind
 			}
-			overhead := int64(1)
+			overhead := int64(1) // ":"
 			if !first {
-				overhead = 2
+				overhead = 2 // "," + ":"
 			}
 			first = false
 			entry, ok := addInt64Checked(keyBound, overhead)
@@ -745,470 +735,56 @@ func (e *reflectPatchBoundEstimator) estimateAny(value any) (int64, openAIPatchB
 		}
 		return total, openAIPatchBoundExact
 	default:
-		return e.estimateReflect(reflect.ValueOf(value))
-	}
-}
-
-func (e *reflectPatchBoundEstimator) enterContainer(key reflectPatchCycleKey) (func(), bool) {
-	e.ptrLevel++
-	if e.ptrLevel > reflectPatchCycleDetectAfter {
-		if e.ptrSeen == nil {
-			e.ptrSeen = make(map[reflectPatchCycleKey]struct{})
-		}
-		if _, seen := e.ptrSeen[key]; seen {
-			e.ptrLevel--
-			return nil, true
-		}
-		e.ptrSeen[key] = struct{}{}
-		return func() {
-			delete(e.ptrSeen, key)
-			e.ptrLevel--
-		}, false
-	}
-	return func() {
-		e.ptrLevel--
-	}, false
-}
-
-func (e *reflectPatchBoundEstimator) estimateReflect(rv reflect.Value) (int64, openAIPatchBoundKind) {
-	if !rv.IsValid() {
-		return 4, openAIPatchBoundExact
-	}
-	if rv.Kind() == reflect.Interface {
-		if rv.IsNil() {
-			return 4, openAIPatchBoundExact
-		}
-		return e.estimateReflect(rv.Elem())
-	}
-	// A nil pointer never invokes MarshalJSON/MarshalText and encodes as "null".
-	if rv.Kind() == reflect.Pointer && rv.IsNil() {
-		return 4, openAIPatchBoundExact
-	}
-
-	t := rv.Type()
-	// Special-case known bounded standard library types first.
-	if t == jsonRawMessageType {
-		return estimateRawMessageUpperBound(rv.Bytes())
-	}
-	if t == timeTimeType {
-		return 39, openAIPatchBoundExact
-	}
-	if t == jsonNumberType {
-		s := rv.String()
-		if len(s) == 0 {
-			return 1, openAIPatchBoundExact
-		}
-		return int64(len(s)), openAIPatchBoundExact
-	}
-	if rv.Kind() == reflect.Pointer {
-		elemType := t.Elem()
-		if elemType == jsonRawMessageType {
-			return estimateRawMessageUpperBound(rv.Elem().Bytes())
-		}
-		if elemType == timeTimeType {
-			return 39, openAIPatchBoundExact
-		}
-	}
-
-	// Match encoding/json's exact custom Marshaler / TextMarshaler dispatch:
-	// value receivers apply to any value of type T; pointer receivers apply
-	// only when rv is addressable (rv.CanAddr()) or is already a pointer *T.
-	if t.Implements(jsonMarshalerType) || t.Implements(textMarshalerType) {
-		return 0, openAIPatchBoundUnsupported
-	}
-	if rv.Kind() != reflect.Pointer && rv.CanAddr() {
-		pt := reflect.PointerTo(t)
-		if pt.Implements(jsonMarshalerType) || pt.Implements(textMarshalerType) {
-			return 0, openAIPatchBoundUnsupported
-		}
-	}
-
-	switch rv.Kind() {
-	case reflect.Bool:
-		return 5, openAIPatchBoundExact
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return 20, openAIPatchBoundExact
-	case reflect.Float32, reflect.Float64:
-		return 24, openAIPatchBoundExact
-	case reflect.String:
-		n, ok := jsonStringEncodedLen(rv.String())
-		if !ok {
-			return 0, openAIPatchBoundOverflow
-		}
-		return n, openAIPatchBoundExact
-	case reflect.Pointer:
-		key := reflectPatchCycleKey{ptr: rv.Pointer(), typ: t}
-		pop, cycle := e.enterContainer(key)
-		if cycle {
-			return 0, openAIPatchBoundUnsupported
-		}
-		defer pop()
-		return e.estimateReflect(rv.Elem())
-	case reflect.Slice:
-		if rv.IsNil() {
-			return 4, openAIPatchBoundExact
-		}
-		elemType := t.Elem()
-		if elemType.Kind() == reflect.Uint8 &&
-			!elemType.Implements(jsonMarshalerType) && !elemType.Implements(textMarshalerType) &&
-			!reflect.PointerTo(elemType).Implements(jsonMarshalerType) && !reflect.PointerTo(elemType).Implements(textMarshalerType) {
-			return estimateBase64JSONStringLen(int64(rv.Len()))
-		}
-		if rv.Len() == 0 {
-			return 2, openAIPatchBoundExact // "[]"
-		}
-		key := reflectPatchCycleKey{ptr: rv.Pointer(), typ: t, length: rv.Len()}
-		pop, cycle := e.enterContainer(key)
-		if cycle {
-			return 0, openAIPatchBoundUnsupported
-		}
-		defer pop()
-		return e.estimateSequence(rv)
-	case reflect.Array:
-		return e.estimateSequence(rv)
-	case reflect.Map:
-		if rv.IsNil() {
-			return 4, openAIPatchBoundExact
-		}
-		if rv.Len() == 0 {
-			return 2, openAIPatchBoundExact // "{}"
-		}
-		key := reflectPatchCycleKey{ptr: rv.Pointer(), typ: t}
-		pop, cycle := e.enterContainer(key)
-		if cycle {
-			return 0, openAIPatchBoundUnsupported
-		}
-		defer pop()
-		return e.estimateMap(rv)
-	case reflect.Struct:
-		total := int64(2) // "{}"
-		fieldCount := 0
-		fieldsBound, kind := e.estimateStructFields(rv, &fieldCount)
-		if kind != openAIPatchBoundExact {
-			return 0, kind
-		}
-		total, ok := addInt64Checked(total, fieldsBound)
-		if !ok {
-			return 0, openAIPatchBoundOverflow
-		}
-		return total, openAIPatchBoundExact
-	default:
-		// chan, func, complex64, complex128, unsafe.Pointer
 		return 0, openAIPatchBoundUnsupported
 	}
 }
 
-func (e *reflectPatchBoundEstimator) estimateSequence(rv reflect.Value) (int64, openAIPatchBoundKind) {
-	n := rv.Len()
-	total := int64(2) // "[]"
-	for i := 0; i < n; i++ {
-		elemBound, kind := e.estimateReflect(rv.Index(i))
-		if kind != openAIPatchBoundExact {
-			return 0, kind
-		}
-		if i > 0 {
-			var ok bool
-			total, ok = addInt64Checked(total, 1)
-			if !ok {
-				return 0, openAIPatchBoundOverflow
-			}
-		}
-		var ok bool
-		total, ok = addInt64Checked(total, elemBound)
-		if !ok {
-			return 0, openAIPatchBoundOverflow
-		}
-	}
-	return total, openAIPatchBoundExact
-}
-
-func (e *reflectPatchBoundEstimator) estimateMap(rv reflect.Value) (int64, openAIPatchBoundKind) {
-	keyType := rv.Type().Key()
-	keyImplementsText := keyType.Implements(textMarshalerType)
-	total := int64(2) // "{}"
-	first := true
-	iter := rv.MapRange()
-	for iter.Next() {
-		k := iter.Key()
-		var keyBound int64
-		if keyType == timeTimeType {
-			keyBound = 39
-		} else if keyImplementsText {
-			return 0, openAIPatchBoundUnsupported
-		} else {
-			switch k.Kind() {
-			case reflect.String:
-				var ok bool
-				keyBound, ok = jsonStringEncodedLen(k.String())
-				if !ok {
-					return 0, openAIPatchBoundOverflow
-				}
-			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-				reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-				keyBound = 22 // quoted 64-bit integer
-			default:
-				return 0, openAIPatchBoundUnsupported
-			}
-		}
-		valBound, kind := e.estimateReflect(iter.Value())
-		if kind != openAIPatchBoundExact {
-			return 0, kind
-		}
-		overhead := int64(1) // ":"
-		if !first {
-			overhead = 2 // "," + ":"
-		}
-		first = false
-		entry, ok := addInt64Checked(keyBound, overhead)
-		if !ok {
-			return 0, openAIPatchBoundOverflow
-		}
-		entry, ok = addInt64Checked(entry, valBound)
-		if !ok {
-			return 0, openAIPatchBoundOverflow
-		}
-		total, ok = addInt64Checked(total, entry)
-		if !ok {
-			return 0, openAIPatchBoundOverflow
-		}
-	}
-	return total, openAIPatchBoundExact
-}
-
-func (e *reflectPatchBoundEstimator) estimateStructFields(rv reflect.Value, fieldCount *int) (int64, openAIPatchBoundKind) {
-	t := rv.Type()
-	total := int64(0)
-	for i := 0; i < t.NumField(); i++ {
-		sf := t.Field(i)
-		isUnexported := sf.PkgPath != ""
-		if sf.Anonymous {
-			ft := sf.Type
-			if ft.Kind() == reflect.Pointer {
-				ft = ft.Elem()
-			}
-			// Match encoding/json: ignore embedded fields of unexported non-struct types,
-			// while keeping unexported embedded structs (both flattened and explicitly tagged).
-			if isUnexported && ft.Kind() != reflect.Struct {
-				continue
-			}
-		} else if isUnexported {
-			continue
-		}
-		tag := sf.Tag.Get("json")
-		if tag == "-" {
-			continue
-		}
-		rawName, opts, _ := strings.Cut(tag, ",")
-		v1Name := rawName
-		if !isValidJSONStructTagName(v1Name) {
-			v1Name = ""
-		}
-		v2Name, v2HasName, v2HasString := parseJSONStructTagV2(tag)
-		fv := rv.Field(i)
-		if sf.Anonymous && v1Name == "" && !v2HasName {
-			embedded := fv
-			if embedded.Kind() == reflect.Pointer {
-				if embedded.IsNil() {
-					continue
-				}
-				if embedded.Type().Implements(jsonMarshalerType) || embedded.Type().Implements(textMarshalerType) {
-					return 0, openAIPatchBoundUnsupported
-				}
-				key := reflectPatchCycleKey{ptr: embedded.Pointer(), typ: embedded.Type()}
-				pop, cycle := e.enterContainer(key)
-				if cycle {
-					return 0, openAIPatchBoundUnsupported
-				}
-				embedded = embedded.Elem()
-				if embedded.Kind() == reflect.Struct {
-					subBound, kind := e.estimateStructFields(embedded, fieldCount)
-					pop()
-					if kind != openAIPatchBoundExact {
-						return 0, kind
-					}
-					var ok bool
-					total, ok = addInt64Checked(total, subBound)
-					if !ok {
-						return 0, openAIPatchBoundOverflow
-					}
-					continue
-				}
-				pop()
-			} else if embedded.Kind() == reflect.Struct {
-				if embedded.Type().Implements(jsonMarshalerType) || embedded.Type().Implements(textMarshalerType) ||
-					(embedded.CanAddr() && (reflect.PointerTo(embedded.Type()).Implements(jsonMarshalerType) || reflect.PointerTo(embedded.Type()).Implements(textMarshalerType))) {
-					return 0, openAIPatchBoundUnsupported
-				}
-				subBound, kind := e.estimateStructFields(embedded, fieldCount)
-				if kind != openAIPatchBoundExact {
-					return 0, kind
-				}
-				var ok bool
-				total, ok = addInt64Checked(total, subBound)
-				if !ok {
-					return 0, openAIPatchBoundOverflow
-				}
-				continue
-			}
-		}
-		name := v1Name
-		if name == "" {
-			name = sf.Name
-		}
-		keyBound, ok := jsonStringEncodedLen(name)
-		if !ok {
-			return 0, openAIPatchBoundOverflow
-		}
-		if v2HasName && v2Name != name {
-			v2KeyBound, ok := jsonStringEncodedLen(v2Name)
-			if !ok {
-				return 0, openAIPatchBoundOverflow
-			}
-			if v2KeyBound > keyBound {
-				keyBound = v2KeyBound
-			}
-		}
-		valBound, kind := e.estimateReflect(fv)
-		if kind != openAIPatchBoundExact {
-			return 0, kind
-		}
-		if hasJSONTagOption(opts, "string") || v2HasString {
-			// ",string" wraps scalars in quotes and double-escapes string payloads.
-			valBound, ok = mulAddInt64Checked(valBound, 2, 2)
-			if !ok {
-				return 0, openAIPatchBoundOverflow
-			}
-		}
-		overhead := int64(1) // ":"
-		if *fieldCount > 0 {
-			overhead = 2 // "," + ":"
-		}
-		*fieldCount++
-		entry, ok := addInt64Checked(keyBound, overhead)
-		if !ok {
-			return 0, openAIPatchBoundOverflow
-		}
-		entry, ok = addInt64Checked(entry, valBound)
-		if !ok {
-			return 0, openAIPatchBoundOverflow
-		}
-		total, ok = addInt64Checked(total, entry)
-		if !ok {
-			return 0, openAIPatchBoundOverflow
-		}
-	}
-	return total, openAIPatchBoundExact
-}
-
-func hasJSONTagOption(opts, target string) bool {
-	for opts != "" {
-		var opt string
-		opt, opts, _ = strings.Cut(opts, ",")
-		if opt == target {
-			return true
-		}
-	}
-	return false
-}
-
-// isValidJSONStructTagName matches encoding/json's isValidTag rule so invalid
-// struct tag names (such as ones containing quotes or backslashes) fall back to
-// Go field names or anonymous struct flattening just like encoding/json.
-func isValidJSONStructTagName(s string) bool {
+// isValidJSONNumber reports whether s is a valid RFC 8259 JSON number literal,
+// matching encoding/json's isValidNumber.
+func isValidJSONNumber(s string) bool {
 	if s == "" {
 		return false
 	}
-	for _, c := range s {
-		switch {
-		case strings.ContainsRune("!#$%&()*+-./:;<=>?@[]^_{|}~ ", c):
-			// Backslash and quote chars are reserved, but
-			// otherwise any punctuation chars are allowed
-			// in a tag name.
-		case !unicode.IsLetter(c) && !unicode.IsDigit(c):
+	i := 0
+	if s[i] == '-' {
+		i++
+		if i == len(s) {
 			return false
 		}
 	}
-	return true
-}
-
-// parseJSONStructTagV2 mirrors Go 1.27+ encoding/json/v2's parseFieldOptions
-// name and ,string option parsing under DefaultOptionsV1 (which ignores
-// malformed-tag errors). Taking the conservative upper bound across both v1
-// (isValidJSONStructTagName) and v2 ensures we never underestimate under either
-// !goexperiment.jsonv2 or goexperiment.jsonv2.
-func parseJSONStructTagV2(tag string) (name string, hasName bool, hasString bool) {
-	if len(tag) > 0 && !strings.HasPrefix(tag, ",") {
-		n := len(tag) - len(strings.TrimLeftFunc(tag, func(r rune) bool {
-			return !strings.ContainsRune(",\\'\"`", r)
-		}))
-		parsed := tag[:n]
-		ok := true
-		if !strings.HasPrefix(tag[n:], ",") && len(parsed) != len(tag) {
-			parsed, n, ok = consumeJSONv2TagOption(tag)
+	switch {
+	case s[i] == '0':
+		i++
+	case s[i] >= '1' && s[i] <= '9':
+		i++
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
 		}
-		if ok {
-			hasName = true
-			name = parsed
-		}
-		tag = tag[n:]
+	default:
+		return false
 	}
-
-	for len(tag) > 0 {
-		if tag[0] == ',' {
-			tag = tag[1:]
-			if len(tag) == 0 {
-				break
-			}
+	if i < len(s) && s[i] == '.' {
+		i++
+		if i == len(s) || s[i] < '0' || s[i] > '9' {
+			return false
 		}
-		opt, n, _ := consumeJSONv2TagOption(tag)
-		if n == 0 {
-			if tag[0] == ',' {
-				continue
-			}
-			break
-		}
-		tag = tag[n:]
-		switch opt {
-		case "case", "format":
-			if strings.HasPrefix(tag, ":") {
-				tag = tag[1:]
-				if _, n, ok := consumeJSONv2TagOption(tag); ok {
-					tag = tag[n:]
-				}
-			}
-		case "string":
-			hasString = true
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
 		}
 	}
-	return name, hasName, hasString
-}
-
-func consumeJSONv2TagOption(in string) (string, int, bool) {
-	i := strings.IndexByte(in, ',')
-	if i < 0 {
-		i = len(in)
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		if i == len(s) || s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
 	}
-	r, _ := utf8.DecodeRuneInString(in)
-	if r == '_' || unicode.IsLetter(r) {
-		n := len(in) - len(strings.TrimLeftFunc(in, isJSONv2TagIdentRune))
-		return in[:n], n, true
-	}
-	return in[:i], i, false
-}
-
-func isJSONv2TagIdentRune(r rune) bool {
-	return r == '_' || unicode.IsLetter(r) || unicode.IsNumber(r)
-}
-
-func mulAddInt64Checked(a, mul, add int64) (int64, bool) {
-	if a < 0 || mul < 0 || add < 0 {
-		return 0, false
-	}
-	if mul > 0 && a > math.MaxInt64/mul {
-		return 0, false
-	}
-	return addInt64Checked(a*mul, add)
+	return i == len(s)
 }
 
 // jsonStringEncodedLen computes an upper bound (exact for valid UTF-8) on the
