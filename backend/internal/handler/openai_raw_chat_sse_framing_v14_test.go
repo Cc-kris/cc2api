@@ -1,0 +1,238 @@
+package handler
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+func TestOpenAIChatCompletions_V14_RawSSEFramingFaultInjection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const (
+		accountID  = int64(14131)
+		deltaChunk = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-5.4","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}`
+		stopChunk  = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-5.4","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`
+		usageChunk = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-5.4","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`
+	)
+
+	runRawChatHandler := func(t *testing.T, cfg *config.Config, step streamBillingUpstreamStep) (*gin.Context, *httptest.ResponseRecorder, *streamBillingUpstream) {
+		t.Helper()
+		if cfg == nil {
+			cfg = &config.Config{RunMode: config.RunModeSimple}
+		} else {
+			cfg.RunMode = config.RunModeSimple
+		}
+		cfg.Gateway.MaxAccountSwitches = 0
+
+		account := service.Account{
+			ID:          accountID,
+			Name:        "raw-chat-handler-v14",
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Credentials: map[string]any{
+				"api_key":  "sk-handler-v14",
+				"base_url": "https://raw-chat-v14.invalid/v1",
+			},
+			Extra: map[string]any{
+				openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceChatCompletions),
+			},
+		}
+		upstream := newStreamBillingUpstream(map[int64][]streamBillingUpstreamStep{
+			accountID: {step},
+		})
+		billingCache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+		t.Cleanup(billingCache.Stop)
+		usageRepo, billingRepo := &streamBillingUsageLogRepo{}, newStreamBillingRepo()
+		concurrency := service.NewConcurrencyService(&concurrencyCacheMock{
+			acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },
+			acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+		})
+		gateway := service.NewOpenAIGatewayService(
+			&openAIWSSilentRetryAccountRepoStub{accounts: []service.Account{account}},
+			usageRepo, billingRepo,
+			nil, nil, nil, nil, cfg, nil, concurrency,
+			service.NewBillingService(cfg, nil), nil, billingCache,
+			upstream, &service.DeferredService{},
+			nil, nil, nil, nil, nil, nil, nil,
+		)
+		h := NewOpenAIGatewayHandler(gateway, concurrency, billingCache, &service.APIKeyService{}, nil, nil, nil, cfg)
+
+		group := &service.Group{ID: 14132, Hydrated: true, Platform: service.PlatformOpenAI, Status: service.StatusActive, RateMultiplier: 1}
+		user := &service.User{ID: 14133, Status: service.StatusActive, Concurrency: 1, Balance: 10}
+		key := &service.APIKey{ID: 14134, UserID: user.ID, GroupID: &group.ID, Status: service.StatusActive, User: user, Group: group}
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequestWithContext(
+			t.Context(),
+			http.MethodPost,
+			"/v1/chat/completions",
+			strings.NewReader(`{"model":"gpt-5.4","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+		)
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set(string(middleware.ContextKeyAPIKey), key)
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: user.ID, Concurrency: 1})
+
+		h.ChatCompletions(c)
+		return c, rec, upstream
+	}
+
+	assertSSEErrorFrame := func(t *testing.T, wire string, wantCode string) {
+		t.Helper()
+		require.Equal(t, 1, strings.Count(wire, "event: error\n"), "expected exactly one SSE error frame: %q", wire)
+		idx := strings.LastIndex(wire, "event: error\n")
+		require.GreaterOrEqual(t, idx, 0)
+		tail := strings.TrimSuffix(wire[idx:], "\n\n")
+		lines := strings.Split(tail, "\n")
+		require.Len(t, lines, 2)
+		require.Equal(t, "event: error", lines[0])
+		payload, ok := strings.CutPrefix(lines[1], "data: ")
+		require.True(t, ok)
+		require.True(t, gjson.Valid(payload), "invalid error JSON payload: %q", payload)
+		require.Equal(t, "upstream_error", gjson.Get(payload, "error.type").String())
+		require.Equal(t, wantCode, gjson.Get(payload, "error.code").String())
+		require.NotEmpty(t, gjson.Get(payload, "error.message").String())
+	}
+
+	t.Run("stop_noblank_unexpected_eof_and_clean_eof", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			body     string
+			readErr  error
+			wantCode string
+		}{
+			{
+				name:     "unexpected_eof",
+				body:     deltaChunk + "\n\n" + stopChunk + "\n\ndata: [DONE]",
+				readErr:  io.ErrUnexpectedEOF,
+				wantCode: service.OpenAIUpstreamStreamReadErrorCode,
+			},
+			{
+				name:     "clean_eof_missing_blank_line",
+				body:     deltaChunk + "\n\n" + stopChunk + "\n\ndata: [DONE]",
+				readErr:  nil,
+				wantCode: service.OpenAIUpstreamStreamTruncatedCode,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c, rec, upstream := runRawChatHandler(t, nil, streamBillingUpstreamStep{
+					body:    tc.body,
+					readErr: tc.readErr,
+				})
+				require.Len(t, upstream.requests, 1)
+				require.Equal(t, "/v1/chat/completions", upstream.requests[0].path)
+				require.Equal(t, http.StatusOK, rec.Code)
+				require.True(t, rec.Flushed)
+
+				wire := rec.Body.String()
+				require.Contains(t, wire, `"content":"hello"`)
+				require.Contains(t, wire, `"finish_reason":"stop"`)
+				require.NotContains(t, wire, "[DONE]", "unclosed [DONE] must never be flushed to client")
+				assertSSEErrorFrame(t, wire, tc.wantCode)
+
+				opsErr, hasOps := service.GetOpsStreamError(c)
+				require.True(t, hasOps)
+				require.True(t, opsErr.CountTowardsSLA)
+				require.Equal(t, http.StatusBadGateway, opsErr.IntendedStatus)
+				require.Equal(t, tc.wantCode, opsErr.Code)
+			})
+		}
+	})
+
+	t.Run("over_lines_emits_only_valid_first_event_and_error_frame", func(t *testing.T) {
+		var oversized strings.Builder
+		oversized.WriteString(deltaChunk)
+		oversized.WriteString("\n\n")
+		for i := 0; i < 200; i++ {
+			if i == 0 {
+				fmt.Fprintf(&oversized, "data: z%d\n", i)
+			} else {
+				fmt.Fprintf(&oversized, "z%d\n", i)
+			}
+		}
+		oversized.WriteString("\n")
+
+		cfg := &config.Config{
+			Gateway: config.GatewayConfig{
+				SSEEventMaxLines: 50,
+			},
+		}
+		c, rec, upstream := runRawChatHandler(t, cfg, streamBillingUpstreamStep{
+			body: oversized.String(),
+		})
+		require.Len(t, upstream.requests, 1)
+		require.Equal(t, "/v1/chat/completions", upstream.requests[0].path)
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.True(t, rec.Flushed)
+
+		wire := rec.Body.String()
+		require.True(t, strings.HasPrefix(wire, deltaChunk+"\n\nevent: error\n"), "wire must contain only valid delta + error frame, got: %q", wire)
+		for i := 0; i < 60; i++ {
+			require.NotContains(t, wire, fmt.Sprintf("z%d", i))
+		}
+		require.NotContains(t, wire, "[DONE]")
+		assertSSEErrorFrame(t, wire, service.OpenAIUpstreamStreamReadErrorCode)
+
+		opsErr, hasOps := service.GetOpsStreamError(c)
+		require.True(t, hasOps)
+		require.True(t, opsErr.CountTowardsSLA)
+		require.Equal(t, http.StatusBadGateway, opsErr.IntendedStatus)
+		require.Equal(t, service.OpenAIUpstreamStreamReadErrorCode, opsErr.Code)
+	})
+
+	t.Run("trunc_sse_after_finish_reason_stop_surfaces_read_error", func(t *testing.T) {
+		c, rec, upstream := runRawChatHandler(t, nil, streamBillingUpstreamStep{
+			body:    deltaChunk + "\n\n" + stopChunk + "\n\n",
+			readErr: io.ErrUnexpectedEOF,
+		})
+		require.Len(t, upstream.requests, 1)
+		require.Equal(t, "/v1/chat/completions", upstream.requests[0].path)
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		wire := rec.Body.String()
+		require.Contains(t, wire, `"content":"hello"`)
+		require.Contains(t, wire, `"finish_reason":"stop"`)
+		require.NotContains(t, wire, "[DONE]")
+		assertSSEErrorFrame(t, wire, service.OpenAIUpstreamStreamReadErrorCode)
+
+		opsErr, hasOps := service.GetOpsStreamError(c)
+		require.True(t, hasOps)
+		require.True(t, opsErr.CountTowardsSLA)
+		require.Equal(t, http.StatusBadGateway, opsErr.IntendedStatus)
+		require.Equal(t, service.OpenAIUpstreamStreamReadErrorCode, opsErr.Code)
+	})
+
+	t.Run("healthy_blank_line_closed_sse_succeeds", func(t *testing.T) {
+		c, rec, upstream := runRawChatHandler(t, nil, streamBillingUpstreamStep{
+			body: deltaChunk + "\n\n" + stopChunk + "\n\n" + usageChunk + "\n\ndata: [DONE]\n\n",
+		})
+		require.Len(t, upstream.requests, 1)
+		require.Equal(t, "/v1/chat/completions", upstream.requests[0].path)
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		wire := rec.Body.String()
+		require.Contains(t, wire, `"content":"hello"`)
+		require.Contains(t, wire, `"finish_reason":"stop"`)
+		require.Contains(t, wire, "data: [DONE]\n\n")
+		require.NotContains(t, wire, "event: error")
+
+		_, hasOps := service.GetOpsStreamError(c)
+		require.False(t, hasOps)
+	})
+}

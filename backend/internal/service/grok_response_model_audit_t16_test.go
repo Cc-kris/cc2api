@@ -93,7 +93,7 @@ func t16GrokChatSSE(model string) string {
 		"",
 		"data: [DONE]",
 		"",
-	}, "\n")
+	}, "\n") + "\n"
 }
 
 // t16GrokChatSSEWithoutUsage 复现缺用量 failover：Grok Chat 流式无 usage 帧。
@@ -103,7 +103,7 @@ func t16GrokChatSSEWithoutUsage(model string) string {
 		"",
 		"data: [DONE]",
 		"",
-	}, "\n")
+	}, "\n") + "\n"
 }
 
 func t16GrokOAuthService(upstream *httpUpstreamRecorder, accounts ...*Account) *OpenAIGatewayService {

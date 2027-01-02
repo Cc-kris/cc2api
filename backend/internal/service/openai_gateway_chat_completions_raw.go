@@ -428,9 +428,12 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	clientDisconnected := false
 	clientOutputStarted := false
 	pendingLines := make([]string, 0, 8)
+	eventLines := make([]string, 0, 8)
 	refusalDetector := newOpenAIChatSilentRefusalDetector()
 	requireUsage := requiresBillableGrokChatUsage(account, originalModel, billingModel, upstreamModel, channelRequestedModelFromGin(c))
 	var terminal openAIRawStreamTerminalState
+	sawSSEStream := false
+	unclosedSSEEvent := false
 
 	writeLine := func(line string) {
 		if clientDisconnected {
@@ -470,53 +473,72 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	lacksUsage := func() bool {
 		return requireUsage && !refusalDetector.sawError && !hasBillableGrokChatUsage(usage)
 	}
-	for scanner.Scan() {
-		line := scanner.Text()
-		if payload, ok := extractOpenAISSEDataLine(line); ok {
-			trimmedPayload := strings.TrimSpace(payload)
-			terminal.ObserveDataLine(trimmedPayload)
-			if trimmedPayload == "[DONE]" {
-				if lacksUsage() {
-					return nil, missingUsage()
+	commitEvent := func(lines []string, includeBlankLine bool) error {
+		sawDoneInEvent := false
+		for _, line := range lines {
+			if isOpenAIRawSSEFieldLine(line) {
+				sawSSEStream = true
+			}
+			if payload, ok := extractOpenAISSEDataLine(line); ok {
+				trimmedPayload := strings.TrimSpace(payload)
+				terminal.ObserveDataLine(trimmedPayload)
+				if trimmedPayload == "[DONE]" {
+					sawDoneInEvent = true
+				} else {
+					requireUsage = requireUsage || requiresBillableGrokChatUsage(nil, gjson.Get(payload, "model").String())
+					if u := extractCCStreamUsage(payload); u != nil {
+						if requireUsage {
+							u.CacheCreationInputTokens = int(gjson.Get(payload, "usage.cache_creation_input_tokens").Int())
+						}
+						// An empty trailing usage object cannot erase a billable snapshot.
+						if !requireUsage || !hasBillableGrokChatUsage(usage) || hasBillableGrokChatUsage(*u) {
+							usage = *u
+						}
+					}
+					eventType := gjson.Get(payload, "type").String()
+					tierObserver.ObservePayload([]byte(payload), eventType)
+					// V06-T16：审计观测不再依赖"客户端模型被映射改写"。
+					// 未映射（原样透传）的 Grok 模型同样要记录上游实际返回的模型。
+					if strings.Contains(payload, `"model"`) {
+						observeOpenAIResponseModel(c, []byte(payload), eventType)
+					}
+					if firstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) {
+						elapsed := int(time.Since(startTime).Milliseconds())
+						firstTokenMs = &elapsed
+					}
 				}
 			} else {
-				requireUsage = requireUsage || requiresBillableGrokChatUsage(nil, gjson.Get(payload, "model").String())
-				if u := extractCCStreamUsage(payload); u != nil {
-					if requireUsage {
-						u.CacheCreationInputTokens = int(gjson.Get(payload, "usage.cache_creation_input_tokens").Int())
-					}
-					// An empty trailing usage object cannot erase a billable snapshot.
-					if !requireUsage || !hasBillableGrokChatUsage(usage) || hasBillableGrokChatUsage(*u) {
-						usage = *u
-					}
-				}
-				eventType := gjson.Get(payload, "type").String()
-				tierObserver.ObservePayload([]byte(payload), eventType)
-				// V06-T16：审计观测不再依赖"客户端模型被映射改写"。
-				// 未映射（原样透传）的 Grok 模型同样要记录上游实际返回的模型。
-				if strings.Contains(payload, `"model"`) {
-					observeOpenAIResponseModel(c, []byte(payload), eventType)
-				}
-				if firstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) {
-					elapsed := int(time.Since(startTime).Milliseconds())
-					firstTokenMs = &elapsed
-				}
+				terminal.ObserveNonDataLine(line)
 			}
-		} else {
-			terminal.ObserveNonDataLine(line)
+			refusalDetector.ObserveSSELine(line)
 		}
-		refusalDetector.ObserveSSELine(line)
-
-		writeLine(s.replaceModelInSSELine(line, upstreamModel, originalModel))
-		if line == "" {
-			if !clientDisconnected && clientOutputStarted {
-				c.Writer.Flush()
-			}
-			continue
+		if sawDoneInEvent && lacksUsage() {
+			return missingUsage()
+		}
+		for _, line := range lines {
+			writeLine(s.replaceModelInSSELine(line, upstreamModel, originalModel))
+		}
+		if includeBlankLine {
+			writeLine("")
 		}
 		if !clientDisconnected && clientOutputStarted {
 			c.Writer.Flush()
 		}
+		return nil
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.TrimRight(line, "\r\n") != "" {
+			eventLines = append(eventLines, line)
+			continue
+		}
+		if err := commitEvent(eventLines, true); err != nil {
+			clear(eventLines)
+			return nil, err
+		}
+		clear(eventLines)
+		eventLines = eventLines[:0]
 	}
 
 	resultWithUsage := func() *OpenAIForwardResult {
@@ -543,7 +565,28 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	}
 
 	scanErr := scanner.Err()
-	if lacksUsage() && scanErr == nil {
+	if len(eventLines) > 0 {
+		// Buffer trailing lines without a closing blank line (\n\n):
+		// - On any scan error (e.g. io.ErrUnexpectedEOF / errSSETransportLimit),
+		//   discard unclosed lines so partial or oversized frames never leak.
+		// - On clean EOF for an SSE stream, discard the unclosed SSE event and
+		//   mark truncation so an unclosed `data: [DONE]` never masquerades as
+		//   a valid completion.
+		// - On clean EOF for a non-SSE raw body (e.g. bare JSON passthrough),
+		//   commit normally so non-SSE passthrough remains intact.
+		if scanErr != nil || sawSSEStream || hasOpenAIRawSSEFieldLine(eventLines) {
+			if scanErr == nil {
+				unclosedSSEEvent = true
+			}
+		} else if err := commitEvent(eventLines, false); err != nil {
+			clear(eventLines)
+			return nil, err
+		}
+		clear(eventLines)
+		eventLines = eventLines[:0]
+	}
+
+	if lacksUsage() && scanErr == nil && !unclosedSSEEvent {
 		return nil, missingUsage()
 	}
 	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
@@ -552,7 +595,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 		)
 	}
-	if scanErr == nil && !clientDisconnected && !clientOutputStarted && refusalDetector.IsSilentRefusal() {
+	if scanErr == nil && !unclosedSSEEvent && !clientDisconnected && !clientOutputStarted && refusalDetector.IsSilentRefusal() {
 		return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
 	}
 
@@ -565,18 +608,23 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		errors.Is(scanErr, context.DeadlineExceeded) ||
 		(reqCtx != nil && reqCtx.Err() != nil)
 
-	if !clientAborted && (terminal.IsTruncated() || (scanErr != nil && !terminal.Terminated())) {
+	if !clientAborted && (terminal.IsTruncated() || (!terminal.sawDone && (unclosedSSEEvent || scanErr != nil))) {
 		cause := scanErr
 		if cause == nil {
 			cause = ErrOpenAIUpstreamStreamTruncated
 		}
+		accountID := int64(0)
+		if account != nil {
+			accountID = account.ID
+		}
 		logger.L().Warn("openai chat_completions raw: upstream stream truncated before terminal chunk",
 			zap.Error(cause),
 			zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
-			zap.Int64("account_id", account.ID),
+			zap.Int64("account_id", accountID),
 			zap.String("upstream_model", upstreamModel),
 			zap.Bool("saw_sse_data", terminal.sawDataLine),
 			zap.Bool("saw_non_sse_content", terminal.sawNonSSEContent),
+			zap.Bool("unclosed_sse_event", unclosedSSEEvent),
 			zap.Bool("client_output_started", clientOutputStarted),
 		)
 		if !clientOutputStarted {
@@ -613,6 +661,32 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	}
 
 	return resultWithUsage(), nil
+}
+
+func isOpenAIRawSSEFieldLine(line string) bool {
+	if _, ok := extractOpenAISSEDataLine(line); ok {
+		return true
+	}
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, ":") {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.HasPrefix(lower, "event:") ||
+		strings.HasPrefix(lower, "id:") ||
+		strings.HasPrefix(lower, "retry:")
+}
+
+func hasOpenAIRawSSEFieldLine(lines []string) bool {
+	for _, line := range lines {
+		if isOpenAIRawSSEFieldLine(line) {
+			return true
+		}
+	}
+	return false
 }
 
 // ensureOpenAIChatStreamUsage 确保 raw Chat Completions 流式请求会让上游返回 usage。
