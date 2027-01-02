@@ -6005,6 +6005,10 @@ type stagedOpenAISSEEventCommit struct {
 	message                  string
 }
 
+func (c *stagedOpenAISSEEventCommit) latched() bool {
+	return c != nil && (c.hasErrorFailover || c.hasFailedEvent)
+}
+
 func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	ctx context.Context,
 	resp *http.Response,
@@ -6295,10 +6299,15 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			pendingSSEEventType = ""
 			openEventActive = false
 			openEventTouchedTerminal = false
-		} else if !openEventActive {
-			saveEventCheckpoint()
-			openEventActive = true
-			openEventTouchedTerminal = false
+		} else {
+			if stagedEventCommit.latched() {
+				continue
+			}
+			if !openEventActive {
+				saveEventCheckpoint()
+				openEventActive = true
+				openEventTouchedTerminal = false
+			}
 		}
 		// Process the blank delimiter before finishing. A pending bare error
 		// (even if followed by [DONE]) still needs an authoritative terminal.
@@ -6441,7 +6450,6 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				}
 				commit := ensureStagedEventCommit()
 				commit.hasFailedEvent = true
-				commit.hasErrorFailover = false
 				commit.outputStartedBeforeEvent = openAIStreamClientOutputStarted(c, eventCheckpoint.clientOutputStarted)
 				commit.cyberHit = cyberHit
 				commit.payload = bytes.Clone(dataBytes)
@@ -8159,6 +8167,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			eventInProgress = false
 			pendingSSEEventType = ""
 		} else {
+			if stagedEventCommit.latched() {
+				return
+			}
 			if !openEventActive {
 				saveEventCheckpoint()
 				openEventActive = true
@@ -8398,7 +8409,6 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				}
 				commit := ensureStagedEventCommit()
 				commit.hasFailedEvent = true
-				commit.hasErrorFailover = false
 				commit.outputStartedBeforeEvent = openAIStreamClientOutputStarted(c, eventCheckpoint.clientOutputStarted)
 				commit.cyberHit = cyberHit
 				commit.payload = bytes.Clone(dataBytes)

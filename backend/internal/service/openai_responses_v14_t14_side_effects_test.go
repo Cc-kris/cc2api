@@ -541,3 +541,176 @@ func TestOpenAIResponsesV14T14_GrokSearchCounterRollsBackOnUnclosedTerminal(t *t
 		}
 	})
 }
+
+func TestOpenAIResponsesV14T14_MultiDataSameEventPreservesFirstLatchedDecision(t *testing.T) {
+	const (
+		created = "event: response.created\n" +
+			`data: {"type":"response.created","response":{"id":"resp_multi","model":"gpt-5.4-created","status":"in_progress","created_at":1}}` + "\n\n"
+		retryableBareErrorLine = `data: {"type":"error","error":{"type":"server_error","code":"server_error","message":"transient upstream failure"}}`
+		cyberFailedLine        = `data: {"type":"response.failed","response":{"id":"resp_multi","status":"failed","created_at":1,"error":{"code":"cyber_policy","message":"should not clobber failover"},"usage":{"input_tokens":13,"output_tokens":5}}}`
+		contentPolicyFailed    = `data: {"type":"response.failed","response":{"id":"resp_multi","status":"failed","created_at":1,"error":{"code":"content_policy","message":"blocked by policy"},"usage":{"input_tokens":6,"output_tokens":1}}}`
+		completedLine          = `data: {"type":"response.completed","response":{"id":"resp_multi","status":"completed","created_at":1,"output":[],"usage":{"input_tokens":12,"output_tokens":5}}}`
+	)
+
+	type modeCase struct {
+		name        string
+		passthrough bool
+		intervalSec int
+	}
+	modes := []modeCase{
+		{name: "passthrough", passthrough: true},
+		{name: "ordinary_sync", passthrough: false, intervalSec: 0},
+		{name: "ordinary_async", passthrough: false, intervalSec: 30},
+	}
+
+	t.Run("retryable_error_latches_over_second_data_line_in_same_event", func(t *testing.T) {
+		secondLines := []struct {
+			name string
+			line string
+		}{
+			{name: "followed_by_response_failed", line: cyberFailedLine},
+			{name: "followed_by_response_completed", line: completedLine},
+		}
+		for _, mode := range modes {
+			for _, second := range secondLines {
+				t.Run(mode.name+"/"+second.name+"/closed_commits_first_failover", func(t *testing.T) {
+					gin.SetMode(gin.TestMode)
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+					svc := &OpenAIGatewayService{
+						cfg:           &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: mode.intervalSec}},
+						toolCorrector: NewCodexToolCorrector(),
+					}
+					wire := created + retryableBareErrorLine + "\n" + second.line + "\n\n"
+					resp := &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"text/event-stream"}},
+						Body:       io.NopCloser(strings.NewReader(wire)),
+					}
+					acct := &Account{ID: 14160, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+					var err error
+					var inTok, outTok int
+					if mode.passthrough {
+						res, runErr := svc.handleStreamingResponsePassthrough(context.Background(), resp, c, acct, time.Now(), "gpt-5.4", "gpt-5.4")
+						err = runErr
+						if res != nil && res.usage != nil {
+							inTok, outTok = res.usage.InputTokens, res.usage.OutputTokens
+						}
+					} else {
+						res, runErr := svc.handleStreamingResponse(context.Background(), resp, c, acct, time.Now(), "gpt-5.4", "gpt-5.4")
+						err = runErr
+						if res != nil && res.usage != nil {
+							inTok, outTok = res.usage.InputTokens, res.usage.OutputTokens
+						}
+					}
+					var failoverErr *UpstreamFailoverError
+					require.ErrorAs(t, err, &failoverErr)
+					require.Contains(t, string(failoverErr.ResponseBody), "transient upstream failure")
+					require.Empty(t, rec.Body.String(), "latched pre-output failover must emit zero client bytes")
+					require.Nil(t, GetOpsCyberPolicy(c))
+					require.Zero(t, inTok)
+					require.Zero(t, outTok)
+				})
+
+				t.Run(mode.name+"/"+second.name+"/unclosed_unexpected_eof_rolls_back", func(t *testing.T) {
+					gin.SetMode(gin.TestMode)
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+					svc := &OpenAIGatewayService{
+						cfg:           &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: mode.intervalSec}},
+						toolCorrector: NewCodexToolCorrector(),
+					}
+					wire := created + retryableBareErrorLine + "\n" + second.line
+					resp := &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"text/event-stream"}},
+						Body:       &passthroughFlushTestErrorBody{payload: []byte(wire), err: io.ErrUnexpectedEOF},
+					}
+					acct := &Account{ID: 14161, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+					var err error
+					var inTok, outTok int
+					if mode.passthrough {
+						res, runErr := svc.handleStreamingResponsePassthrough(context.Background(), resp, c, acct, time.Now(), "gpt-5.4", "gpt-5.4")
+						err = runErr
+						if res != nil && res.usage != nil {
+							inTok, outTok = res.usage.InputTokens, res.usage.OutputTokens
+						}
+					} else {
+						res, runErr := svc.handleStreamingResponse(context.Background(), resp, c, acct, time.Now(), "gpt-5.4", "gpt-5.4")
+						err = runErr
+						if res != nil && res.usage != nil {
+							inTok, outTok = res.usage.InputTokens, res.usage.OutputTokens
+						}
+					}
+					var failoverErr *UpstreamFailoverError
+					require.ErrorAs(t, err, &failoverErr)
+					require.NotContains(t, string(failoverErr.ResponseBody), "transient upstream failure")
+					require.Empty(t, rec.Body.String())
+					require.Nil(t, GetOpsCyberPolicy(c))
+					require.Zero(t, inTok)
+					require.Zero(t, outTok)
+				})
+			}
+		}
+	})
+
+	t.Run("non_retryable_response_failed_latches_over_trailing_completed_in_same_event", func(t *testing.T) {
+		for _, mode := range modes {
+			t.Run(mode.name, func(t *testing.T) {
+				gin.SetMode(gin.TestMode)
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				svc := &OpenAIGatewayService{
+					cfg:           &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: mode.intervalSec}},
+					toolCorrector: NewCodexToolCorrector(),
+				}
+				wire := created + contentPolicyFailed + "\n" + completedLine + "\n\n"
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(wire)),
+				}
+				acct := &Account{ID: 14162, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+				var err error
+				if mode.passthrough {
+					_, err = svc.handleStreamingResponsePassthrough(context.Background(), resp, c, acct, time.Now(), "gpt-5.4", "gpt-5.4")
+				} else {
+					_, err = svc.handleStreamingResponse(context.Background(), resp, c, acct, time.Now(), "gpt-5.4", "gpt-5.4")
+				}
+				require.ErrorContains(t, err, "blocked by policy")
+				require.Contains(t, rec.Body.String(), `"type":"response.failed"`)
+				require.NotContains(t, rec.Body.String(), `"type":"response.completed"`)
+			})
+		}
+	})
+
+	t.Run("post_output_continuation_retryable_error_latches_over_completed_in_same_event", func(t *testing.T) {
+		const (
+			itemAdded = `data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}` + "\n\n"
+			partAdded = `data: {"type":"response.content_part.added","sequence_number":2,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}` + "\n\n"
+			textDelta = `data: {"type":"response.output_text.delta","sequence_number":3,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"hello"}` + "\n\n"
+		)
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		sc := AttachStreamContinuation(c)
+		svc := &OpenAIGatewayService{cfg: &config.Config{}, toolCorrector: NewCodexToolCorrector()}
+		wire := created + itemAdded + partAdded + textDelta + retryableBareErrorLine + "\n" + completedLine + "\n\n"
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(wire)),
+		}
+		_, err := svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 14163, Platform: PlatformOpenAI, Type: AccountTypeOAuth}, time.Now(), "gpt-5.4", "gpt-5.4")
+		var failoverErr *UpstreamFailoverError
+		require.ErrorAs(t, err, &failoverErr)
+		require.Equal(t, GatewayFailureReasonStreamInterrupted, failoverErr.Reason)
+		require.True(t, sc.Active())
+		require.True(t, sc.Recoverable())
+		require.NotContains(t, rec.Body.String(), `"type":"response.completed"`)
+	})
+}
