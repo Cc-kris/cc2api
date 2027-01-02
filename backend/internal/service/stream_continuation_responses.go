@@ -71,6 +71,120 @@ func (sc *StreamContinuation) beginResponsesAttempt() {
 	sc.resp.partMerged = false
 }
 
+type responsesContCheckpoint struct {
+	valid            bool
+	wroteContent     bool
+	sawStopReason    bool
+	sawToolUse       bool
+	firstDeltaDone   bool
+	textLen          int
+	hasResp          bool
+	responseID       string
+	lastSeq          int64
+	nextOutputIndex  int
+	openMsg          *responsesOpenMessage
+	openMsgItemID    string
+	openMsgOutputIdx int
+	openMsgContIdx   int
+	openMsgTextLen   int
+	outputMap        map[int]int
+	merged           bool
+	mergedUpItemID   string
+	partMerged       bool
+	lastMergedText   string
+	lastMergedItemID string
+}
+
+func (sc *StreamContinuation) checkpointResponses() responsesContCheckpoint {
+	if sc == nil {
+		return responsesContCheckpoint{}
+	}
+	cp := responsesContCheckpoint{
+		valid:          true,
+		wroteContent:   sc.wroteContent,
+		sawStopReason:  sc.sawStopReason,
+		sawToolUse:     sc.sawToolUse,
+		firstDeltaDone: sc.firstDeltaDone,
+		textLen:        sc.text.Len(),
+	}
+	if st := sc.resp; st != nil {
+		cp.hasResp = true
+		cp.responseID = st.responseID
+		cp.lastSeq = st.lastSeq
+		cp.nextOutputIndex = st.nextOutputIndex
+		cp.merged = st.merged
+		cp.mergedUpItemID = st.mergedUpItemID
+		cp.partMerged = st.partMerged
+		cp.lastMergedText = st.lastMergedText
+		cp.lastMergedItemID = st.lastMergedItemID
+		if st.openMsg != nil {
+			cp.openMsg = st.openMsg
+			cp.openMsgItemID = st.openMsg.itemID
+			cp.openMsgOutputIdx = st.openMsg.outputIndex
+			cp.openMsgContIdx = st.openMsg.contentIndex
+			cp.openMsgTextLen = st.openMsg.text.Len()
+		}
+		if len(st.outputMap) > 0 {
+			cp.outputMap = make(map[int]int, len(st.outputMap))
+			for k, v := range st.outputMap {
+				cp.outputMap[k] = v
+			}
+		}
+	}
+	return cp
+}
+
+func (sc *StreamContinuation) restoreResponses(cp responsesContCheckpoint) {
+	if sc == nil || !cp.valid {
+		return
+	}
+	sc.wroteContent = cp.wroteContent
+	sc.sawStopReason = cp.sawStopReason
+	sc.sawToolUse = cp.sawToolUse
+	sc.firstDeltaDone = cp.firstDeltaDone
+	if sc.text.Len() > cp.textLen {
+		prefix := sc.text.String()[:cp.textLen]
+		sc.text.Reset()
+		sc.text.WriteString(prefix)
+	}
+	if !cp.hasResp {
+		sc.resp = nil
+		return
+	}
+	st := sc.responses()
+	st.responseID = cp.responseID
+	st.lastSeq = cp.lastSeq
+	st.nextOutputIndex = cp.nextOutputIndex
+	st.merged = cp.merged
+	st.mergedUpItemID = cp.mergedUpItemID
+	st.partMerged = cp.partMerged
+	st.lastMergedText = cp.lastMergedText
+	st.lastMergedItemID = cp.lastMergedItemID
+	st.openMsg = cp.openMsg
+	if st.openMsg != nil {
+		st.openMsg.itemID = cp.openMsgItemID
+		st.openMsg.outputIndex = cp.openMsgOutputIdx
+		st.openMsg.contentIndex = cp.openMsgContIdx
+		if st.openMsg.text.Len() > cp.openMsgTextLen {
+			prefix := st.openMsg.text.String()[:cp.openMsgTextLen]
+			st.openMsg.text.Reset()
+			st.openMsg.text.WriteString(prefix)
+		}
+	}
+	if len(cp.outputMap) == 0 {
+		clear(st.outputMap)
+	} else {
+		if st.outputMap == nil {
+			st.outputMap = make(map[int]int, len(cp.outputMap))
+		} else {
+			clear(st.outputMap)
+		}
+		for k, v := range cp.outputMap {
+			st.outputMap[k] = v
+		}
+	}
+}
+
 // BuildResponsesContinuationBody 在已有输出时，把已输出正文作为 assistant 消息追加到 input，
 // 再追加一条续写指令，让新账号从断点接着写。
 func (sc *StreamContinuation) BuildResponsesContinuationBody(body []byte) []byte {

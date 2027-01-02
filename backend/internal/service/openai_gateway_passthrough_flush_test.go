@@ -1,8 +1,10 @@
 package service
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -177,11 +179,13 @@ func TestOpenAIResponsesBoundaryFlush(t *testing.T) {
 		wantFailover bool
 		wantTerminal bool
 		wantEOFError bool
+		wantReadErr  bool
 	}{
-		{"frames", strings.NewReader(prelude + delta + "\n\n" + terminal + "\n\n"), 2, false, true, false},
-		{"eof_first_delta", strings.NewReader(prelude + delta), 1, false, false, true},
-		{"preamble_only", strings.NewReader(prelude), 0, true, false, false},
-		{"terminal_then_read_error", io.MultiReader(strings.NewReader(delta+"\n\n"+terminal), iotest.ErrReader(readErr)), 2, false, true, false},
+		{"frames", strings.NewReader(prelude + delta + "\n\n" + terminal + "\n\n"), 2, false, true, false, false},
+		{"eof_first_delta", strings.NewReader(prelude + delta), 1, false, false, true, false},
+		{"preamble_only", strings.NewReader(prelude), 0, true, false, false, false},
+		{"terminal_then_read_error", io.MultiReader(strings.NewReader(delta+"\n\n"+terminal+"\n\n"), iotest.ErrReader(readErr)), 2, false, true, false, false},
+		{"unclosed_terminal_then_read_error", io.MultiReader(strings.NewReader(delta+"\n\n"+"event: response.completed\n"+terminal), iotest.ErrReader(readErr)), 2, false, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gin.SetMode(gin.TestMode)
@@ -202,6 +206,17 @@ func TestOpenAIResponsesBoundaryFlush(t *testing.T) {
 				var failure *UpstreamFailoverError
 				require.False(t, errors.As(err, &failure))
 				require.Contains(t, rec.Body.String(), `"delta":"hello"`)
+			} else if tc.wantReadErr {
+				require.ErrorIs(t, err, readErr)
+				var failure *UpstreamFailoverError
+				require.False(t, errors.As(err, &failure))
+				require.Contains(t, rec.Body.String(), `"delta":"hello"`)
+				require.Contains(t, rec.Body.String(), "event: error\n")
+				require.NotContains(t, rec.Body.String(), "event: response.completed")
+				require.NotContains(t, rec.Body.String(), `"type":"response.completed"`)
+				require.False(t, ResponsesTerminalEventWritten(c))
+				require.Zero(t, result.usage.InputTokens)
+				require.Zero(t, result.usage.OutputTokens)
 			} else {
 				require.NoError(t, err)
 			}
@@ -600,4 +615,200 @@ func TestOpenAIStreamingPassthroughBlankWriteFailureDoesNotFlushAndStillDrainsUs
 	require.Equal(t, 1, writer.failedWrites)
 	require.Equal(t, 13, result.usage.InputTokens)
 	require.Equal(t, 5, result.usage.OutputTokens)
+}
+
+func TestOpenAIResponsesV14T14_DiscardsUnclosedTerminalAndOverLimitFrames(t *testing.T) {
+	const (
+		created = "event: response.created\n" +
+			`data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress","created_at":1}}` + "\n\n"
+		delta = "event: response.output_text.delta\n" +
+			`data: {"type":"response.output_text.delta","delta":"partial-delta"}` + "\n\n"
+		completedEvent = "event: response.completed\n" +
+			`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","created_at":1,"output":[{"type":"image_generation_call","id":"img_1","result":"ZmFrZQ==","size":"1024x1024"}],"usage":{"input_tokens":19,"output_tokens":7,"total_tokens":26}}}`
+		truncatedCompletedJSON = `data: {"type":"response.completed","response":{"id":"resp_1",`
+		truncatedFailedJSON    = `data: {"type":"response.failed","response":{"id":"resp_1","error":{"code":"server_error"`
+		headerOnlyCompleted    = "event: response.completed\n"
+	)
+
+	type modeCase struct {
+		name        string
+		passthrough bool
+		intervalSec int
+	}
+	modes := []modeCase{
+		{name: "passthrough", passthrough: true},
+		{name: "ordinary_sync", passthrough: false, intervalSec: 0},
+		{name: "ordinary_async", passthrough: false, intervalSec: 30},
+	}
+
+	runStream := func(
+		t *testing.T,
+		mode modeCase,
+		gatewayCfg config.GatewayConfig,
+		body io.ReadCloser,
+		setup func(*gin.Context),
+	) (rec *httptest.ResponseRecorder, c *gin.Context, usage *OpenAIUsage, imageCount int, terminal string, err error) {
+		t.Helper()
+		gin.SetMode(gin.TestMode)
+		rec = httptest.NewRecorder()
+		c, _ = gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		if setup != nil {
+			setup(c)
+		}
+		gatewayCfg.StreamDataIntervalTimeout = mode.intervalSec
+		svc := &OpenAIGatewayService{
+			cfg:           &config.Config{Gateway: gatewayCfg},
+			toolCorrector: NewCodexToolCorrector(),
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       body,
+		}
+		account := &Account{ID: 1414, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Name: "v14-t14-test"}
+		if mode.passthrough {
+			res, runErr := svc.handleStreamingResponsePassthrough(context.Background(), resp, c, account, time.Now(), "gpt-5.4", "gpt-5.4")
+			if res != nil {
+				return rec, c, res.usage, res.imageCount, res.upstreamTerminalEvent, runErr
+			}
+			return rec, c, nil, 0, "", runErr
+		}
+		res, runErr := svc.handleStreamingResponse(context.Background(), resp, c, account, time.Now(), "gpt-5.4", "gpt-5.4")
+		if res != nil {
+			return rec, c, res.usage, res.imageCount, res.upstreamTerminalEvent, runErr
+		}
+		return rec, c, nil, 0, "", runErr
+	}
+
+	t.Run("stop_noblank_after_delta_discards_unclosed_terminal", func(t *testing.T) {
+		payloads := []struct {
+			name string
+			tail string
+		}{
+			{name: "no_trailing_lf", tail: completedEvent},
+			{name: "single_trailing_lf", tail: completedEvent + "\n"},
+			{name: "unclosed_done_no_lf", tail: "data: [DONE]"},
+			{name: "unclosed_done_single_lf", tail: "data: [DONE]\n"},
+			{name: "mid_json_truncated_completed", tail: truncatedCompletedJSON},
+			{name: "mid_json_truncated_failed", tail: truncatedFailedJSON},
+			{name: "header_only_completed", tail: headerOnlyCompleted},
+		}
+		for _, mode := range modes {
+			for _, p := range payloads {
+				t.Run(mode.name+"/"+p.name, func(t *testing.T) {
+					body := &passthroughFlushTestErrorBody{
+						payload: []byte(created + delta + p.tail),
+						err:     io.ErrUnexpectedEOF,
+					}
+					rec, c, usage, imageCount, terminal, err := runStream(t, mode, config.GatewayConfig{}, body, nil)
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+					var failoverErr *UpstreamFailoverError
+					require.False(t, errors.As(err, &failoverErr), "post-output read error must not fail over")
+					require.False(t, ResponsesTerminalEventWritten(c))
+					require.Empty(t, terminal)
+					require.NotNil(t, usage)
+					require.Zero(t, usage.InputTokens)
+					require.Zero(t, usage.OutputTokens)
+					require.Zero(t, imageCount)
+
+					wire := rec.Body.String()
+					require.Contains(t, wire, `"delta":"partial-delta"`)
+					require.NotContains(t, wire, "event: response.completed")
+					require.NotContains(t, wire, `"type":"response.completed"`)
+					require.NotContains(t, wire, `"type":"response.failed"`)
+					require.NotContains(t, wire, "[DONE]")
+					if !mode.passthrough {
+						require.Contains(t, wire, "event: error\n")
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("over_lines_after_delta_discards_unclosed_event", func(t *testing.T) {
+		var oversized strings.Builder
+		for i := range 12 {
+			if i == 0 {
+				fmt.Fprintf(&oversized, "data: y%d\n", i)
+			} else {
+				fmt.Fprintf(&oversized, "y%d\n", i)
+			}
+		}
+		oversized.WriteString("\n")
+		for _, mode := range modes {
+			t.Run(mode.name, func(t *testing.T) {
+				rec, c, _, _, _, err := runStream(
+					t,
+					mode,
+					config.GatewayConfig{SSEEventMaxLines: 5},
+					io.NopCloser(strings.NewReader(created+delta+oversized.String())),
+					nil,
+				)
+				require.ErrorIs(t, err, errSSETransportLimit)
+				require.ErrorIs(t, err, bufio.ErrTooLong)
+				require.False(t, ResponsesTerminalEventWritten(c))
+
+				wire := rec.Body.String()
+				require.Contains(t, wire, `"delta":"partial-delta"`)
+				for i := range 12 {
+					require.NotContains(t, wire, fmt.Sprintf("y%d", i))
+				}
+				if !mode.passthrough {
+					require.Contains(t, wire, "event: error\n")
+					require.Contains(t, wire, "response_too_large")
+				}
+			})
+		}
+	})
+
+	t.Run("pre_output_unclosed_terminal_rolls_back_for_failover", func(t *testing.T) {
+		for _, mode := range modes {
+			for _, tail := range []string{completedEvent, completedEvent + "\n"} {
+				name := mode.name + "/no_lf"
+				if strings.HasSuffix(tail, "\n") {
+					name = mode.name + "/single_lf"
+				}
+				t.Run(name, func(t *testing.T) {
+					body := &passthroughFlushTestErrorBody{
+						payload: []byte(created + tail),
+						err:     io.ErrUnexpectedEOF,
+					}
+					rec, c, usage, imageCount, terminal, err := runStream(t, mode, config.GatewayConfig{}, body, nil)
+					var failoverErr *UpstreamFailoverError
+					require.ErrorAs(t, err, &failoverErr)
+					require.Empty(t, rec.Body.String(), "rolled-back pre-output stream must write zero bytes downstream")
+					require.False(t, ResponsesTerminalEventWritten(c))
+					require.Empty(t, terminal)
+					require.NotNil(t, usage)
+					require.Zero(t, usage.InputTokens)
+					require.Zero(t, usage.OutputTokens)
+					require.Zero(t, imageCount)
+				})
+			}
+		}
+	})
+
+	t.Run("ordinary_continuation_recovers_after_unclosed_completed_rollback", func(t *testing.T) {
+		const itemAdded = `data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}` + "\n\n"
+		const partAdded = `data: {"type":"response.content_part.added","sequence_number":2,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}` + "\n\n"
+		const textDelta = `data: {"type":"response.output_text.delta","sequence_number":3,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"hello"}` + "\n\n"
+		var sc *StreamContinuation
+		body := &passthroughFlushTestErrorBody{
+			payload: []byte(created + itemAdded + partAdded + textDelta + completedEvent),
+			err:     io.ErrUnexpectedEOF,
+		}
+		rec, c, _, _, _, err := runStream(t, modeCase{name: "ordinary_sync"}, config.GatewayConfig{}, body, func(ctx *gin.Context) {
+			sc = AttachStreamContinuation(ctx)
+		})
+		var failoverErr *UpstreamFailoverError
+		require.ErrorAs(t, err, &failoverErr)
+		require.Equal(t, GatewayFailureReasonStreamInterrupted, failoverErr.Reason)
+		require.True(t, sc.Active())
+		require.True(t, sc.Recoverable(), "rolling back unclosed response.completed must restore continuation recoverability")
+		require.Equal(t, "hello", sc.EmittedText())
+		require.False(t, ResponsesTerminalEventWritten(c))
+		require.Contains(t, rec.Body.String(), `"delta":"hello"`)
+		require.NotContains(t, rec.Body.String(), `"type":"response.completed"`)
+	})
 }

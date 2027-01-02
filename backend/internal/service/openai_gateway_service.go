@@ -5988,6 +5988,13 @@ func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(c *gin.Contex
 	return s.newOpenAIStreamFailoverErrorWithModel(c, account, passthrough, requestID, payload, message, firstRequestedModel(canonicalModel), headers)
 }
 
+func shouldDiscardOpenOpenAISSEEvent(openEventActive, openEventTouchedTerminal bool, scanErr error) bool {
+	if !openEventActive || scanErr == nil || errors.Is(scanErr, errStreamPrefixIdleTimeout) {
+		return false
+	}
+	return openEventTouchedTerminal || errors.Is(scanErr, bufio.ErrTooLong) || errors.Is(scanErr, errSSETransportLimit)
+}
+
 func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	ctx context.Context,
 	resp *http.Response,
@@ -6124,9 +6131,97 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 	}
 
+	type passthroughEventCheckpoint struct {
+		bufLen                      int
+		pendingLen                  int
+		clientOutputStarted         bool
+		sawDone                     bool
+		sawTerminalEvent            bool
+		terminalEventType           string
+		billingLen                  int
+		usage                       OpenAIUsage
+		imageCounter                openAIImageOutputCounterSnapshot
+		firstTokenMs                *int
+		responseID                  string
+		sawFailedEvent              bool
+		sawContextWindowFailure     bool
+		failedMessage               string
+		compatibleBareError         bool
+		bareErrorPayload            []byte
+		deferredDone                bool
+		terminalSupersededBareError bool
+		createdAtTracker            responsesCreatedAtStamper
+	}
+	var eventCheckpoint passthroughEventCheckpoint
+	openEventActive := false
+	openEventTouchedTerminal := false
+	saveEventCheckpoint := func() {
+		eventCheckpoint = passthroughEventCheckpoint{
+			bufLen:                      bufferedWriter.Buffered(),
+			pendingLen:                  len(pendingLines),
+			clientOutputStarted:         clientOutputStarted,
+			sawDone:                     sawDone,
+			sawTerminalEvent:            sawTerminalEvent,
+			terminalEventType:           terminalEventType,
+			billingLen:                  len(billingPayload),
+			usage:                       *usage,
+			imageCounter:                imageCounter.Snapshot(),
+			firstTokenMs:                firstTokenMs,
+			responseID:                  responseID,
+			sawFailedEvent:              sawFailedEvent,
+			sawContextWindowFailure:     sawContextWindowFailure,
+			failedMessage:               failedMessage,
+			compatibleBareError:         compatibleBareError,
+			bareErrorPayload:            bytes.Clone(bareErrorPayload),
+			deferredDone:                deferredDone,
+			terminalSupersededBareError: terminalSupersededBareError,
+			createdAtTracker:            createdAtTracker,
+		}
+	}
+	restoreEventCheckpoint := func() {
+		if !eventCheckpoint.clientOutputStarted {
+			bufferedWriter.Reset()
+			if len(pendingLines) > eventCheckpoint.pendingLen {
+				pendingLines = pendingLines[:eventCheckpoint.pendingLen]
+			}
+		} else {
+			bufferedWriter.Truncate(eventCheckpoint.bufLen)
+		}
+		clientOutputStarted = eventCheckpoint.clientOutputStarted
+		residualEventOpen = false
+		openEventActive = false
+		openEventTouchedTerminal = false
+		pendingSSEEventType = ""
+		sawDone = eventCheckpoint.sawDone
+		sawTerminalEvent = eventCheckpoint.sawTerminalEvent
+		terminalEventType = eventCheckpoint.terminalEventType
+		billingPayload = billingPayload[:eventCheckpoint.billingLen]
+		*usage = eventCheckpoint.usage
+		imageCounter.Restore(eventCheckpoint.imageCounter)
+		firstTokenMs = eventCheckpoint.firstTokenMs
+		responseID = eventCheckpoint.responseID
+		sawFailedEvent = eventCheckpoint.sawFailedEvent
+		sawContextWindowFailure = eventCheckpoint.sawContextWindowFailure
+		failedMessage = eventCheckpoint.failedMessage
+		compatibleBareError = eventCheckpoint.compatibleBareError
+		bareErrorPayload = bytes.Clone(eventCheckpoint.bareErrorPayload)
+		deferredDone = eventCheckpoint.deferredDone
+		terminalSupersededBareError = eventCheckpoint.terminalSupersededBareError
+		createdAtTracker = eventCheckpoint.createdAtTracker
+	}
+
 	terminalFrameComplete := false
 	for !terminalFrameComplete && documentScanner.Scan() {
 		line := documentScanner.Text()
+		if line == "" {
+			pendingSSEEventType = ""
+			openEventActive = false
+			openEventTouchedTerminal = false
+		} else if !openEventActive {
+			saveEventCheckpoint()
+			openEventActive = true
+			openEventTouchedTerminal = false
+		}
 		// Process the blank delimiter before finishing. A pending bare error
 		// (even if followed by [DONE]) still needs an authoritative terminal.
 		terminalFrameComplete = line == "" && sawTerminalEvent && len(bareErrorPayload) == 0
@@ -6138,7 +6233,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		var beforeContentParts, afterContentParts [][]byte
 		if eventType, ok := extractOpenAISSEEventLine(line); ok {
 			pendingSSEEventType = eventType
-			if synthesizeBareError && strings.TrimSpace(eventType) == "error" {
+			trimmedEventType := strings.TrimSpace(eventType)
+			if openAIStreamEventTypeIsTerminal(trimmedEventType) || trimmedEventType == "error" {
+				openEventTouchedTerminal = true
+			}
+			if synthesizeBareError && trimmedEventType == "error" {
 				// Keep the event header with its bare-error payload; the handler
 				// synthesizes a sole response.failed after draining the stream.
 				continue
@@ -6197,7 +6296,16 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			if trimmedData != "[DONE]" {
 				eventType = effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
 			}
-			if openAIStreamEventTypeIsTerminal(eventType) {
+			trimmedEventType := strings.TrimSpace(eventType)
+			isTerminalOrError := trimmedData == "[DONE]" ||
+				openAIStreamEventIsTerminalWithType(trimmedData, eventType) ||
+				openAIStreamEventTypeIsTerminal(trimmedEventType) ||
+				trimmedEventType == "error"
+			validTerminalJSON := trimmedData == "[DONE]" || !isTerminalOrError || json.Valid(dataBytes)
+			if isTerminalOrError {
+				openEventTouchedTerminal = true
+			}
+			if validTerminalJSON && openAIStreamEventTypeIsTerminal(eventType) {
 				terminalEventType = eventType
 				compatibleBareError = false
 				if len(bareErrorPayload) > 0 {
@@ -6223,7 +6331,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				line = "data: " + string(restoredData)
 			}
 			cyberHit := false
-			if eventType == "response.failed" || eventType == "error" {
+			if validTerminalJSON && (eventType == "response.failed" || eventType == "error") {
 				// Failed events carry the usage already consumed upstream; parse
 				// it before marking cyber so the mark sees the real token counts.
 				s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
@@ -6239,7 +6347,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					})
 				}
 			}
-			if eventType == "response.failed" {
+			if validTerminalJSON && eventType == "response.failed" {
 				if sawFailedEvent {
 					// A repeated failed terminal must not be delivered or settle
 					// account health twice for the same turn.
@@ -6274,7 +6382,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				forceFlushFailedEvent = true
 				sawFailedEvent = true
 			}
-			if eventType == "error" && !sawFailedEvent {
+			if validTerminalJSON && eventType == "error" && !sawFailedEvent {
 				message := extractOpenAISSEErrorMessage(dataBytes)
 				if isOpenAIContextWindowError(message, dataBytes) {
 					sawContextWindowFailure = true
@@ -6299,7 +6407,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			if trimmedData != "[DONE]" {
 				billingPayload = appendFinanceBillingPayload(billingPayload, []byte("data: "+string(dataBytes)+"\n\n"))
 			}
-			if openAIStreamEventIsTerminalWithType(trimmedData, eventType) {
+			if validTerminalJSON && openAIStreamEventIsTerminalWithType(trimmedData, eventType) {
 				sawTerminalEvent = true
 			}
 			if imageOutput, imageOK := extractImageGenerationOutputFromSSEData(dataBytes, streamSeenImages); imageOK {
@@ -6368,6 +6476,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 	}
 	stopPreOutputKeepalive()
+	if shouldDiscardOpenOpenAISSEEvent(openEventActive, openEventTouchedTerminal, documentScanner.Err()) {
+		restoreEventCheckpoint()
+	}
 	if terminalFrameComplete && terminalSupersededBareError && !clientDisconnected {
 		if trailer := readOpenAIBareErrorDoneTrailer(resp, documentScanner.nextLine); trailer != "" {
 			if _, err := fmt.Fprintln(w, trailer+"\n"); err == nil {
@@ -7611,6 +7722,82 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	streamSequence := newResponsesStreamSequence()
 	streamImageOutputs := make([]json.RawMessage, 0, 1)
 	streamSeenImages := make(map[string]struct{})
+	type responseEventCheckpoint struct {
+		bufLen                      int
+		clientOutputStarted         bool
+		sawTerminalEvent            bool
+		terminalEventType           string
+		billingLen                  int
+		usage                       OpenAIUsage
+		imageCounter                openAIImageOutputCounterSnapshot
+		firstTokenMs                *int
+		responseID                  string
+		sawFailedEvent              bool
+		sawContextWindowFailure     bool
+		failedMessage               string
+		compatibleBareError         bool
+		bareErrorPayload            []byte
+		deferredDone                bool
+		terminalSupersededBareError bool
+		bareErrorSideEffectsPending bool
+		createdAtStamper            responsesCreatedAtStamper
+		streamSequence              responsesStreamSequence
+		streamCont                  responsesContCheckpoint
+	}
+	var eventCheckpoint responseEventCheckpoint
+	openEventActive := false
+	openEventTouchedTerminal := false
+	saveEventCheckpoint := func() {
+		eventCheckpoint = responseEventCheckpoint{
+			bufLen:                      bufferedWriter.Buffered(),
+			clientOutputStarted:         clientOutputStarted,
+			sawTerminalEvent:            sawTerminalEvent,
+			terminalEventType:           terminalEventType,
+			billingLen:                  len(billingPayload),
+			usage:                       *usage,
+			imageCounter:                imageCounter.Snapshot(),
+			firstTokenMs:                firstTokenMs,
+			responseID:                  responseID,
+			sawFailedEvent:              sawFailedEvent,
+			sawContextWindowFailure:     sawContextWindowFailure,
+			failedMessage:               failedMessage,
+			compatibleBareError:         compatibleBareError,
+			bareErrorPayload:            bytes.Clone(bareErrorPayload),
+			deferredDone:                deferredDone,
+			terminalSupersededBareError: terminalSupersededBareError,
+			bareErrorSideEffectsPending: bareErrorSideEffectsPending,
+			createdAtStamper:            createdAtStamper,
+			streamSequence:              *streamSequence,
+			streamCont:                  streamCont.checkpointResponses(),
+		}
+	}
+	restoreEventCheckpoint := func() {
+		bufferedWriter.Truncate(eventCheckpoint.bufLen)
+		clientOutputStarted = eventCheckpoint.clientOutputStarted
+		eventInProgress = false
+		eventShouldFlush = false
+		openEventActive = false
+		openEventTouchedTerminal = false
+		pendingSSEEventType = ""
+		sawTerminalEvent = eventCheckpoint.sawTerminalEvent
+		terminalEventType = eventCheckpoint.terminalEventType
+		billingPayload = billingPayload[:eventCheckpoint.billingLen]
+		*usage = eventCheckpoint.usage
+		imageCounter.Restore(eventCheckpoint.imageCounter)
+		firstTokenMs = eventCheckpoint.firstTokenMs
+		responseID = eventCheckpoint.responseID
+		sawFailedEvent = eventCheckpoint.sawFailedEvent
+		sawContextWindowFailure = eventCheckpoint.sawContextWindowFailure
+		failedMessage = eventCheckpoint.failedMessage
+		compatibleBareError = eventCheckpoint.compatibleBareError
+		bareErrorPayload = bytes.Clone(eventCheckpoint.bareErrorPayload)
+		deferredDone = eventCheckpoint.deferredDone
+		terminalSupersededBareError = eventCheckpoint.terminalSupersededBareError
+		bareErrorSideEffectsPending = eventCheckpoint.bareErrorSideEffectsPending
+		createdAtStamper = eventCheckpoint.createdAtStamper
+		*streamSequence = eventCheckpoint.streamSequence
+		streamCont.restoreResponses(eventCheckpoint.streamCont)
+	}
 	resultWithUsage := func() *openaiStreamingResult {
 		return &openaiStreamingResult{
 			usage:                 usage,
@@ -7742,6 +7929,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		if scanErr == nil {
 			return nil, nil, false
 		}
+		if shouldDiscardOpenOpenAISSEEvent(openEventActive, openEventTouchedTerminal, scanErr) {
+			restoreEventCheckpoint()
+		}
 		if sawTerminalEvent || sawFailedEvent {
 			if !sawFailedEvent {
 				logger.LegacyPrintf("service.openai_gateway", "Upstream scan ended after terminal event: %v", scanErr)
@@ -7797,12 +7987,23 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		if streamFailoverErr != nil {
 			return
 		}
-		eventInProgress = line != ""
-		if !eventInProgress {
+		if line == "" {
+			eventInProgress = false
 			pendingSSEEventType = ""
+		} else {
+			if !openEventActive {
+				saveEventCheckpoint()
+				openEventActive = true
+				openEventTouchedTerminal = false
+			}
+			eventInProgress = true
 		}
 		if eventType, ok := extractOpenAISSEEventLine(line); ok {
 			pendingSSEEventType = eventType
+			trimmedEventType := strings.TrimSpace(eventType)
+			if openAIStreamEventTypeIsTerminal(trimmedEventType) || trimmedEventType == "error" {
+				openEventTouchedTerminal = true
+			}
 			if synthesizeBareError && (eventType == "error" || (len(bareErrorPayload) > 0 && eventType != "response.failed")) {
 				// The data line will decide whether a later completed event
 				// supersedes the pending bare error.
@@ -7816,6 +8017,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		if data, ok := extractOpenAISSEDataLine(line); ok {
 			originalData := data
 			originalDone := strings.TrimSpace(data) == "[DONE]"
+			if originalDone {
+				openEventTouchedTerminal = true
+			}
 			if originalDone && len(bareErrorPayload) > 0 && !sawFailedEvent {
 				deferredDone = true
 				return
@@ -7833,8 +8037,17 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			// Keep the original type for terminal detection and model audit. Only
 			// downstream processing uses the trimmed type or SSE event fallback.
 			originalEventType := effectiveOpenAISSEEventType([]byte(data), pendingSSEEventType)
-			if openAIStreamEventTypeIsTerminal(originalEventType) {
-				terminalEventType = strings.TrimSpace(originalEventType)
+			trimmedOriginalEventType := strings.TrimSpace(originalEventType)
+			isOriginalTerminalOrError := originalDone ||
+				openAIStreamEventIsTerminalWithType(originalData, originalEventType) ||
+				openAIStreamEventTypeIsTerminal(trimmedOriginalEventType) ||
+				trimmedOriginalEventType == "error"
+			validOriginalTerminalJSON := originalDone || !isOriginalTerminalOrError || json.Valid([]byte(originalData))
+			if isOriginalTerminalOrError {
+				openEventTouchedTerminal = true
+			}
+			if validOriginalTerminalJSON && openAIStreamEventTypeIsTerminal(originalEventType) {
+				terminalEventType = trimmedOriginalEventType
 				compatibleBareError = false
 				if len(bareErrorPayload) > 0 {
 					bareErrorPayload = nil
@@ -7887,13 +8100,28 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			if strings.TrimSpace(data) != "[DONE]" {
 				billingPayload = appendFinanceBillingPayload(billingPayload, []byte("data: "+string(dataBytes)+"\n\n"))
 			}
+			var validTerminalJSON bool
 			if data == originalData {
-				sawTerminalEvent = sawTerminalEvent || openAIStreamEventIsTerminalWithType(originalData, originalEventType)
+				validTerminalJSON = validOriginalTerminalJSON
+				if validTerminalJSON {
+					sawTerminalEvent = sawTerminalEvent || openAIStreamEventIsTerminalWithType(originalData, originalEventType)
+				}
 			} else {
 				// A compatibility transform can reserialize an event. Read the
 				// final wire type anew rather than assuming identical semantics.
 				originalEventType = effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
-				sawTerminalEvent = sawTerminalEvent || openAIStreamEventIsTerminalWithType(data, originalEventType)
+				trimmedTransformedType := strings.TrimSpace(originalEventType)
+				isTransformedTerminalOrError := originalDone ||
+					openAIStreamEventIsTerminalWithType(data, originalEventType) ||
+					openAIStreamEventTypeIsTerminal(trimmedTransformedType) ||
+					trimmedTransformedType == "error"
+				validTerminalJSON = originalDone || !isTransformedTerminalOrError || json.Valid(dataBytes)
+				if isTransformedTerminalOrError {
+					openEventTouchedTerminal = true
+				}
+				if validTerminalJSON {
+					sawTerminalEvent = sawTerminalEvent || openAIStreamEventIsTerminalWithType(data, originalEventType)
+				}
 			}
 			eventType := strings.TrimSpace(originalEventType)
 			if eventType == "" {
@@ -7901,7 +8129,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			}
 			if originalDone {
 				terminalEventType = "[DONE]"
-			} else if openAIStreamEventTypeIsTerminal(eventType) {
+			} else if validTerminalJSON && openAIStreamEventTypeIsTerminal(eventType) {
 				terminalEventType = eventType
 			}
 			if restored := restoreOpenAIResponsesInstructionsEchoInEvent(c, dataBytes); !bytes.Equal(restored, dataBytes) {
@@ -7933,7 +8161,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			afterContentParts := streamContentParts.After(dataBytes)
 			forceFlushFailedEvent := false
 			cyberHit := false
-			if eventType == "response.failed" || eventType == "error" {
+			if validTerminalJSON && (eventType == "response.failed" || eventType == "error") {
 				// Failed events carry the usage already consumed upstream; parse
 				// it before marking cyber so the mark sees the real token counts.
 				s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
@@ -7949,7 +8177,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 					})
 				}
 			}
-			if eventType == "error" && !sawFailedEvent {
+			if validTerminalJSON && eventType == "error" && !sawFailedEvent {
 				message := extractOpenAISSEErrorMessage(dataBytes)
 				if isOpenAIContextWindowError(message, dataBytes) {
 					sawContextWindowFailure = true
@@ -7974,7 +8202,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				}
 				compatibleBareError = account != nil && account.Platform == PlatformOpenAI
 			}
-			if eventType == "response.failed" {
+			if validTerminalJSON && eventType == "response.failed" {
 				if sawFailedEvent {
 					// A repeated failed terminal must not be delivered or settle
 					// account health twice for the same turn.
@@ -8111,6 +8339,10 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				}
 				eventShouldFlush = false
 			}
+		}
+		if line == "" {
+			openEventActive = false
+			openEventTouchedTerminal = false
 		}
 	}
 

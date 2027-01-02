@@ -53,3 +53,49 @@ func TestResponsesStreamWriteBufferBoundaryIsExactAndOverflowIsSticky(t *testing
 	require.NoError(t, staged.Flush())
 	require.Empty(t, downstream.String())
 }
+
+func TestResponsesStreamWriteBufferTruncatePreservesClosedPrefixAndClearsOverflow(t *testing.T) {
+	var downstream bytes.Buffer
+	staged := newResponsesStreamWriteBuffer(&downstream, 64)
+	closedPrefix := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n"
+	_, err := staged.WriteString(closedPrefix)
+	require.NoError(t, err)
+	checkpointLen := staged.Buffered()
+
+	_, err = staged.WriteString("event: response.completed\ndata: {\"type\":\"response.completed\"}\n")
+	require.NoError(t, err)
+	require.Greater(t, staged.Buffered(), checkpointLen)
+
+	// Truncating beyond current length is a safe no-op.
+	staged.Truncate(staged.Buffered() + 100)
+	require.Greater(t, staged.Buffered(), checkpointLen)
+
+	// Truncating back to the checkpoint discards only the unclosed suffix.
+	staged.Truncate(checkpointLen)
+	require.Equal(t, checkpointLen, staged.Buffered())
+	require.NoError(t, staged.Flush())
+	require.Equal(t, closedPrefix, downstream.String())
+
+	// Overflow inside an unclosed event is cleared once truncated below limit.
+	downstream.Reset()
+	_, err = staged.WriteString(closedPrefix)
+	require.NoError(t, err)
+	checkpointLen = staged.Buffered()
+	_, err = staged.WriteString(strings.Repeat("x", staged.limit))
+	require.ErrorIs(t, err, errResponsesStreamOutputBufferFull)
+	require.ErrorIs(t, staged.Flush(), errResponsesStreamOutputBufferFull)
+
+	staged.Truncate(checkpointLen)
+	require.Equal(t, checkpointLen, staged.Buffered())
+	_, err = staged.WriteString("event: error\ndata: {\"type\":\"error\"}\n\n")
+	require.NoError(t, err)
+	require.NoError(t, staged.Flush())
+	require.Equal(t, closedPrefix+"event: error\ndata: {\"type\":\"error\"}\n\n", downstream.String())
+
+	// Truncate(<=0) resets and releases oversized buffers.
+	_, err = staged.WriteString(strings.Repeat("a", responsesStreamWriteSlack+1))
+	require.NoError(t, err)
+	staged.Truncate(0)
+	require.Zero(t, staged.Buffered())
+	require.Zero(t, staged.buf.Cap())
+}

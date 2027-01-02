@@ -24,6 +24,62 @@ func newOpenAIImageOutputCounter() *openAIImageOutputCounter {
 	}
 }
 
+type openAIImageOutputCounterSnapshot struct {
+	seen         map[string]struct{}
+	seenSizes    map[string]string
+	seenOrder    []string
+	dataSizes    []string
+	count        int
+	maxDataCount int
+}
+
+func (c *openAIImageOutputCounter) Snapshot() openAIImageOutputCounterSnapshot {
+	if c == nil || (c.count == 0 && c.maxDataCount == 0 && len(c.seen) == 0 && len(c.seenSizes) == 0 && len(c.seenOrder) == 0 && len(c.dataSizes) == 0) {
+		return openAIImageOutputCounterSnapshot{}
+	}
+	snap := openAIImageOutputCounterSnapshot{
+		seen:         make(map[string]struct{}, len(c.seen)),
+		seenSizes:    make(map[string]string, len(c.seenSizes)),
+		seenOrder:    append([]string(nil), c.seenOrder...),
+		dataSizes:    append([]string(nil), c.dataSizes...),
+		count:        c.count,
+		maxDataCount: c.maxDataCount,
+	}
+	for k := range c.seen {
+		snap.seen[k] = struct{}{}
+	}
+	for k, v := range c.seenSizes {
+		snap.seenSizes[k] = v
+	}
+	return snap
+}
+
+func (c *openAIImageOutputCounter) Restore(snap openAIImageOutputCounterSnapshot) {
+	if c == nil {
+		return
+	}
+	if c.seen == nil {
+		c.seen = make(map[string]struct{}, len(snap.seen))
+	} else {
+		clear(c.seen)
+	}
+	for k := range snap.seen {
+		c.seen[k] = struct{}{}
+	}
+	if c.seenSizes == nil {
+		c.seenSizes = make(map[string]string, len(snap.seenSizes))
+	} else {
+		clear(c.seenSizes)
+	}
+	for k, v := range snap.seenSizes {
+		c.seenSizes[k] = v
+	}
+	c.seenOrder = append(c.seenOrder[:0], snap.seenOrder...)
+	c.dataSizes = append(c.dataSizes[:0], snap.dataSizes...)
+	c.count = snap.count
+	c.maxDataCount = snap.maxDataCount
+}
+
 func (c *openAIImageOutputCounter) Count() int {
 	if c == nil {
 		return 0

@@ -250,8 +250,8 @@ func TestOpenAIResponseFlush_CommentAndEOFOnlyFlushCompleteResidual(t *testing.T
 	require.True(t, strings.HasSuffix(flushes[2], "data: [DONE]\n\n"), "EOF must delimit and flush only the remaining bytes")
 }
 
-func TestOpenAIResponseFlush_TerminalReadErrorFlushesResidual(t *testing.T) {
-	body := "data: [DONE]\n"
+func TestOpenAIResponseFlush_ClosedTerminalThenReadErrorSucceeds(t *testing.T) {
+	body := "data: [DONE]\n\n"
 	recorder := newOpenAIResponseFlushRecorder()
 
 	result, err := runOpenAIResponseFlushTest(recorder, &openAIResponseFlushReadError{payload: []byte(body)}, config.GatewayConfig{})
@@ -259,9 +259,118 @@ func TestOpenAIResponseFlush_TerminalReadErrorFlushesResidual(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	gotBody, flushes := recorder.snapshot()
-	require.Equal(t, body+"\n", gotBody)
-	require.Equal(t, []string{body + "\n"}, flushes)
+	require.Equal(t, body, gotBody)
+	require.Equal(t, []string{body}, flushes)
 }
+
+func TestOpenAIResponseFlush_UnclosedTerminalReadErrorDiscardsFrame(t *testing.T) {
+	t.Run("pre_output_unclosed_done_fails_over_with_empty_body", func(t *testing.T) {
+		recorder := newOpenAIResponseFlushRecorder()
+		result, err := runOpenAIResponseFlushTest(recorder, &openAIResponseFlushReadError{payload: []byte("data: [DONE]\n")}, config.GatewayConfig{})
+
+		var failoverErr *UpstreamFailoverError
+		require.ErrorAs(t, err, &failoverErr)
+		require.NotNil(t, result)
+		require.Empty(t, result.upstreamTerminalEvent)
+		gotBody, flushes := recorder.snapshot()
+		require.Empty(t, gotBody)
+		require.Empty(t, flushes)
+	})
+
+	t.Run("post_output_unclosed_terminal_emits_error_without_leaking_terminal", func(t *testing.T) {
+		delta := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"
+		for _, tc := range []struct {
+			name string
+			tail string
+		}{
+			{name: "unclosed_done", tail: "data: [DONE]\n"},
+			{name: "unclosed_completed", tail: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				recorder := newOpenAIResponseFlushRecorder()
+				result, err := runOpenAIResponseFlushTest(recorder, &openAIResponseFlushReadError{payload: []byte(delta + tc.tail)}, config.GatewayConfig{})
+
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				var failoverErr *UpstreamFailoverError
+				require.False(t, errors.As(err, &failoverErr))
+				require.NotNil(t, result)
+				require.Empty(t, result.upstreamTerminalEvent)
+				require.Zero(t, result.usage.InputTokens)
+				require.Zero(t, result.usage.OutputTokens)
+				gotBody, _ := recorder.snapshot()
+				require.Contains(t, gotBody, `"delta":"partial"`)
+				require.Contains(t, gotBody, "event: error\n")
+				require.NotContains(t, gotBody, "[DONE]")
+				require.NotContains(t, gotBody, "event: response.completed")
+				require.NotContains(t, gotBody, `"type":"response.completed"`)
+			})
+		}
+	})
+
+	t.Run("async_burst_preserves_prior_closed_delta_when_discarding_unclosed_terminal", func(t *testing.T) {
+		first := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"first\"}\n\n"
+		second := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"second\"}\n\n"
+		unclosedTerminal := "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_burst\",\"status\":\"completed\",\"usage\":{\"input_tokens\":8,\"output_tokens\":4}}}"
+		allowBurst := make(chan struct{})
+		reader := &stagedErrOpenAISSEReadCloser{
+			segments: [][]byte{[]byte(first), []byte(second + unclosedTerminal)},
+			gates:    []<-chan struct{}{nil, allowBurst},
+			finalErr: io.ErrUnexpectedEOF,
+		}
+		releaseFirstFlush := make(chan struct{})
+		recorder := newOpenAIResponseFlushRecorder()
+		recorder.blockFlush = 1
+		recorder.flushBlocked = make(chan struct{})
+		recorder.releaseFlush = releaseFirstFlush
+		resultCh, errCh := runOpenAIResponseFlushTestAsync(recorder, reader, config.GatewayConfig{StreamDataIntervalTimeout: 30})
+
+		waitOpenAIResponseFlushSignal(t, recorder.flushBlocked)
+		close(allowBurst)
+		time.Sleep(25 * time.Millisecond)
+		close(releaseFirstFlush)
+
+		err := <-errCh
+		result := <-resultCh
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.NotNil(t, result)
+		require.Empty(t, result.upstreamTerminalEvent)
+		require.Zero(t, result.usage.InputTokens)
+		require.Zero(t, result.usage.OutputTokens)
+		gotBody, _ := recorder.snapshot()
+		require.Contains(t, gotBody, `"delta":"first"`)
+		require.Contains(t, gotBody, `"delta":"second"`)
+		require.Contains(t, gotBody, "event: error\n")
+		require.NotContains(t, gotBody, "event: response.completed")
+		require.NotContains(t, gotBody, `"type":"response.completed"`)
+	})
+}
+
+type stagedErrOpenAISSEReadCloser struct {
+	segments [][]byte
+	gates    []<-chan struct{}
+	finalErr error
+	current  []byte
+	index    int
+}
+
+func (r *stagedErrOpenAISSEReadCloser) Read(data []byte) (int, error) {
+	if len(r.current) == 0 {
+		if r.index >= len(r.segments) {
+			return 0, r.finalErr
+		}
+		index := r.index
+		r.index++
+		if index < len(r.gates) && r.gates[index] != nil {
+			<-r.gates[index]
+		}
+		r.current = r.segments[index]
+	}
+	n := copy(data, r.current)
+	r.current = r.current[n:]
+	return n, nil
+}
+
+func (r *stagedErrOpenAISSEReadCloser) Close() error { return nil }
 
 func TestOpenAIResponseFlush_OutputWithoutTerminalFlushesResidualWithoutFailover(t *testing.T) {
 	body := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n"
