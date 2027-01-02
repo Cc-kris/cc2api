@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
@@ -432,6 +433,160 @@ func TestOpenAIChatCompletions_V14_RawSSEFramingFaultInjection(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("grok_oauth_raw_fallback_post_service_close_client_cancel", func(t *testing.T) {
+		const (
+			grokModel      = "grok-4.7"
+			grokDeltaChunk = `data: {"id":"chatcmpl-grok-1","object":"chat.completion.chunk","model":"grok-4.7","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}`
+			grokUsageChunk = `data: {"id":"chatcmpl-grok-1","object":"chat.completion.chunk","model":"grok-4.7","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":7,"total_tokens":19}}`
+		)
+		for _, tc := range []struct {
+			name     string
+			body     string
+			wantBill bool
+		}{
+			{
+				name:     "with_observed_usage",
+				body:     grokDeltaChunk + "\n\n" + grokUsageChunk + "\n\n",
+				wantBill: true,
+			},
+			{
+				name:     "without_observed_usage",
+				body:     grokDeltaChunk + "\n\n",
+				wantBill: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := &config.Config{}
+				cfg.Default.RateMultiplier = 1
+				cfg.Gateway.MaxAccountSwitches = 1
+
+				group := &service.Group{
+					ID:             14140,
+					Hydrated:       true,
+					Platform:       service.PlatformGrok,
+					Status:         service.StatusActive,
+					RateMultiplier: 1,
+				}
+				accounts := []service.Account{
+					{
+						ID:          14141,
+						Name:        "grok-oauth-raw-primary-v14",
+						GroupIDs:    []int64{group.ID},
+						Platform:    service.PlatformGrok,
+						Type:        service.AccountTypeOAuth,
+						Status:      service.StatusActive,
+						Schedulable: true,
+						Priority:    0,
+						Concurrency: 1,
+						Credentials: map[string]any{
+							"access_token":  "fixture-grok-primary",
+							"refresh_token": "fixture-grok-refresh",
+							"expires_at":    time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339),
+							"base_url":      "https://grok-raw-v14.invalid/v1",
+						},
+					},
+					{
+						ID:          14142,
+						Name:        "grok-oauth-raw-backup-v14",
+						GroupIDs:    []int64{group.ID},
+						Platform:    service.PlatformGrok,
+						Type:        service.AccountTypeOAuth,
+						Status:      service.StatusActive,
+						Schedulable: true,
+						Priority:    1,
+						Concurrency: 1,
+						Credentials: map[string]any{
+							"access_token":  "fixture-grok-backup",
+							"refresh_token": "fixture-grok-refresh-2",
+							"expires_at":    time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339),
+							"base_url":      "https://grok-raw-v14.invalid/v1",
+						},
+					},
+				}
+
+				reqCtx, cancelReq := context.WithCancel(t.Context())
+				defer cancelReq()
+
+				var upstreamCalls int
+				var lastReqPath string
+				upstream := &v14CancelAfterBodyUpstream{
+					body:    tc.body,
+					readErr: io.ErrUnexpectedEOF,
+					onClose: cancelReq,
+					reqHook: func(req *http.Request) {
+						upstreamCalls++
+						lastReqPath = req.URL.Path
+					},
+				}
+
+				accountRepo := &openAIWSSilentRetryAccountRepoStub{accounts: accounts}
+				billingCache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil)
+				t.Cleanup(billingCache.Stop)
+				usageRepo, billingRepo := &streamBillingUsageLogRepo{}, newStreamBillingRepo()
+				concurrency := service.NewConcurrencyService(&concurrencyCacheMock{
+					acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },
+					acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+				})
+				gateway := service.NewOpenAIGatewayService(
+					accountRepo,
+					usageRepo, billingRepo,
+					nil, nil, nil, nil, cfg, nil, concurrency,
+					service.NewBillingService(cfg, nil), nil, billingCache,
+					upstream, &service.DeferredService{},
+					nil, nil, nil, nil, nil, nil, nil,
+				)
+				gateway.SetGrokTokenProvider(service.NewGrokTokenProvider(accountRepo, nil))
+				h := NewOpenAIGatewayHandler(gateway, concurrency, billingCache, &service.APIKeyService{}, nil, nil, nil, cfg)
+
+				user := &service.User{ID: 14146, Status: service.StatusActive, Concurrency: 1, Balance: 10}
+				key := &service.APIKey{ID: 14147, UserID: user.ID, GroupID: &group.ID, Status: service.StatusActive, User: user, Group: group}
+
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequestWithContext(
+					reqCtx,
+					http.MethodPost,
+					"/v1/chat/completions",
+					strings.NewReader(`{"model":"`+grokModel+`","stream":true,"stop":"done","messages":[{"role":"user","content":"hi"}]}`),
+				)
+				c.Request.Header.Set("Content-Type", "application/json")
+				c.Set(string(middleware.ContextKeyAPIKey), key)
+				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: user.ID, Concurrency: 1})
+
+				h.ChatCompletions(c)
+
+				require.Equal(t, 1, upstreamCalls, "Grok OAuth client cancel must not retry or failover")
+				require.True(t, strings.HasSuffix(lastReqPath, "/chat/completions"), "expected Grok OAuth raw fallback path, got %q", lastReqPath)
+				require.Equal(t, http.StatusOK, rec.Code)
+				wire := rec.Body.String()
+				require.Contains(t, wire, `"content":"hello"`)
+				require.NotContains(t, wire, "[DONE]")
+				require.NotContains(t, wire, "event: error")
+
+				schedMetrics := gateway.SnapshotOpenAIAccountSchedulerMetrics()
+				require.Zero(t, schedMetrics.RuntimeStatsAccountCount, "client cancel must not report scheduler failure or success")
+				require.Zero(t, schedMetrics.AccountSwitchTotal, "client cancel must not record an account switch")
+
+				charges, billCalls := billingRepo.snapshot()
+				logs := usageRepo.snapshot()
+				if !tc.wantBill {
+					require.Empty(t, charges)
+					require.Zero(t, billCalls)
+					require.Empty(t, logs)
+					return
+				}
+				require.Equal(t, 1, billCalls, "observed Grok OAuth usage must be billed exactly once")
+				require.Len(t, charges, 1)
+				require.Equal(t, 12, charges[0].InputTokens)
+				require.Equal(t, 7, charges[0].OutputTokens)
+				require.Len(t, logs, 1)
+				require.Equal(t, int64(14141), logs[0].AccountID)
+				require.Equal(t, 12, logs[0].InputTokens)
+				require.Equal(t, 7, logs[0].OutputTokens)
+			})
+		}
+	})
 }
 
 type v14CancelAfterBodyUpstream struct {
@@ -440,9 +595,13 @@ type v14CancelAfterBodyUpstream struct {
 	onEnd    func()
 	onClose  func()
 	callHook func()
+	reqHook  func(*http.Request)
 }
 
-func (u *v14CancelAfterBodyUpstream) Do(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+func (u *v14CancelAfterBodyUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	if u.reqHook != nil {
+		u.reqHook(req)
+	}
 	if u.callHook != nil {
 		u.callHook()
 	}
